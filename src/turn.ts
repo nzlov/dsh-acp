@@ -1,0 +1,146 @@
+import { randomUUID } from 'node:crypto'
+import type { ContentBlock, PromptResponse, SessionUpdate } from '@agentclientprotocol/sdk'
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import type { BackendSession, TurnCallbacks } from './backend.js'
+import type { Binding } from './history.js'
+import type { ToolBridge } from './tools.js'
+
+export interface PendingTool {
+  id: string
+  name: string
+  args: Record<string, unknown>
+  resolve(result: CallToolResult): void
+}
+
+export type TurnEvent =
+  | { type: 'update'; update: SessionUpdate }
+  | { type: 'tool'; call: PendingTool }
+  | { type: 'done'; response: PromptResponse }
+  | { type: 'error'; error: unknown }
+
+class Mailbox {
+  private readonly queued: TurnEvent[] = []
+  private reader?: (event: TurnEvent) => void
+
+  send(event: TurnEvent): void {
+    if (!this.reader) {
+      this.queued.push(event)
+      return
+    }
+    const deliver = this.reader
+    this.reader = undefined
+    deliver(event)
+  }
+
+  receive(): Promise<TurnEvent> {
+    const event = this.queued.shift()
+    if (event) return Promise.resolve(event)
+    return new Promise(resolve => { this.reader = resolve })
+  }
+}
+
+export class ActiveTurn {
+  readonly signal: AbortSignal
+  readonly updates: SessionUpdate[] = []
+  readonly deliveredInputs = new Set<string>()
+  readonly binding?: Omit<Binding, 'prefix' | 'remoteSessionId'>
+  session?: BackendSession
+  bridge?: ToolBridge
+  waiting?: PendingTool
+  private closing?: Promise<void>
+  private readonly abort = new AbortController()
+  private readonly events = new Mailbox()
+  private readonly pending = new Set<PendingTool>()
+
+  constructor(
+    readonly provider: string,
+    readonly model: string,
+    readonly effort: string | undefined,
+    readonly number: number | undefined,
+    signal: AbortSignal,
+    timeoutMs: number | undefined,
+    binding?: Omit<Binding, 'prefix' | 'remoteSessionId'>,
+  ) {
+    this.binding = binding
+    this.signal = AbortSignal.any([
+      signal, this.abort.signal, ...(timeoutMs === undefined ? [] : [AbortSignal.timeout(timeoutMs)]),
+    ])
+    this.signal.addEventListener('abort', () => {
+      this.events.send({ type: 'error', error: this.signal.reason })
+    }, { once: true })
+  }
+
+  dispatch(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
+    this.signal.throwIfAborted()
+    return new Promise(resolve => {
+      const call: PendingTool = {
+        id: randomUUID(),
+        name,
+        args,
+        resolve: result => {
+          if (this.pending.delete(call)) resolve(result)
+        },
+      }
+      this.pending.add(call)
+      this.events.send({ type: 'tool', call })
+    })
+  }
+
+  prompt(input: ContentBlock[], approve: TurnCallbacks['approve']): void {
+    if (!this.session) throw new Error('ACP 会话未建立')
+    void this.session.prompt(input, {
+      approve,
+      update: update => this.events.send({ type: 'update', update }),
+    }, this.signal).then(
+      response => this.events.send({ type: 'done', response }),
+      error => this.events.send({ type: 'error', error }),
+    )
+  }
+
+  next(): Promise<TurnEvent> {
+    this.signal.throwIfAborted()
+    return this.events.receive()
+  }
+
+  close(): Promise<void> {
+    return this.closing ??= this.release()
+  }
+
+  private async release(): Promise<void> {
+    this.abort.abort()
+    for (const call of this.pending) {
+      call.resolve({ isError: true, content: [{ type: 'text', text: 'DSH 回合已结束' }] })
+    }
+    await Promise.allSettled([this.session?.close(), this.bridge?.close()])
+  }
+}
+
+/** One active ACP prompt per DSH session, including pauses while DSH runs tools. */
+export class SessionRouter {
+  private readonly active = new Map<string, ActiveTurn>()
+
+  get(sessionId: string | undefined): ActiveTurn | undefined {
+    return sessionId === undefined ? undefined : this.active.get(sessionId)
+  }
+
+  set(sessionId: string | undefined, run: ActiveTurn): void {
+    if (sessionId === undefined) return
+    if (this.active.has(sessionId)) throw new Error('该 DSH 会话已有一轮 ACP 请求')
+    this.active.set(sessionId, run)
+  }
+
+  async release(sessionId: string | undefined, run: ActiveTurn): Promise<void> {
+    await run.close()
+    if (sessionId !== undefined && this.active.get(sessionId) === run) this.active.delete(sessionId)
+  }
+
+  async stop(sessionId: string, turn?: number): Promise<void> {
+    const run = this.active.get(sessionId)
+    if (!run || (turn !== undefined && run.number !== turn)) return
+    await this.release(sessionId, run)
+  }
+
+  async dispose(): Promise<void> {
+    await Promise.all([...this.active].map(([id, run]) => this.release(id, run)))
+  }
+}

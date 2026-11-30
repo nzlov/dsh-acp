@@ -1,0 +1,5 @@
+- insert:
+    - id: dsh-acp
+      name: dsh-acp
+      config:
+        agents: []

@@ -1,0 +1,168 @@
+import { appendFile, readFile, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+
+const [backend, state] = process.argv.slice(2)
+const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+const model = backend + '-model'
+const initialModel = backend === 'agy' ? 'agy-initial-model' : model
+const resetOnResumeModel = 'agy-reset-on-resume-model'
+const modelIds = backend === 'agy' ? [initialModel, model, resetOnResumeModel] : [model]
+const modelOptions = modelIds.map(id => ({ value: id, name: id }))
+const catalogWindows = { 'codex-model': 500_000, 'agy-initial-model': 350_000, 'agy-model': 200_000 }
+const promptWindows = { 'agy-model': 250_000, 'late-usage-model': 160_000 }
+const promptContextTokens = { 'codex-model': 157_000, 'agy-model': 92_000, 'late-usage-model': 40_000 }
+let sessionId
+let mcpServers = []
+let note
+let selectedModel = initialModel
+let effort = 'low'
+let fast = false
+let collaborationMode = 'default'
+const pending = new Map()
+
+const configOptions = () => [
+  { type: 'select', category: 'model', id: 'model', name: 'Model', currentValue: selectedModel, options: modelOptions },
+  { type: 'select', category: 'thought_level', id: 'effort', name: 'Effort', currentValue: effort, options: [
+    { value: 'low', name: 'Low' }, { value: 'high', name: 'High' },
+  ] },
+  ...backend === 'codex' ? [
+    { type: 'boolean', category: 'speed', id: 'fast-mode', name: 'Fast mode', currentValue: fast },
+    { type: 'select', category: 'collaboration_mode', id: 'collaboration_mode', name: 'Collaboration mode',
+      currentValue: collaborationMode, options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }] },
+    { type: 'select', category: 'mode', id: 'mode', name: 'Permission mode', currentValue: 'ask',
+      options: [{ value: 'ask', name: 'Ask' }, { value: 'auto', name: 'Auto' }] },
+  ] : [],
+]
+const update = value => send({ method: 'session/update', params: { sessionId, update: value } })
+const reportContext = (used, contextWindow = catalogWindows[selectedModel], cost) => {
+  if (contextWindow !== undefined) update({ sessionUpdate: 'usage_update', used, size: contextWindow, cost })
+}
+const chunk = (tag, value) => update({ sessionUpdate: tag, content: { type: 'text', text: value } })
+const record = value => appendFile(join(state, 'requests.jsonl'), JSON.stringify({ backend, ...value }) + '\n')
+
+async function fixturePermission() {
+  const id = 'fixture-approval'
+  const answer = new Promise(resolve => pending.set(id, resolve))
+  send({
+    method: 'session/request_permission', id,
+    params: {
+      sessionId, toolCall: { toolCallId: 'external-call', title: 'Fixture external permission' },
+      options: [
+        { kind: 'allow_always', optionId: 'always', name: 'Always' },
+        { kind: 'allow_once', optionId: 'once', name: 'Once' },
+        { kind: 'reject_once', optionId: 'reject', name: 'Reject' },
+      ],
+    },
+  })
+  const outcome = await answer
+  if (outcome?.outcome?.optionId !== 'once') throw new Error('missing one-time native approval')
+}
+
+async function fixtureTool() {
+  const server = mcpServers.find(candidate => candidate.name === 'dsh')
+  if (!server) throw new Error('missing DSH MCP bridge')
+  const connection = new Client({ name: 'mock-acp', version: '1' })
+  const transport = new StdioClientTransport({ command: server.command, args: server.args })
+  try {
+    await connection.connect(transport)
+    const { tools } = await connection.listTools()
+    if (!tools.some(tool => tool.name === 'fixture_echo')) throw new Error('native tool was not advertised')
+    const result = await connection.callTool({ name: 'fixture_echo', arguments: { value: 'committed native result' } })
+    if (result.isError) throw new Error(JSON.stringify(result))
+    return result.content[0].text
+  } finally {
+    await connection.close()
+  }
+}
+
+async function request(method, params) {
+  switch (method) {
+    case 'initialize':
+      return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } } }
+    case 'session/new':
+      sessionId = randomUUID()
+      mcpServers = params.mcpServers
+      await writeFile(join(state, sessionId), JSON.stringify({ backend, model }))
+      reportContext(0)
+      return { sessionId, configOptions: configOptions() }
+    case 'session/resume': {
+      const previous = JSON.parse(await readFile(join(state, params.sessionId), 'utf8'))
+      if (previous.backend !== backend) throw new Error('ACP session id crossed providers')
+      sessionId = params.sessionId
+      mcpServers = params.mcpServers
+      if (selectedModel === resetOnResumeModel) selectedModel = initialModel
+      await record({ method, sessionId })
+      if (backend === 'agy') {
+        const window = catalogWindows[selectedModel]
+        setTimeout(() => reportContext(0, window), 20)
+      } else {
+        reportContext(0)
+      }
+      return { configOptions: configOptions() }
+    }
+    case 'session/set_config_option':
+      if (params.configId === 'model') {
+        selectedModel = params.value
+        // This fixture mirrors AGY switches that next report usage on resume.
+        if (backend !== 'agy') reportContext(0)
+      }
+      if (params.configId === 'effort') effort = params.value
+      if (params.configId === 'fast-mode') {
+        if (params.type !== 'boolean' || typeof params.value !== 'boolean') throw new Error('expected a boolean Fast setting')
+        fast = params.value
+      }
+      if (params.configId === 'collaboration_mode') collaborationMode = params.value
+      return { configOptions: configOptions() }
+    case 'session/prompt': {
+      const promptText = params.prompt.map(block => block.text).filter(Boolean)
+      await record({ method, sessionId, effort, promptText, ...(backend === 'codex' && { fast, collaborationMode }) })
+      chunk('agent_thought_chunk', backend + ' thought')
+      if (promptText.at(-1) === 'cancel me') {
+        chunk('agent_message_chunk', 'pending user cancellation')
+        return await new Promise(resolve => { note = resolve })
+      }
+      if (promptText.at(-1) === 'use the native tool') {
+        await fixturePermission()
+        const result = await fixtureTool()
+        chunk('agent_message_chunk', backend + ': ' + result)
+      } else {
+        chunk('agent_message_chunk', backend + ' reply')
+      }
+      update({ sessionUpdate: 'tool_call', toolCallId: 'external-call', title: 'external only', kind: 'read', status: 'completed', rawOutput: { value: 'reported result' } })
+      const used = promptContextTokens[selectedModel]
+      if (used !== undefined) {
+        const cost = backend === 'late-usage' ? { amount: 0.045, currency: 'USD' } : undefined
+        reportContext(used, promptWindows[selectedModel], cost)
+      }
+      if (backend === 'late-usage') return { stopReason: 'end_turn' }
+      return { stopReason: 'end_turn', usage: { inputTokens: backend === 'codex' ? 20 : 120, cachedReadTokens: 100, outputTokens: 40, totalTokens: 160 } }
+    }
+    case 'session/cancel':
+      await record({ method, sessionId })
+      note?.({ stopReason: 'cancelled' })
+      return {}
+    case 'session/close':
+      return {}
+    default:
+      throw new Error('unexpected method ' + method)
+  }
+}
+
+const reader = createInterface({ input: process.stdin })
+reader.on('line', line => {
+  const message = JSON.parse(line)
+  if (!message.method) {
+    pending.get(message.id)?.(message.result)
+    pending.delete(message.id)
+    return
+  }
+  void request(message.method, message.params).then(result => {
+    if (message.id !== undefined) send({ id: message.id, result })
+  }, error => {
+    if (message.id !== undefined) send({ id: message.id, error: { code: -32603, message: error.message } })
+  })
+})
