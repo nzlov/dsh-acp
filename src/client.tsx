@@ -115,12 +115,12 @@ function OptionsSlot({ sessionId, useProjection, useAccess, t, list, select }: S
     t={t} list={list} select={select} writable={selectable && canPrompt} />
 }
 
-function choiceName(optionId: string, { id, name }: { id: string; name: string }, t: SlotProps['t']): string {
+export function choiceName(optionId: string, { id, name }: { id: string; name: string }, t: (key: keyof typeof en) => string): string {
   if (optionId === 'fast-mode' && (id === 'on' || id === 'off')) return t(id === 'on' ? 'fast' : 'normal')
-  return optionId === 'collaboration_mode' && (id === 'default' || id === 'plan') ? t(id) : name
+  return (optionId === 'collaboration_mode' || optionId === 'mode') && (id === 'default' || id === 'plan') ? t(id) : name
 }
 
-function currentOptionName(option: AcpOption, t: SlotProps['t']): string {
+export function currentOptionName(option: AcpOption, t: (key: keyof typeof en) => string): string {
   if (option.type === 'boolean') {
     if (option.id === 'fast-mode') return t(option.currentValue ? 'fast' : 'normal')
     return `${option.name} ${t(option.currentValue ? 'enabled' : 'disabled')}`
