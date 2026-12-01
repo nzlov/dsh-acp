@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createRequire } from 'node:module'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import * as ACP from '../lib/index.js'
+import { useDshHost } from './fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const fixture = fileURLToPath(new URL('./mock-acp.mjs', import.meta.url))
@@ -16,8 +15,8 @@ const hostTestOptions = {
 }
 
 test('stock DSH commits native tool events and preserves one session through ACP switches and restart', hostTestOptions, async () => {
-  const requireHost = createRequire(hostLocation)
-  const stock = packageName => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + packageName)).href)
+  const stock = useDshHost(hostLocation)
+  const ACP = await import('../lib/index.js')
   const { Context } = await stock('cordis')
   const { createUserMessage, LlmAdapter } = await stock('dsh-llm')
   const { defineTool } = await stock('dsh-tools')
@@ -33,6 +32,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
   const native = { provider: 'native-fixture', model: 'native-model' }
   const nativeWindow = 128_000
   const nativeUsage = { inputTokens: 8_000, cacheReadTokens: 2_000, outputTokens: 40 }
+  const liveToolRelease = Promise.withResolvers()
   let executions = 0
   let contextWhileUsingTool
   let context
@@ -85,7 +85,12 @@ test('stock DSH commits native tool events and preserves one session through ACP
           description: 'Echo the fixture value.',
           parameters: { value: { type: 'string', required: true } },
           output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-          execute({ value }) {
+          async execute({ value }) {
+            if (value === 'hold for live usage') {
+              await writeFile(join(directory, 'live-usage-tool-started'), '')
+              await liveToolRelease.promise
+              return value
+            }
             executions++
             const session = ctx.agents.get(sessionId).session
             contextWhileUsingTool = ctx.sessionProjections.snapshot(session, ['contextPressure']).values.contextPressure
@@ -100,12 +105,18 @@ test('stock DSH commits native tool events and preserves one session through ACP
     return ctx
   }
 
-  const run = async (agent, text, source = { kind: 'user' }) => {
-    const message = typeof text === 'string' ? createUserMessage({ source, content: [{ type: 'text', text }] }) : text
+  const followup = (agent, input, source = { kind: 'user' }) => {
+    const message = typeof input === 'string' ? createUserMessage({ source, content: [{ type: 'text', text: input }] }) : input
     agent.followup(message)
-    await agent.whenIdle()
+  }
+  const assertCompleted = agent => {
     const end = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
     assert.equal(end?.data.reason.kind, 'completed', JSON.stringify(end?.data.reason))
+  }
+  const run = async (agent, input, source) => {
+    followup(agent, input, source)
+    await agent.whenIdle()
+    assertCompleted(agent)
   }
   const readRequests = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
   const assertContext = (ctx, session, contextWindow, used) => {
@@ -113,6 +124,8 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assert.equal(contextPressure.contextWindow, contextWindow)
     assert.equal(contextPressure.projectedTokens ?? contextPressure.pressureTokens, used)
   }
+  const reportedCost = (ctx, session) =>
+    ctx.sessionProjections.snapshot(session, ['acpReportedCost']).values.acpReportedCost
   try {
     const first = await boot()
     assert.deepEqual((await first.llm.listModels('acp-codex')).map(model => model.id), ['codex-model'])
@@ -142,6 +155,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assert.equal(contextWhileUsingTool.pressureTokens, 157_000)
     assertContext(first, handle.agent.session, 500_000, 157_000)
     handle.agent.model.select(agy)
+    assert.equal(first.sessionProjections.snapshot(handle.agent.session, ['contextPressure']).values.contextPressure.pressureTokens, undefined)
     assert.deepEqual((await options.list(handle.agent, signal)).options, [])
     await assert.rejects(options.select(handle.agent, { ...route, id: 'fast-mode', value: false }, signal),
       error => error.code === 'dsh-acp/option-unavailable')
@@ -178,11 +192,47 @@ test('stock DSH commits native tool events and preserves one session through ACP
 
     assert.equal((await first.llm.resolveModelInfo(late.provider, late.model)).context, undefined)
     const lateHandle = await first.agents.create({ sessionId: lateSessionId, meta: { cwd: directory }, agentOptions: late })
-    await run(lateHandle.agent, 'first context report during prompt')
-    const lateSession = lateHandle.agent.session
+    const lateAgent = lateHandle.agent
+    const lateSession = lateAgent.session
+    const finalCost = { amount: 0.045, currency: 'USD' }
+    const liveContextUpdates = []
+    const liveCostUpdates = []
+    const liveUsage = Promise.withResolvers()
+    const deadline = new AbortController()
+    const stopObserving = first.sessionProjections.onChanged((session, key, value) => {
+      if (session !== lateSession) return
+      if (key === 'contextPressure' && value.pressureTokens !== undefined) liveContextUpdates.push(value.pressureTokens)
+      if (key === 'acpReportedCost' && value.cost) liveCostUpdates.push(value.cost)
+      if (liveContextUpdates.at(-1) === 40_000 && liveCostUpdates.at(-1)?.amount === finalCost.amount) liveUsage.resolve()
+    })
+    try {
+      followup(lateAgent, 'report live usage during a native tool')
+      const result = await Promise.race([
+        liveUsage.promise.then(() => 'reported'),
+        lateAgent.whenIdle().then(() => 'turn ended'),
+        delay(5_000, 'timed out', { signal: deadline.signal }),
+      ])
+      assert.equal(result, 'reported', JSON.stringify({ liveContextUpdates, liveCostUpdates }))
+      assert.equal(lateAgent.status, 'running')
+      const liveEvents = lateSession.snapshotEvents()
+      assert.ok(liveEvents.some(event => event.type === 'tool/call'))
+      assert.ok(!liveEvents.some(event => event.type === 'tool/result' || event.type === 'turn/end'))
+      assert.deepEqual(liveContextUpdates, [28_000, 40_000])
+      assert.deepEqual(liveCostUpdates, [{ amount: 0.03, currency: 'USD' }, finalCost])
+      assertContext(first, lateSession, 160_000, 40_000)
+      assert.deepEqual(reportedCost(first, lateSession), { cost: finalCost })
+    } finally {
+      deadline.abort()
+      stopObserving()
+      liveToolRelease.resolve()
+      await lateAgent.whenIdle()
+    }
+    assertCompleted(lateAgent)
+    assert.ok(lateSession.snapshotEvents().some(event => event.type === 'tool/result'))
     assert.equal(lateSession.requestContext()?.contextWindow, 160_000)
     assert.equal((await first.llm.resolveModelInfo(late.provider, late.model)).context?.contextWindow, 160_000)
     assertContext(first, lateSession, 160_000, 40_000)
+    assert.deepEqual(reportedCost(first, lateSession), { cost: finalCost })
     assert.deepEqual(first.sessionProjections.snapshot(lateSession, ['tokenUsage']).values, {
       tokenUsage: { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
     })
@@ -207,11 +257,15 @@ test('stock DSH commits native tool events and preserves one session through ACP
     const restoredLateSession = restoredLate.agent.session
     assert.equal(restoredLateSession.requestContext()?.contextWindow, 160_000)
     assertContext(restarted, restoredLateSession, 160_000, 40_000)
+    assert.deepEqual(reportedCost(restarted, restoredLateSession), { cost: finalCost })
     restoredLate.agent.model.select(native)
+    assert.equal(restarted.sessionProjections.snapshot(restoredLateSession, ['contextPressure']).values.contextPressure.pressureTokens, undefined)
+    assert.equal(reportedCost(restarted, restoredLateSession).cost, undefined)
     await run(restoredLate.agent, 'switch to a native provider')
     const { contextPressure } = restarted.sessionProjections.snapshot(restoredLateSession, ['contextPressure']).values
     assert.equal(contextPressure.contextWindow, nativeWindow)
     assert.equal(contextPressure.pressureTokens, nativeUsage.inputTokens + nativeUsage.cacheReadTokens)
+    assert.deepEqual(reportedCost(restarted, restoredLateSession), {})
     await restoredLate.dispose()
     const restored = await restarted.agents.resume({ resumeSessionId: sessionId })
     assert.equal(restored.agent.session.id, sessionId)
@@ -256,6 +310,8 @@ test('stock DSH commits native tool events and preserves one session through ACP
     await restored.agent.whenIdle()
     const cancellation = restored.agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
     assert.equal(cancellation.data.reason.kind, 'aborted')
+    const cancelledContext = restarted.sessionProjections.snapshot(restored.agent.session, ['contextPressure']).values.contextPressure
+    assert.equal(cancelledContext.pressureTokens, 157_000)
     await run(restored.agent, 'recover after cancellation')
     const afterCancel = await readRequests()
     const prompt = afterCancel.filter(event => event.method === 'session/prompt').at(-1)
@@ -342,9 +398,9 @@ test('stock DSH commits native tool events and preserves one session through ACP
   }
 })
 
-async function createCompactFixture(t, { persist = false } = {}) {
-  const requireHost = createRequire(hostLocation)
-  const stock = name => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + name)).href)
+async function createCompactFixture(t, { persist = false, usageOnlyOnFill = false } = {}) {
+  const stock = useDshHost(hostLocation)
+  const ACP = await import('../lib/index.js')
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-compact-'))
@@ -361,6 +417,8 @@ async function createCompactFixture(t, { persist = false } = {}) {
     'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm',
     'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop',
   ]) await install(name)
+  const meter = await import('../lib/token-meter.js')
+  await ctx.plugin(meter, { hostPackage: hostLocation }).await()
   if (persist) {
     await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
     await install('dsh-storage')
@@ -369,7 +427,8 @@ async function createCompactFixture(t, { persist = false } = {}) {
   }
   await ctx.plugin(ACP, { agents: [
     {
-      id: 'compact', command: process.execPath, args: [fixture, 'compact', directory], cwd: directory, tools: false,
+      id: 'compact', command: process.execPath, cwd: directory, tools: false,
+      args: [fixture, 'compact', directory, ...(usageOnlyOnFill ? ['usage-only-on-fill'] : [])],
       maxPromptTextCharacters: 1_024, maxPromptRequestBytes: 2_048,
     },
     { id: 'agy', command: process.execPath, args: [fixture, 'agy', directory], cwd: directory, tools: false },
@@ -385,7 +444,9 @@ async function createCompactFixture(t, { persist = false } = {}) {
     return target.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason
   }
   const readRequests = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
-  return { ctx, handle, agent, message, run, readRequests }
+  const readPressure = (target = agent) =>
+    ctx.sessionProjections.snapshot(target.session, ['contextPressure']).values.contextPressure
+  return { ctx, handle, agent, message, run, readRequests, readPressure, stock }
 }
 
 test('stock DSH compacts ACP context before sending the next input and enforces request limits', hostTestOptions, async t => {
@@ -424,6 +485,26 @@ test('stock DSH compacts ACP context before sending the next input and enforces 
   const afterRetry = await readPrompts()
   assert.equal(afterRetry.length, prompts.length + 1)
   assert.equal(afterRetry.at(-1).promptText.at(-1), retry)
+})
+
+test('stock DSH clears the previous ACP occupancy after compaction without a new sample', hostTestOptions, async t => {
+  const { run, readRequests, readPressure } = await createCompactFixture(t, { usageOnlyOnFill: true })
+  const fill = 'Fill the fixture context.'
+  const afterCompaction = 'Continue after compaction without an occupancy sample.'
+  const next = 'Continue the fixture review.'
+  const filled = await run(fill)
+  assert.equal(filled?.kind, 'completed', JSON.stringify(filled))
+  assert.equal(readPressure().pressureTokens, 2_048)
+
+  for (const input of [afterCompaction, next]) {
+    const reason = await run(input)
+    assert.equal(reason?.kind, 'completed', JSON.stringify(reason))
+    assert.deepEqual(readPressure(), { contextWindow: 2_048 })
+  }
+  const prompts = (await readRequests()).filter(event => event.method === 'session/prompt')
+  assert.equal(prompts[0].promptText.at(-1), fill)
+  assert.equal(new Set(prompts.map(event => event.sessionId)).size, 1)
+  assert.deepEqual(prompts.slice(1).map(event => event.promptText), [['/compact'], [afterCompaction], [next]])
 })
 
 test('stock DSH resumes the last confirmed ACP prompt after a later step fails in the same turn', hostTestOptions, async t => {
@@ -503,9 +584,12 @@ test('stock DSH recovers a small input from a rejected ACP batch and can resend 
   assert.ok(replacement.promptText.slice(0, -1).every(block => !block.includes(largeText)))
 })
 
-test('stock DSH starts a new ACP session when cold recovery closes an interrupted turn', hostTestOptions, async t => {
-  const { ctx, handle, agent, message, run, readRequests } = await createCompactFixture(t, { persist: true })
-  assert.equal((await run('Inventory the release changes.'))?.kind, 'completed')
+test('stock DSH clears ACP occupancy when cold recovery creates a new session on the same route', hostTestOptions, async t => {
+  const { ctx, handle, agent, message, run, readRequests, readPressure } =
+    await createCompactFixture(t, { persist: true, usageOnlyOnFill: true })
+  const filled = await run('Fill the fixture context.')
+  assert.equal(filled?.kind, 'completed', JSON.stringify(filled))
+  assert.equal(readPressure().pressureTokens, 2_048)
   const previousWire = await readRequests()
   const previousPrompt = previousWire.findLast(event => event.method === 'session/prompt')
   assert.ok(previousPrompt)
@@ -523,6 +607,7 @@ test('stock DSH starts a new ACP session when cold recovery closes an interrupte
   const restored = await ctx.agents.resume({ resumeSessionId: session.id })
   const closer = restored.agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
   assert.deepEqual(closer.data, { turn, reason: { kind: 'interrupted' } })
+  assert.equal(readPressure(restored.agent).pressureTokens, 2_048)
 
   const current = 'Resume release verification.'
   const recovered = await run(current, restored.agent)
@@ -530,17 +615,17 @@ test('stock DSH starts a new ACP session when cold recovery closes an interrupte
   const recoveryWire = (await readRequests()).slice(previousWire.length)
   assert.deepEqual(recoveryWire.map(event => event.method), ['session/prompt'])
   const [replacement] = recoveryWire
+  assert.equal(replacement.backend, previousPrompt.backend)
   assert.notEqual(replacement.sessionId, previousPrompt.sessionId)
   const handoff = replacement.promptText.find(block => block.startsWith('DSH 会话交接'))
   assert.ok(handoff?.includes(`第 ${turn} 轮执行结果未知`))
   assert.ok(handoff.includes(interruptedInput))
   assert.equal(replacement.promptText.at(-1), current)
+  assert.deepEqual(readPressure(restored.agent), { contextWindow: 2_048 })
 })
 
 test('stock DSH rebuilds from a history whose only visible turn is a compaction checkpoint', hostTestOptions, async t => {
-  const { agent, run, readRequests } = await createCompactFixture(t)
-  const requireHost = createRequire(hostLocation)
-  const stock = name => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + name)).href)
+  const { agent, run, readRequests, stock } = await createCompactFixture(t)
   const { createUserMessage } = await stock('dsh-llm')
   const { CompactionId, compactCheckpointSource } = await stock('dsh-compaction')
   assert.equal((await run('Review the release fixture.'))?.kind, 'completed')

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
-import * as ACP from '../lib/index.js'
+import { useDshHost } from './fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const costMeterLocation = process.env.DSH_ACP_TEST_COST_METER
@@ -20,21 +20,24 @@ test('DSH cost details account for each reported ACP turn once', {
   process.env.DSH_HOME = directory
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('Network disabled for billing test') })
   let ctx
-  let hostPeers
   try {
-    const requireHost = createRequire(hostLocation)
-    const stock = name => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + name)).href)
-    const { Context } = await stock('cordis')
-    const { createUserMessage } = await stock('dsh-llm')
     const requireCostMeter = createRequire(costMeterLocation)
     const costMeterRoot = pathToFileURL(dirname(requireCostMeter.resolve('dsh-cost-meter/package.json')) + sep).href
+    const requireHost = createRequire(hostLocation)
     // DSH resolves a profile plugin's host peers from its own installation.
-    hostPeers = registerHooks({ resolve(specifier, context, nextResolve) {
-      if (context.parentURL?.startsWith(costMeterRoot) && specifier.startsWith('@deepseek-ai/')) {
-        return nextResolve(pathToFileURL(requireHost.resolve(specifier)).href, context)
-      }
-      return nextResolve(specifier, context)
-    } })
+    const costMeterPeers = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (context.parentURL?.startsWith(costMeterRoot) && specifier.startsWith('@deepseek-ai/')) {
+          return nextResolve(pathToFileURL(requireHost.resolve(specifier)).href, context)
+        }
+        return nextResolve(specifier, context)
+      },
+    })
+    t.after(() => costMeterPeers.deregister())
+    const stock = useDshHost(hostLocation)
+    const ACP = await import('../lib/index.js')
+    const { Context } = await stock('cordis')
+    const { createUserMessage } = await stock('dsh-llm')
     const costMeter = await import(pathToFileURL(requireCostMeter.resolve('dsh-cost-meter')).href)
     const model = { provider: 'acp-codex', model: 'codex-model' }
     const noUsage = { provider: 'acp-late-usage', model: 'late-usage-model' }
@@ -117,7 +120,6 @@ test('DSH cost details account for each reported ACP turn once', {
     try {
       if (ctx) await ctx.fiber.dispose()
     } finally {
-      hostPeers?.deregister()
       if (previousHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = previousHome
       await rm(directory, { recursive: true, force: true })

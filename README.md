@@ -21,7 +21,7 @@ Codex 路由使用 `@agentclientprotocol/codex-acp` 提供的 `codex-acp` 命令
 
 模型和推理档位来自底座公布的 ACP 会话选项。未公布模型选项的底座通过「底座默认模型」使用自己的默认设置。ACP v1 路由会明确拒绝无法应用的 `temperature`、`maxTokens` 和 `stop` 请求控制。标题和压缩等辅助请求使用单独的底座会话，需满足同样的请求能力。
 
-插件从任意 ACP 底座的 [`usage_update`](https://agentclientprotocol.com/protocol/v1/prompt-turn#session-usage-updates) 读取上下文占用量和窗口。若底座在会话创建或选择模型时发布窗口，DSH 首次切换到该模型时就可检查是否需要压缩。回合中上报的窗口会更新原生上下文数据。
+插件从任意 ACP 底座的 [`usage_update`](https://agentclientprotocol.com/protocol/v1/prompt-turn#session-usage-updates) 读取上下文占用量和窗口。若底座在会话创建或选择模型时发布窗口，DSH 首次切换到该模型时就可检查是否需要压缩。回合中上报的占用量和窗口会即时更新原生上下文指示器，原生工具执行期间也能刷新。
 
 只在回合中公布容量的底座可先从空白会话使用。Codex ACP 的首次切换可用本机 `codex debug models --bundled` 目录补齐容量。底座和目录均未提供容量时，可按模型配置 `contextWindows`，供 DSH 模型切换检查使用。
 
@@ -39,7 +39,7 @@ Web 输入框在模型名称左侧用一个菜单显示当前底座的可选设�
       name: /absolute/path/to/dsh-acp/lib/token-meter.js
 ```
 
-该入口调用当前安装的 DSH Token Meter，把 ACP 占用量接入 `contextPressure`。原生状态栏和弹窗显示底座上报的占用量与窗口，同一底座和模型的工具续步或回合中断期间也会沿用最近一次采样。计费用量沿用 DSH 原有统计。嵌入式宿主可通过 `hostPackage` 提供 DSH 的 `package.json` 绝对路径。
+该入口调用当前安装的 DSH Token Meter，把 ACP 占用量接入 `contextPressure`。原生状态栏和弹窗显示底座上报的占用量与窗口，同一底座和模型的工具续步或回合中断期间也会沿用最近一次采样。嵌入式宿主可通过 `hostPackage` 提供 DSH 的 `package.json` 绝对路径。
 
 ## 会话与轨迹
 
@@ -53,8 +53,10 @@ Web 输入框在模型名称左侧用一个菜单显示当前底座的可选设�
 
 启用了 DSH 委派工具时，ACP 可通过 `dsh` MCP 使用 `subagent` 或 `subagent_fork`。使用程序化工具调用的会话通过 `run_code` 调用 SDK 公布的委派工具。DSH 创建并记录子会话，原生会话树和编队可显示子会话，子会话也可以使用 ACP 模型。DSH 会把跨 Agent 消息和子会话完成通知送入收件方当前的 ACP 回合。底座自行管理的子会话仍需单独的会话生命周期接入。[ACP 子会话协议](https://agentclientprotocol.com/protocol/v1/subagents)
 
-挂载 `dsh-cost-meter` 后，底座在 `session/prompt` 响应中上报的 token 用量进入「本会话费用明细」，一个 ACP 回合记一条。金额使用费用插件对该 `provider:model` 的价格匹配或自定义价格。ACP 的 `usage_update.cost` 是会话累计值，保留在重放记录里。只上报上下文用量的底座不会生成费用明细行。底座内部的逐请求输入、用量、首 token 和重试取决于底座公开的接口。
+底座通过 `usage_update.cost` 上报会话累计费用时，Web 输入框下方即时显示金额和原单位。挂载 `dsh-cost-meter` 后，底座在 `session/prompt` 响应中上报的 token 用量进入原生「本会话费用明细」，按费用插件对 `provider:model` 的价格配置结算。Codex ACP 上报的是整轮 token 用量，同一回合中的多次模型请求使用一条费用记录。
+
+原生费用矩形图按计费步骤中记录的工具名归类。由 DSH 执行的工具进入工具步骤，底座自行执行的工具保留在 ACP 重放记录中。回合汇总计在该轮最后一个模型步骤，该步骤没有工具记录时归入「模型回复」。
 
 ## 本地验证
 
-运行 `npm run check` 验证会话交接与用量转换。设定 `DSH_ACP_TEST_HOST` 为已安装的 `@deepseek-ai/dsh/package.json` 绝对路径，可同时验证原版 DSH 的模型切换、设置持久化和子会话。再设定 `DSH_ACP_TEST_COST_METER` 为已安装的 `dsh-cost-meter/package.json` 绝对路径，可验证费用明细。测试使用临时会话和模拟 ACP 进程。
+运行 `npm run check` 验证会话交接与用量转换。设定 `DSH_ACP_TEST_HOST` 为已安装的 `@deepseek-ai/dsh/package.json` 绝对路径，可同时验证原版 DSH 的用量实时刷新、模型切换、设置持久化和子会话。再设定 `DSH_ACP_TEST_COST_METER` 为已安装的 `dsh-cost-meter/package.json` 绝对路径，可验证费用明细。测试使用临时会话、临时账本和模拟 ACP 进程。

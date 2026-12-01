@@ -1,20 +1,18 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { pathToFileURL } from 'node:url'
-import { openOptionStore } from '../lib/option-store.js'
+import { useDshHost } from './fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 
 test('ACP remembers options for each model while retaining explicit session overrides', {
   skip: !hostLocation && 'Set DSH_ACP_TEST_HOST to the absolute path to the installed DSH package.json',
 }, async () => {
-  const requireHost = createRequire(hostLocation)
-  const stock = packageName => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + packageName)).href)
+  const stock = useDshHost(hostLocation)
+  const { openOptionStore } = await import('../lib/option-store.js')
   const { Context } = await stock('cordis')
   const { defineDomain, domainTable } = await stock('dsh-storage-domain')
   const { z } = await import('zod')

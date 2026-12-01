@@ -90,11 +90,20 @@ export class ActiveTurn {
     })
   }
 
-  prompt(request: GenerateOptions, messages: readonly RequestMessage[], input: ContentBlock[], approve: TurnCallbacks['approve']): void {
+  prompt(request: GenerateOptions, messages: readonly RequestMessage[], input: ContentBlock[], approve: TurnCallbacks['approve'], observe?: TurnCallbacks['update']): void {
     if (!this.session) throw new Error('ACP 会话未建立')
     void this.session.prompt(input, {
       approve,
-      update: update => this.events.send({ type: 'update', update }),
+      update: update => {
+        if (this.signal.aborted) return
+        // The ACP prompt can report usage while the DSH stream is paused for a native tool.
+        try {
+          observe?.(update)
+          this.events.send({ type: 'update', update })
+        } catch (error) {
+          this.events.send({ type: 'error', error })
+        }
+      },
     }, this.signal).then(response => {
       if (response.stopReason !== 'cancelled') {
         this.submitted = request

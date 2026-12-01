@@ -22,6 +22,10 @@ export type OptionChange = z.infer<typeof optionChangeSchema>
 export type AcpOption = z.infer<typeof optionSchema>
 export type OptionView = z.infer<typeof optionViewSchema>
 
+export function matchesRoute(route: Route | undefined, { provider, model }: Route): boolean {
+  return route?.provider === provider && route.model === model
+}
+
 export function acceptsOptionValue(option: AcpOption, value: OptionValue): boolean {
   return option.type === 'boolean'
     ? typeof value === 'boolean'

@@ -2,6 +2,16 @@
   min-width: 0;
 }
 
+.dsh-acp-reported-cost {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--dsw-alias-label-secondary);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .dsh-acp-trigger {
   display: flex;
   align-items: center;

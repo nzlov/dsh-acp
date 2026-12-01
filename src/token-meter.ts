@@ -1,14 +1,16 @@
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
-import type { RequestContext, SessionEvent } from '@deepseek-ai/dsh-session/types'
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import Schema from '@deepseek-ai/schemastery'
 import type { z } from 'zod'
 import { latestContextUsage, traceOf } from './history.js'
-import { routeSchema, type Route } from './options.js'
+import { readUsage } from './live-usage.js'
+import { matchesRoute, routeSchema, type Route } from './options.js'
 
 interface PressureState {
-  acpRoute?: Route
+  route?: Route
+  selected?: Route
   contextWindow?: number
   pressureTokens?: number
   sampledSurfaceTokens?: number
@@ -45,10 +47,6 @@ export async function apply(ctx: Context, config: { hostPackage?: string }): Pro
   await ctx.extend({ sessionProjections }).plugin(meter.default).await()
 }
 
-function matchesRoute(route: Route | undefined, { provider, model }: RequestContext): boolean {
-  return route?.provider === provider && route.model === model
-}
-
 function clearSample(state: PressureState): PressureState {
   const { pressureTokens: _used, sampledSurfaceTokens: _surface, ...rest } = state
   return rest
@@ -57,27 +55,46 @@ function clearSample(state: PressureState): PressureState {
 function withAcpUsage(definition: PressureDefinition): PressureDefinition {
   return {
     ...definition,
-    stateVersion: definition.stateVersion + 2,
-    stateSchema: definition.stateSchema.extend({ acpRoute: routeSchema.optional() }),
+    stateVersion: definition.stateVersion + 5,
+    stateSchema: definition.stateSchema.extend({ route: routeSchema.optional(), selected: routeSchema.optional() }),
     apply(state, event) {
-      const next = definition.apply(state, event)
+      if (state.selected && event.type === 'request/context' && !matchesRoute(state.selected, event.data)) return state
+      let next = definition.apply(state, event)
+      const acp = state.route?.provider.startsWith('acp-')
+      if (event.type === 'model/selection') {
+        const { provider, model } = event.data
+        if (matchesRoute(state.route, event.data)) {
+          const { selected: _selected, ...rest } = next
+          return state.selected ? rest : next
+        }
+        if (!acp && !state.selected && !provider.startsWith('acp-')) return next
+        return { ...clearSample(next), selected: { provider, model } }
+      }
       if (event.type === 'request/context') {
         const { provider, model } = event.data
-        if (provider.startsWith('acp-')) {
-          return matchesRoute(state.acpRoute, event.data) ? next : { ...clearSample(next), acpRoute: { provider, model } }
-        }
-        if (state.acpRoute) {
-          const { acpRoute: _previous, ...rest } = clearSample(next)
-          return rest
+        if (state.selected || !matchesRoute(state.route, event.data)) {
+          const { selected: _selected, ...rest } = next
+          next = acp || provider.startsWith('acp-') ? clearSample(rest) : rest
+          next = { ...next, route: { provider, model } }
         }
       }
-      if (!state.acpRoute) return next
+      // A previous request can settle while the next model is already selected.
+      if (next.selected) return clearSample(next)
+      if (!next.route?.provider.startsWith('acp-')) return next
 
-      if (event.type === 'assistant/message' && matchesRoute(state.acpRoute, event.data.message.source)) {
+      const usage = readUsage(event)
+      if (usage && matchesRoute(next.route, usage)) {
+        if (usage.context) {
+          return { ...next, contextWindow: usage.context.size, pressureTokens: usage.context.used, sampledSurfaceTokens: next.surfaceTokens }
+        }
+        if (usage.contextReset || usage.newSession) return clearSample(next)
+      }
+
+      if (event.type === 'assistant/message' && matchesRoute(state.route, event.data.message.source)) {
         const trace = traceOf(event.data.message)
         const sample = trace && latestContextUsage(trace)
         if (sample) {
-          // ACP reports occupancy at the end of the turn. Anchor it after the committed reply.
+          // The streamed reply now belongs to the retained surface.
           return { ...next, contextWindow: sample.size, pressureTokens: sample.used, sampledSurfaceTokens: next.surfaceTokens }
         }
       }

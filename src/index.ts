@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-user-approval'
-import type { ContentBlock, RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk'
+import type { ContentBlock, RequestPermissionRequest, RequestPermissionResponse, SessionUpdate } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import {
   LlmAdapter, LlmError, ReasoningEffortId, ToolCallId, fileHandleText, textOnlyImageText,
@@ -21,6 +21,8 @@ import { ActiveTurn, SessionRouter } from './turn.js'
 import { AcpOptionsController } from './options-controller.js'
 import { optionRemote } from './options-remote.js'
 import { openOptionStore, type OptionStore } from './option-store.js'
+import { acpCostProjection, appendUsage, reportedCost } from './live-usage.js'
+import { matchesRoute } from './options.js'
 
 export { Config }
 export const name = 'dsh-acp'
@@ -156,13 +158,47 @@ class AcpAdapter extends LlmAdapter {
     }
   }
 
-  private publishContextWindow(route: Route, request: GenerateOptions, size: number, host?: HostStep): void {
-    if (!host) return
-    const { session } = host.agent
+  private publishContextWindow(route: Route, request: Pick<GenerateOptions, 'provider' | 'model'>, size: number, session: Agent['session']): void {
     const context = session.requestContext()
     if (context?.provider !== request.provider || context.model !== request.model) return
     this.rememberContextWindow(route, request.model, size, Date.now())
-    if (context.contextWindow !== size) session.append('request/context', { ...context, contextWindow: size })
+    if (context.contextWindow !== size) {
+      const { acpUsage: _usage, ...metadata } = context
+      session.append('request/context', { ...metadata, contextWindow: size })
+    }
+  }
+
+  private matchesActiveRoute(host: HostStep, active: ActiveTurn): boolean {
+    const { agent } = host
+    return this.router.get(agent.id) === active
+      && matchesRoute(agent.session.requestContext(), active) && matchesRoute(agent.model.current(), active)
+  }
+
+  private observeUsage(route: Route, host: HostStep, active: ActiveTurn, newSession: boolean) {
+    const { provider, model } = active
+    const { session } = host.agent
+    if (newSession && this.matchesActiveRoute(host, active)) appendUsage(session, { provider, model, newSession: true })
+
+    let lastContext: ReturnType<typeof contextUsage>
+    let lastCost: ReturnType<typeof reportedCost>
+    return (update: SessionUpdate) => {
+      if (update.sessionUpdate !== 'usage_update' || !this.matchesActiveRoute(host, active)) return
+      const context = contextUsage(update)
+      const cost = reportedCost(update.cost)
+      const contextChanged = context && (lastContext?.used !== context.used || lastContext.size !== context.size)
+      const costChanged = cost && (lastCost?.amount !== cost.amount || lastCost.currency !== cost.currency)
+      if (!contextChanged && !costChanged) return
+      appendUsage(session, {
+        provider, model,
+        ...(contextChanged && { context }),
+        ...(costChanged && { cost }),
+      })
+      if (contextChanged) {
+        lastContext = context
+        this.rememberContextWindow(route, model, context.size, Date.now())
+      }
+      if (costChanged) lastCost = cost
+    }
   }
 
   private hostStep(request: GenerateOptions): HostStep | undefined {
@@ -237,6 +273,13 @@ class AcpAdapter extends LlmAdapter {
       if (run.updates[index].sessionUpdate === 'usage_update') run.updates.splice(index, 1)
     }
     if (updated) run.updates.push({ sessionUpdate: 'usage_update', ...updated })
+    if (host && this.matchesActiveRoute(host, run)) {
+      const { provider, model } = run
+      appendUsage(host.agent.session, {
+        provider, model, ...(updated ? { context: updated } : { contextReset: true }),
+      })
+      if (updated) this.rememberContextWindow(this.route(provider), model, updated.size, Date.now())
+    }
     const checkpoint = host?.checkpoint
     if (host && checkpoint?.remoteSessionId === session.id && checkpoint.model === run.model) {
       const { usage: _previousUsage, ...rest } = checkpoint
@@ -451,8 +494,9 @@ class AcpAdapter extends LlmAdapter {
         }
         if (!prompt.length) throw new LlmError('ACP 请求没有尚未送达的输入', 'INVALID_REQUEST')
         const initialWindow = session.contextWindow()
-        if (initialWindow !== undefined) this.publishContextWindow(route, request, initialWindow, host)
-        active.prompt(request, inputs, prompt, permission => this.approve(host, permission, active.signal))
+        if (host && initialWindow !== undefined) this.publishContextWindow(route, request, initialWindow, host.agent.session)
+        active.prompt(request, inputs, prompt, permission => this.approve(host, permission, active.signal),
+          host && this.observeUsage(route, host, active, !session.resumed))
       } else {
         const pending = run.waiting
         if (!pending) throw new Error('ACP 回合尚未交付原生工具续步')
@@ -480,8 +524,6 @@ class AcpAdapter extends LlmAdapter {
         if (event.type === 'update') {
           const update = event.update
           if (persistentUpdates(update)) run.updates.push(update)
-          const context = contextUsage(update)
-          if (context) this.publishContextWindow(route, request, context.size, host)
           if (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') {
             if (update.content.type === 'text') {
               yield* blocks.delta(update.sessionUpdate === 'agent_thought_chunk' ? 'reasoning' : 'text', update.content.text)
@@ -525,7 +567,8 @@ class AcpAdapter extends LlmAdapter {
               throw new LlmError('ACP 当前输入超过目标模型的上下文预算', 'CONTEXT_WINDOW_EXCEEDED')
             }
             if (prompt.length) {
-              active.prompt(request, additional, prompt, permission => this.approve(host, permission, active.signal))
+              active.prompt(request, additional, prompt, permission => this.approve(host, permission, active.signal),
+                this.observeUsage(route, host, active, false))
               continue
             }
           }
@@ -572,6 +615,9 @@ export function apply(ctx: Context, config: Config): void {
   const adapter = new AcpAdapter(ctx, config)
   if (adapter.routes.size === 0) return
   ctx.llm.registerAdapter([...adapter.routes.keys()], adapter)
+  ctx.inject(['sessionProjections'], async scope => {
+    await scope.sessionProjections.register(acpCostProjection)
+  })
   ctx.on('agent/created', ({ agent, source }) => {
     if (source !== 'startup') adapter.restoreContextWindows(agent)
     return undefined

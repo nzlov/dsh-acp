@@ -4,21 +4,25 @@ import { IconChevronDownOutlineRegular, MenuSurface, Switch, useDismissOnOutside
 import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { useEffect, useId, useRef, useState, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
+import type { ReportedCost } from './live-usage.js'
 import type { AcpOption, OptionChange, OptionValue, OptionView } from './options.js'
 import { optionRemote } from './options-remote.js'
 import menuStyles from './options-menu.css'
 
 const slot = 'conversation.input.right'
+const costSlot = 'conversation.composer.dock'
 const namespace = 'dsh-acp.options'
 const en = {
   settings: 'Options', retry: 'Retry',
   normal: 'Normal', fast: 'Fast', enabled: 'On', disabled: 'Off',
   default: 'Default', plan: 'Plan',
+  reportedCost: 'Agent-reported session cost',
 }
 const zh: typeof en = {
   settings: '选项', retry: '重试',
   normal: '普通', fast: '快速', enabled: '开启', disabled: '关闭',
   default: '默认', plan: '计划',
+  reportedCost: '底座上报的累计费用',
 }
 
 interface ConfigActions {
@@ -33,17 +37,28 @@ interface SlotProps extends ConfigActions {
   t(key: keyof typeof en): string
 }
 
+interface CostSlotProps {
+  useProjection(key: 'acpReportedCost'): { cost?: ReportedCost } | undefined
+  t(key: keyof typeof en): string
+}
+
 interface ClientContext extends Context {
   remote: TypertClientRemote
   locale: { register(name: string, dictionaries: Record<string, typeof en>): () => void }
   slots: {
-    inject(name: typeof slot, register: () => (() => void)): () => void
+    inject(name: typeof slot | typeof costSlot, register: () => (() => void)): () => void
     register(entry: {
       name: typeof slot
       id: string
       locale: string
       inject(sessionId: string): ConfigActions
     }, component: ComponentType<SlotProps>): () => void
+    register(entry: {
+      name: typeof costSlot
+      id: string
+      locale: string
+      order: number
+    }, component: ComponentType<CostSlotProps>): () => void
   }
 }
 
@@ -60,6 +75,17 @@ export async function apply(ctx: ClientContext): Promise<void> {
     return () => style.remove()
   }, 'dsh-acp: options menu styles')
   ctx.inject(['remote.acpOptions'], scope => registerOptions(scope as ClientContext))
+  ctx.slots.inject(costSlot, () => ctx.slots.register({
+    name: costSlot, id: 'dsh-acp-reported-cost', locale: namespace, order: 10,
+  }, ReportedCostSlot))
+}
+
+function ReportedCostSlot({ useProjection, t }: CostSlotProps) {
+  const cost = useProjection('acpReportedCost')?.cost
+  if (!cost) return null
+  const value = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 8 }).format(cost.amount)
+  const label = `${t('reportedCost')} ${value} ${cost.currency}`
+  return <span className="dsh-acp-reported-cost" title={label}>{label}</span>
 }
 
 function registerOptions(ctx: ClientContext): void {

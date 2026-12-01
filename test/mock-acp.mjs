@@ -1,14 +1,15 @@
-import { appendFile, readFile, writeFile } from 'node:fs/promises'
+import { appendFile, readFile, watch, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
-const [backend, state] = process.argv.slice(2)
+const [backend, state, usageMode] = process.argv.slice(2)
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
 const loadOnly = backend === 'load-only'
 const supportsCompact = backend === 'compact'
+const usageOnlyOnFill = usageMode === 'usage-only-on-fill'
 const compactWindow = 2_048
 const model = backend + '-model'
 const initialModel = backend === 'agy' ? 'agy-initial-model' : model
@@ -50,7 +51,7 @@ const record = value => appendFile(join(state, 'requests.jsonl'), JSON.stringify
 const reportCompactState = used => {
   compactUsed = used
   update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: 'Compact the session' }] })
-  reportContext(used, compactWindow)
+  if (!usageOnlyOnFill) reportContext(used, compactWindow)
 }
 const saveSession = used => writeFile(join(state, sessionId), JSON.stringify({ backend, model, used }))
 
@@ -72,7 +73,7 @@ async function fixturePermission() {
   if (outcome?.outcome?.optionId !== 'once') throw new Error('missing one-time native approval')
 }
 
-async function fixtureTool() {
+async function fixtureTool(value = 'committed native result') {
   const server = mcpServers.find(candidate => candidate.name === 'dsh')
   if (!server) throw new Error('missing DSH MCP bridge')
   const connection = new Client({ name: 'mock-acp', version: '1' })
@@ -81,11 +82,24 @@ async function fixtureTool() {
     await connection.connect(transport)
     const { tools } = await connection.listTools()
     if (!tools.some(tool => tool.name === 'fixture_echo')) throw new Error('native tool was not advertised')
-    const result = await connection.callTool({ name: 'fixture_echo', arguments: { value: 'committed native result' } })
+    const result = await connection.callTool({ name: 'fixture_echo', arguments: { value } })
     if (result.isError) throw new Error(JSON.stringify(result))
     return result.content[0].text
   } finally {
     await connection.close()
+  }
+}
+
+async function reportWhileToolRuns() {
+  for await (const event of watch(state, { signal: AbortSignal.timeout(5_000) })) {
+    if (event.filename !== 'live-usage-tool-started') continue
+    const cost = { amount: 0.03, currency: 'USD' }
+    const size = promptWindows[selectedModel]
+    reportContext(28_000, size, cost)
+    reportContext(28_000, size, cost)
+    reportContext(40_000, size, cost)
+    reportContext(40_000, size, { amount: 0.045, currency: 'USD' })
+    return
   }
 }
 
@@ -140,10 +154,11 @@ async function request(method, params) {
       await record({ method, sessionId, effort, promptText, ...(backend === 'codex' && { fast, collaborationMode }) })
       if (supportsCompact) {
         const isCompaction = promptText.length === 1 && promptText[0] === '/compact'
+        const fillsContext = promptText.at(-1) === 'Fill the fixture context.'
         if (isCompaction) compactUsed = 64
-        else if (promptText.at(-1) === 'Fill the fixture context.') compactUsed = compactWindow
+        else if (fillsContext) compactUsed = compactWindow
         await saveSession(compactUsed)
-        reportContext(compactUsed, compactWindow)
+        if (!usageOnlyOnFill || fillsContext) reportContext(compactUsed, compactWindow)
         chunk('agent_message_chunk', isCompaction ? 'Fixture compacted the session' : 'Compact fixture reply')
         return { stopReason: 'end_turn' }
       }
@@ -151,6 +166,11 @@ async function request(method, params) {
       if (promptText.at(-1) === 'cancel me') {
         chunk('agent_message_chunk', 'pending user cancellation')
         return await new Promise(resolve => { note = resolve })
+      }
+      if (backend === 'late-usage' && promptText.at(-1) === 'report live usage during a native tool') {
+        const [, result] = await Promise.all([reportWhileToolRuns(), fixtureTool('hold for live usage')])
+        chunk('agent_message_chunk', backend + ': ' + result)
+        return { stopReason: 'end_turn' }
       }
       if (promptText.at(-1) === 'use the native tool') {
         await fixturePermission()

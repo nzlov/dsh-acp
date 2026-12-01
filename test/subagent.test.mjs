@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import * as ACP from '../lib/index.js'
+import { useDshHost } from './fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const fixture = fileURLToPath(new URL('./fixtures/subagent-acp.mjs', import.meta.url))
@@ -21,8 +20,8 @@ test('switching ACP agents in the same DSH turn carries the child result and ori
   () => verifySubagent({ switchBackend: true }))
 
 async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
-  const requireHost = createRequire(hostLocation)
-  const stock = name => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + name)).href)
+  const stock = useDshHost(hostLocation)
+  const ACP = await import('../lib/index.js')
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-subagent-'))
