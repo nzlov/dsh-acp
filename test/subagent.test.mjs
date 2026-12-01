@@ -14,12 +14,18 @@ const testOptions = {
   timeout: 30_000,
 }
 
-test('ACP tools create a native DSH child and resume its parent in the same turn', testOptions, () => verifySubagent())
-test('ACP run_code creates a native DSH child and resumes its parent through PTC', testOptions, () => verifySubagent({ ptc: true }))
+test('ACP tools create a native DSH child and resume its parent in the same turn', testOptions, t => verifySubagent(t))
+test('ACP run_code creates a native DSH child and resumes its parent through PTC', testOptions, t => verifySubagent(t, { ptc: true }))
 test('switching ACP agents in the same DSH turn carries the child result and original user input', testOptions,
-  () => verifySubagent({ switchBackend: true }))
+  t => verifySubagent(t, { switchBackend: true }))
+test('a confirmed slash command does not block its child result on another ACP backend', testOptions,
+  t => verifySubagent(t, { slash: true, switchBackend: true }))
+test('a confirmed slash command runs once when its child result opens a fresh session on the same backend', testOptions,
+  t => verifySubagent(t, { slash: true, newOnly: true }))
+test('the DSH session log preserves a slash command receipt across an ACP plugin reload', testOptions,
+  t => verifySubagent(t, { slash: true, newOnly: true, reload: true }))
 
-async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
+async function verifySubagent(t, { ptc = false, switchBackend = false, slash = false, newOnly = false, reload = false } = {}) {
   const stock = useDshHost(hostLocation)
   const ACP = await import('../lib/index.js')
   const { Context } = await stock('cordis')
@@ -41,6 +47,7 @@ async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
     await install('dsh-tools')
     await install('dsh-agent')
     await install('dsh-agent-loop')
+    if (slash) await install('dsh-commands')
     await install('dsh-fs-local')
     await install('dsh-working-directory', { defaultDirectory: directory })
     await install('dsh-subagent')
@@ -56,13 +63,15 @@ async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
     } else {
       await install('dsh-tool-executor-native')
     }
-    await ctx.plugin(ACP, { agents: (switchBackend ? ['child-fixture', 'replacement'] : ['child-fixture']).map(id => ({
-      id, command: process.execPath, args: [fixture, directory, id, ptc ? 'ptc' : 'native'], cwd: directory,
+    const agents = (switchBackend ? ['child-fixture', 'replacement'] : ['child-fixture']).map(id => ({
+      id, command: process.execPath, args: [fixture, directory, id, ptc ? 'ptc' : 'native', newOnly ? 'new-only' : 'resume'], cwd: directory,
       ...(ptc && { permissionOptions: {
         'workspace-write:ask': { mode: 'workspace-ask' },
         'workspace-write:never': { mode: 'workspace-never' },
       } }),
-    })) }).await()
+    }))
+    let acp = ctx.plugin(ACP, { agents })
+    await acp.await()
 
     const { agent } = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: route })
     let child
@@ -76,9 +85,21 @@ async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
       // Release the fixture only after the parent's first reply has committed.
       await writeFile(join(directory, 'parent-stopping'), '')
       await ctx.subagents.waitForTreeWork(agent)
+      if (reload) {
+        // No continuation storage service is mounted in this fixture. Only the DSH session log survives.
+        await acp.dispose()
+        acp = ctx.plugin(ACP, { agents })
+        await acp.await()
+      }
     })
-    const input = 'Delegate via DSH'
-    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: input }] }))
+    const input = slash ? '/delegate' : 'Delegate via DSH'
+    if (slash) {
+      await t.waitFor(() => assert.ok(ctx.commands.list(agent).some(command => command.name === 'delegate')), { timeout: 5_000 })
+      const execution = await ctx.commands.execute(agent, input, [], t.signal)
+      assert.equal(execution?.result.kind, 'success')
+    } else {
+      agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: input }] }))
+    }
     await agent.whenIdle()
     const parentEvents = agent.session.snapshotEvents()
     const firstTurn = parentEvents.find(event => event.type === 'turn/end')
@@ -123,7 +144,12 @@ async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
     assert.notEqual(childBinding.remoteSessionId, parentBinding.remoteSessionId)
 
     const wire = (await readFile(join(directory, 'subagent-requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
-    const parentPrompt = wire.find(event => event.method === 'session/prompt' && event.textBlocks.includes(input))
+    const parentPrompts = wire.filter(event => event.method === 'session/prompt' && event.textBlocks.includes(input))
+    const [parentPrompt] = parentPrompts
+    if (slash) {
+      assert.equal(parentPrompts.length, 1, 'a confirmed slash command must only reach one ACP session')
+      assert.deepEqual(parentPrompt.textBlocks, [input])
+    }
     const continuation = wire.filter(event => event.method === 'session/prompt').at(-1)
     const continuationText = continuation.textBlocks.filter(block => !block.startsWith('To delegate work to a child session visible in DSH,'))
     const noticeText = notice.data.content.map(block => block.text)
@@ -135,12 +161,13 @@ async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
     }
     assert.equal(continuation.sessionId, parentBinding.remoteSessionId)
     assert.doesNotMatch(continuationText.join('\n'), /started subagent investigator|Complete the delegated task/)
-    if (switchBackend) {
-      assert.equal(continuation.backend, 'replacement')
+    if (switchBackend || newOnly) {
+      assert.equal(continuation.backend, switchBackend ? 'replacement' : 'child-fixture')
       assert.notEqual(continuation.sessionId, parentPrompt.sessionId)
       assert.ok(continuationText.some(block => block.startsWith('DSH 会话交接')
         && block.includes('The parent delegated the fixture inspection.')))
-      assert.deepEqual(continuationText.slice(-noticeText.length - 1), [input, ...noticeText])
+      const expected = slash ? noticeText : [input, ...noticeText]
+      assert.deepEqual(continuationText.slice(-expected.length), expected)
       assert.equal(continuationText.join('\n').split('ACP child completed the task').length - 1, 1)
     } else {
       assert.equal(continuation.backend, 'child-fixture')

@@ -11,12 +11,16 @@ const loadOnly = backend === 'load-only'
 const supportsCompact = backend === 'compact'
 const usageOnlyOnFill = usageMode === 'usage-only-on-fill'
 const compactWindow = 2_048
-const model = backend + '-model'
+const slashFixture = backend === 'slash-a' || backend === 'slash-b'
+const model = slashFixture ? 'shared-model' : backend + '-model'
 const initialModel = backend === 'agy' ? 'agy-initial-model' : model
 const resetOnResumeModel = 'agy-reset-on-resume-model'
 const modelIds = backend === 'agy' ? [initialModel, model, resetOnResumeModel] : [model]
+if (backend === 'slash-a') modelIds.push('alternate-model')
 const modelOptions = modelIds.map(id => ({ value: id, name: id }))
-const catalogWindows = { 'codex-model': 500_000, 'agy-initial-model': 350_000, 'agy-model': 200_000 }
+const catalogWindows = slashFixture
+  ? { 'shared-model': 128_000, 'alternate-model': 96_000 }
+  : { 'codex-model': 500_000, 'agy-initial-model': 350_000, 'agy-model': 200_000 }
 const promptWindows = { 'agy-model': 250_000, 'late-usage-model': 160_000 }
 const promptContextTokens = { 'codex-model': 157_000, 'agy-model': 92_000, 'late-usage-model': 40_000 }
 let sessionId
@@ -27,6 +31,7 @@ let effort = 'low'
 let fast = false
 let collaborationMode = 'default'
 let compactUsed = 0
+let sessionCommands
 const pending = new Map()
 
 const configOptions = () => [
@@ -53,7 +58,19 @@ const reportCompactState = used => {
   update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: 'Compact the session' }] })
   if (!usageOnlyOnFill) reportContext(used, compactWindow)
 }
-const saveSession = used => writeFile(join(state, sessionId), JSON.stringify({ backend, model, used }))
+const saveSession = used => writeFile(join(state, sessionId), JSON.stringify({ backend, model, used, sessionCommands }))
+
+const slashCompact = { name: 'compact', description: 'Compact this ACP session' }
+function slashCommands() {
+  if (selectedModel === 'alternate-model') return [{ name: 'outline', description: 'Outline with the alternate model' }]
+  if (backend === 'slash-b') return [{ name: 'review', description: 'Review a commit range', input: { hint: 'base..head' } }]
+  return sessionCommands ?? [
+    { name: 'review', description: 'Review working tree changes', input: { hint: 'paths to review' } },
+    slashCompact,
+    { name: 'model', description: 'Choose the ACP model', input: { hint: 'model name' } },
+  ]
+}
+const reportSlashCommands = () => update({ sessionUpdate: 'available_commands_update', availableCommands: slashCommands() })
 
 async function fixturePermission() {
   const id = 'fixture-approval'
@@ -108,11 +125,18 @@ async function request(method, params) {
     case 'initialize':
       return { protocolVersion: 1, agentCapabilities: {
         loadSession: true, sessionCapabilities: { close: {}, ...(!loadOnly && { resume: {} }) },
+        ...(backend === 'slash-b' && { promptCapabilities: { image: true } }),
       } }
     case 'session/new':
       sessionId = randomUUID()
       mcpServers = params.mcpServers
       await saveSession(0)
+      if (slashFixture) {
+        await record({ method, sessionId })
+        // Some agents advertise after the session/new response.
+        if (backend === 'slash-b') setTimeout(reportSlashCommands, 20)
+        else reportSlashCommands()
+      }
       if (supportsCompact) reportCompactState(0)
       else reportContext(0)
       return loadOnly ? { sessionId } : { sessionId, configOptions: configOptions() }
@@ -125,6 +149,10 @@ async function request(method, params) {
       mcpServers = params.mcpServers
       if (selectedModel === resetOnResumeModel) selectedModel = initialModel
       await record({ method, sessionId })
+      if (slashFixture) {
+        sessionCommands = previous.sessionCommands
+        reportSlashCommands()
+      }
       if (loadOnly) return {}
       if (supportsCompact) {
         reportCompactState(previous.used)
@@ -139,6 +167,7 @@ async function request(method, params) {
     case 'session/set_config_option':
       if (params.configId === 'model') {
         selectedModel = params.value
+        if (slashFixture) reportSlashCommands()
         // This fixture mirrors AGY switches that next report usage on resume.
         if (backend !== 'agy') reportContext(0)
       }
@@ -151,6 +180,19 @@ async function request(method, params) {
       return { configOptions: configOptions() }
     case 'session/prompt': {
       const promptText = params.prompt.map(block => block.text).filter(Boolean)
+      if (slashFixture) {
+        await record({ method, sessionId, model: selectedModel, prompt: params.prompt })
+        const [command] = (promptText[0] ?? '').split(/\s/u, 1)
+        if (command === '/model' || command === '/compact') {
+          sessionCommands = command === '/compact' ? [] : [
+            slashCompact, { name: 'review', description: 'Recheck review findings', input: { hint: 'finding IDs' } },
+          ]
+          await saveSession(0)
+          reportSlashCommands()
+        }
+        chunk('agent_message_chunk', backend + ' reply')
+        return { stopReason: 'end_turn' }
+      }
       await record({ method, sessionId, effort, promptText, ...(backend === 'codex' && { fast, collaborationMode }) })
       if (supportsCompact) {
         const isCompaction = promptText.length === 1 && promptText[0] === '/compact'

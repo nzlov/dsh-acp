@@ -1,11 +1,117 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { fileHandleText } from '@deepseek-ai/dsh-llm'
-import { buildContinuationPrompt, prefixHash, resumeFrom } from '../lib/history.js'
+import { fileHandleText, projectFilesToText } from '@deepseek-ai/dsh-llm'
+import { buildContinuationPrompt, continuationInputs, nextPromptInputs, prefixHash, resumeFrom } from '../lib/history.js'
 import { turnUsage } from '../lib/stream.js'
 
 const text = value => [{ type: 'text', text: value }]
 const user = (id, value) => ({ id, role: 'user', source: { kind: 'user' }, content: text(value) })
+
+const command = (id, name, value = `/${name}`) => ({
+  ...user(id, value), source: { kind: 'acp-command', name, provider: 'acp-codex', model: 'model' },
+})
+
+test('pending inputs retain their order and split ordinary messages from individual ACP commands', () => {
+  const raw = '/review  "a b"'
+  const plain = user('typed', raw)
+  const child = { ...user('notice', '/result'), source: { kind: 'subagent-settled' } }
+  const confirmed = command('done', 'compact')
+  const first = command('c1', 'review', raw)
+  const resent = command('c2', 'review', raw)
+  const last = user('last', 'Continue with the review.')
+  const request = {
+    sessionId: 'session-fixture', provider: 'acp-codex', model: 'model',
+    messages: [confirmed, plain, child, first, first, resent, last, confirmed],
+  }
+  const inputs = continuationInputs(request, {
+    kind: 'resume', after: 0, currentInputIds: new Set(), confirmedInputIds: new Set([confirmed.id]),
+  })
+
+  assert.deepEqual(inputs, [plain, child, first, resent, last])
+  assert.deepEqual(nextPromptInputs(inputs), [plain, child])
+  assert.deepEqual(nextPromptInputs(inputs.slice(2)), [first])
+  assert.deepEqual(nextPromptInputs(inputs.slice(3)), [resent])
+  assert.deepEqual(nextPromptInputs(inputs.slice(4)), [last])
+  assert.deepEqual(nextPromptInputs([]), [])
+})
+
+test('an ACP command is the sole verbatim text block on initial, handoff and resumed prompts', async () => {
+  const first = command('c1', 'review', '/review  "a b"\t中文\n第二行  ')
+  const second = command('c2', 'compact')
+  const request = {
+    sessionId: 'session-fixture', provider: 'acp-codex', model: 'model',
+    system: 'Model instructions.', tools: [{ name: 'run_code' }],
+    messages: [first, second, user('next', 'Follow up afterwards.')],
+  }
+  const policy = { after: 0, currentInputIds: new Set(request.messages.map(message => message.id)), hasToolBridge: true }
+  const noImage = () => assert.fail('no image expected')
+  const signal = AbortSignal.timeout(100)
+  for (const kind of ['initial', 'handoff', 'resume']) {
+    assert.deepEqual(await buildContinuationPrompt(request, { ...policy, kind }, false, noImage, signal), first.content)
+  }
+  const resumed = { ...policy, kind: 'resume', contextKind: 'handoff' }
+  assert.deepEqual(await buildContinuationPrompt(request, resumed, false, noImage, signal, [second]), second.content)
+  const complete = { ...resumed, confirmedInputIds: new Set(request.messages.map(message => message.id)) }
+  assert.deepEqual(await buildContinuationPrompt(request, complete, false, noImage, signal), [])
+})
+
+test('an ACP command sends its own image and projected file after the verbatim command text', async () => {
+  const raw = '/review  "screenshot and notes"\t'
+  const base64 = 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs='
+  const data = Buffer.from(base64, 'base64')
+  const image = { attachmentId: 'image-current', name: 'current.gif', mediaType: 'image/gif', width: 1, height: 1, bytes: data.length }
+  const file = { attachmentId: `sha256:${'b'.repeat(64)}`, name: 'notes.txt', bytes: 5 }
+  const path = '/work/notes.txt'
+  const review = command('c1', 'review', raw)
+  review.content.push({ type: 'image', attachment: image }, { type: 'file', attachment: file })
+  const messages = projectFilesToText([review, user('next', 'Follow up afterwards.')], () => path)
+  const request = { sessionId: 'session-fixture', system: 'Model instructions.', tools: [{ name: 'run_code' }], messages }
+  const policy = { after: 0, currentInputIds: new Set(messages.map(message => message.id)), hasToolBridge: true }
+  const readImage = async ref => {
+    assert.deepEqual(ref, image)
+    return { ref, data }
+  }
+  const expected = [...text(raw), { type: 'image', mimeType: 'image/gif', data: base64 }, ...text(fileHandleText(file, path))]
+  for (const kind of ['initial', 'handoff', 'resume']) {
+    const blocks = await buildContinuationPrompt(request, { ...policy, kind }, true, readImage, AbortSignal.timeout(100))
+    assert.deepEqual(blocks, expected, kind)
+  }
+})
+
+test('resuming after a command can supply the deferred prefix on the next ordinary batch', async () => {
+  const previous = user('old', 'Do not overwrite the draft.')
+  const delivered = command('done', 'review')
+  const plain = user('typed', '/review  written as ordinary user input')
+  const laterCommand = command('queued', 'compact')
+  const laterInput = user('future', 'This input must wait for its turn.')
+  const request = {
+    sessionId: 'session-fixture', provider: 'acp-codex', model: 'model',
+    system: 'Model instructions.', tools: [{ name: 'run_code' }],
+    messages: [previous, delivered, plain, laterCommand, laterInput],
+  }
+  const policy = {
+    kind: 'resume', after: 1, currentInputIds: new Set(), confirmedInputIds: new Set([delivered.id]), hasToolBridge: true,
+  }
+  const build = options => buildContinuationPrompt(request, { ...policy, ...options }, false,
+    () => assert.fail('no image expected'), AbortSignal.timeout(100))
+
+  assert.deepEqual(await build(), plain.content)
+  const [system, guide, ...initial] = await build({ contextKind: 'initial' })
+  assert.equal(system.text, request.system)
+  assert.match(guide.text, /run_code/)
+  assert.deepEqual(initial, plain.content)
+  const [handoffGuide, summary, ...handoffInput] = await build({ contextKind: 'handoff' })
+  assert.deepEqual(handoffGuide, guide)
+  assert.match(summary.text, /^DSH 会话交接/)
+  assert.ok(summary.text.includes(previous.content[0].text))
+  assert.ok(summary.text.includes(request.system))
+  assert.ok(!summary.text.includes(laterInput.content[0].text))
+  assert.deepEqual(handoffInput, plain.content)
+
+  const currentInputIds = new Set([plain.id, laterCommand.id, laterInput.id])
+  assert.deepEqual(await build({ kind: 'initial', currentInputIds }), [system, guide, ...plain.content])
+  assert.deepEqual(await build({ kind: 'handoff', currentInputIds }), [handoffGuide, summary, ...plain.content])
+})
 
 test('handoff preserves user quotes by ID and keeps the current inputs intact', async () => {
   const repeated = 'Keep the existing API.'
@@ -185,6 +291,10 @@ test('a binding only resumes a matching committed DSH prefix in its original ses
   assert.equal(resumeFrom(next, key, undefined), undefined)
   assert.equal(resumeFrom({ ...next, provider: 'acp-agy' }, key, 'a1'), undefined)
   assert.equal(resumeFrom({ ...next, messages: [user('u1', 'rewritten'), ...next.messages.slice(1)] }, key, 'a1'), undefined)
+  for (const pendingContext of ['initial', 'handoff']) {
+    previousAssistant.source.replayState.response.binding.pendingContext = pendingContext
+    assert.deepEqual(resumeFrom(next, key, new Set(['a1'])), { id: 'remote-id', after: 2, pendingContext })
+  }
 })
 
 test('use reported turn tokens without double counting cached tokens or fabricating absent usage', () => {

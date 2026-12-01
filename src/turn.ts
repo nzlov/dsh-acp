@@ -44,6 +44,9 @@ export class ActiveTurn {
   readonly signal: AbortSignal
   readonly updates: SessionUpdate[] = []
   readonly deliveredInputs = new Set<string>()
+  readonly confirmedCommandIds = new Set<string>()
+  remainingInputIds = new Set<string>()
+  pendingContext?: Binding['pendingContext']
   readonly binding?: Omit<Binding, 'prefix' | 'remoteSessionId'>
   submitted?: GenerateOptions
   compacted = false
@@ -107,7 +110,11 @@ export class ActiveTurn {
     }, this.signal).then(response => {
       if (response.stopReason !== 'cancelled') {
         this.submitted = request
-        for (const message of messages) if (message.id) this.deliveredInputs.add(message.id)
+        for (const message of messages) {
+          if (!message.id) continue
+          this.deliveredInputs.add(message.id)
+          if (message.source?.kind === 'acp-command') this.confirmedCommandIds.add(message.id)
+        }
       }
       this.events.send({ type: 'done', response })
     }, error => this.events.send({ type: 'error', error }))

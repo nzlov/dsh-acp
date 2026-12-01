@@ -27,6 +27,10 @@ Codex 路由使用 `@agentclientprotocol/codex-acp` 提供的 `codex-acp` 命令
 
 Web 输入框在模型名称左侧用一个菜单显示当前底座的可选设置。按钮显示已选值，例如 Codex 的「普通/默认」。模型与推理档位由 DSH 原生选择器保存。同一会话切回已用过的 ACP 模型时，会恢复该底座和模型最近选择且仍受支持的推理档位。主动选择「Default」会清除该模型的推理档位记忆。ACP 扩展选项按底座和模型记住最近选择，新会话会继承这些设置，已有会话的明确选择优先。设置从该模型的下一个 ACP 回合生效。
 
+在 DSH 输入框键入 `/` 可查看当前 ACP 底座通过 `available_commands_update` 公布的指令。选中带参数的指令后，输入框显示底座提供的提示。例如，底座公布 `review` 时可直接输入 `/review src/`。切换底座或模型后，菜单随当前会话更新。[ACP 斜杠指令协议](https://agentclientprotocol.com/protocol/v1/slash-commands)
+
+DSH 已占用的名字保留给原生命令。例如，同时有两种压缩命令时，`/compact` 执行 DSH 压缩，`/acp-compact` 调用 ACP 的 `/compact`。插件使用底座原名发送指令，保留参数中的空格和换行。带参数的指令可随附图片或文件，沿用当前模型的附件处理方式。回复、工具调用和审批都在当前会话中进行。
+
 ### 会话权限
 
 每次打开或续接 ACP 会话时，插件读取 DSH 会话的有效沙箱模式和审批策略。通过 DSH 权限菜单切换后，下一轮启动的底座使用新权限。已在执行的底座进程沿用启动时的权限。
@@ -70,7 +74,7 @@ permissionOptions:
 
 同一底座按公布的 ACP 能力使用 `session/resume` 或 `session/load`。插件在底座确认处理输入后记录续接位置，续接时按消息 ID 发送未送达的输入。同一 DSH 回合中的子任务结果可继续发送给原 ACP 会话。内容相同但消息 ID 不同的输入会分别送达。
 
-需要新建 ACP 会话时，插件从 DSH 历史和原生压缩摘要生成简短交接，优先摘录明确的用户约束、否定的方案和未决事项。交接可包含此前报告的进度、验证结果和产物引用。发送时附上本轮原始输入及触发本轮的子任务消息。完整记录可在原 DSH 会话查阅。图片按底座能力映射为 ACP 图片输入。
+需要新建 ACP 会话时，插件从 DSH 历史和原生压缩摘要生成简短交接，优先摘录明确的用户约束、否定的方案和未决事项。交接可包含此前报告的进度、验证结果和产物引用。发送时附上本轮普通输入及触发本轮的子任务消息。重建时按消息 ID 跳过底座已经确认的斜杠指令。完整记录可在原 DSH 会话查阅。图片按底座能力映射为 ACP 图片输入。
 
 上下文预算优先使用 ACP 上报的容量和用量。预算不足时，已续接的会话优先使用底座公布的原生压缩命令。新建会话优先缩短交接。底座的请求限制可通过 `maxPromptRequestBytes` 和 `maxPromptTextCharacters` 配置。已识别的 Codex ACP 默认按 1,048,576 个文本字符检查。ACP 未提供模型 tokenizer 时，上下文预算使用估算值。
 
@@ -84,4 +88,4 @@ permissionOptions:
 
 ## 本地验证
 
-运行 `npm run check` 验证会话交接与用量转换。设定 `DSH_ACP_TEST_HOST` 为已安装的 `@deepseek-ai/dsh/package.json` 绝对路径，可同时验证原版 DSH 的用量实时刷新、模型切换、设置持久化和子会话。再设定 `DSH_ACP_TEST_COST_METER` 为已安装的 `dsh-cost-meter/package.json` 绝对路径，可验证费用明细。测试使用临时会话、临时账本和模拟 ACP 进程。
+运行 `npm run check` 验证会话交接与用量转换。设定 `DSH_ACP_TEST_HOST` 为已安装的 `@deepseek-ai/dsh/package.json` 绝对路径，可同时验证原版 DSH 的斜杠指令发现与执行、用量实时刷新、模型切换、设置持久化和子会话。再设定 `DSH_ACP_TEST_COST_METER` 为已安装的 `dsh-cost-meter/package.json` 绝对路径，可验证费用明细。测试使用临时会话、临时账本和模拟 ACP 进程。

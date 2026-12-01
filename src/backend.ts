@@ -1,5 +1,5 @@
 import type {
-  ContentBlock, McpServer, PromptResponse, RequestPermissionRequest,
+  AvailableCommand, ContentBlock, McpServer, PromptResponse, RequestPermissionRequest,
   RequestPermissionResponse, SessionUpdate,
 } from '@agentclientprotocol/sdk'
 import type { AcpOption, OptionValue } from './options.js'
@@ -45,6 +45,9 @@ export interface BackendSession {
   readonly id: string
   readonly resumed: boolean
   readonly image: boolean
+  readonly availableCommands?: readonly AvailableCommand[]
+  observeCommands(listener: (commands: readonly AvailableCommand[]) => void, signal: AbortSignal): Promise<void>
+  waitForCommands(signal: AbortSignal, timeoutMs?: number): Promise<readonly AvailableCommand[] | undefined>
   models(): BackendModel[]
   contextWindow(): number | undefined
   contextUsage(): { used: number; size: number } | undefined

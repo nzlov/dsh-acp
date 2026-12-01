@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
-const [directory, backend, toolMode] = process.argv.slice(2)
+const [directory, backend, toolMode, sessionMode] = process.argv.slice(2)
 const ptc = toolMode === 'ptc'
 let sessionId
 let servers
@@ -57,11 +57,14 @@ async function startSubagent() {
 async function request(method, params) {
   switch (method) {
     case 'initialize':
-      return { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } } }
+      return { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {}, ...(sessionMode !== 'new-only' && { resume: {} }) } } }
     case 'session/new':
       sessionId = randomUUID()
       servers = params.mcpServers
       await writeFile(join(directory, sessionId), backend)
+      send({ method: 'session/update', params: { sessionId, update: {
+        sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'delegate', description: 'Delegate the fixture inspection' }],
+      } } })
       return { sessionId, configOptions: configOptions() }
     case 'session/resume':
       if (await readFile(join(directory, params.sessionId), 'utf8') !== backend) {
@@ -83,8 +86,8 @@ async function request(method, params) {
       let text
       if (textBlocks.some(block => block.includes('ACP child completed the task'))) {
         text = 'Parent received the result'
-      } else if (textBlocks.includes('Delegate via DSH')) {
-        if (!textBlocks.some(block => block.startsWith('To delegate work to a child session visible in DSH,')
+      } else if (textBlocks.includes('Delegate via DSH') || textBlocks[0] === '/delegate') {
+        if (textBlocks[0] !== '/delegate' && !textBlocks.some(block => block.startsWith('To delegate work to a child session visible in DSH,')
           && block.includes('subagent') && (!ptc || block.includes('run_code')))) {
           throw new Error('Missing native delegation guidance')
         }

@@ -4,7 +4,7 @@ import { Readable, Writable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   client, ndJsonStream, RequestError,
-  type AgentCapabilities, type AgentRequestMethod, type AgentRequestParamsByMethod,
+  type AgentCapabilities, type AgentRequestMethod, type AgentRequestParamsByMethod, type AvailableCommand,
   type ClientConnection, type ContentBlock, type SessionConfigOption, type SessionModeState,
 } from '@agentclientprotocol/sdk'
 import type {
@@ -26,7 +26,7 @@ const codexMaxPromptTextCharacters = 1_048_576
 interface SessionState {
   usage?: ReturnType<typeof contextUsage>
   configOptions?: SessionConfigOption[]
-  compactAvailable?: boolean
+  commands?: readonly AvailableCommand[]
 }
 
 function optionValues(option: SelectOption): BackendModel[] {
@@ -80,6 +80,7 @@ function lostSession(error: unknown): boolean {
 class StdioPeer {
   readonly connection: ClientConnection
   callbacks?: TurnCallbacks
+  commandsChanged?: (commands: readonly AvailableCommand[]) => void
   private sessionId?: string
   private readonly sessions = new Map<string, SessionState>()
   private onSessionUpdate?: () => void
@@ -108,7 +109,7 @@ class StdioPeer {
         if (usage) {
           state.usage = usage
         } else if (update.sessionUpdate === 'available_commands_update') {
-          state.compactAvailable = update.availableCommands.some(command => command.name === 'compact' && command.input == null)
+          state.commands = update.availableCommands
         } else if (update.sessionUpdate === 'config_option_update') {
           state.configOptions = update.configOptions
         } else {
@@ -116,8 +117,11 @@ class StdioPeer {
           return
         }
         this.sessions.set(sessionId, state)
-        if (this.sessionId === sessionId) this.onSessionUpdate?.()
-        if (this.sessionId === sessionId) this.callbacks?.update(update)
+        if (this.sessionId === sessionId) {
+          this.onSessionUpdate?.()
+          if (update.sessionUpdate === 'available_commands_update') this.commandsChanged?.(update.availableCommands)
+          this.callbacks?.update(update)
+        }
       })
       .onRequest('session/request_permission', async ({ params }) => {
         if (params.sessionId !== this.sessionId || !this.callbacks) return cancelled
@@ -157,9 +161,9 @@ class StdioPeer {
     this.sessions.delete(sessionId)
   }
 
-  async waitForUpdate(ready: () => boolean, signal: AbortSignal): Promise<void> {
+  async waitForUpdate(ready: () => boolean, signal: AbortSignal, timeoutMs = sessionUpdateGraceMs): Promise<void> {
     if (ready()) return
-    const wait = AbortSignal.any([signal, this.connection.signal, AbortSignal.timeout(sessionUpdateGraceMs)])
+    const wait = AbortSignal.any([signal, this.connection.signal, AbortSignal.timeout(timeoutMs)])
     try {
       // An agent can publish state in a separate notification just after the RPC response.
       await interruptible(() => new Promise<void>(resolve => {
@@ -196,6 +200,7 @@ class StdioPeer {
 class StdioSession implements BackendSession {
   private readonly state: SessionState
   private readonly maxTextCharacters?: number
+  private commandsBeforeSelection?: readonly AvailableCommand[]
 
   constructor(
     readonly id: string,
@@ -217,6 +222,28 @@ class StdioSession implements BackendSession {
 
   private get configOptions(): SessionConfigOption[] {
     return this.state.configOptions ?? []
+  }
+
+  get availableCommands(): readonly AvailableCommand[] | undefined {
+    return this.state.commands
+  }
+
+  async observeCommands(listener: (commands: readonly AvailableCommand[]) => void, signal: AbortSignal): Promise<void> {
+    // A buffered list may still belong to the model selected before configuration.
+    if (this.state.commands !== undefined) await this.waitForCommands(signal)
+    this.peer.commandsChanged = listener
+    if (this.state.commands !== undefined) listener(this.state.commands)
+  }
+
+  async waitForCommands(signal: AbortSignal, timeoutMs?: number): Promise<readonly AvailableCommand[] | undefined> {
+    const before = this.commandsBeforeSelection
+    if (before && this.state.commands === before) {
+      // A model or mode switch can announce its replacement just after the selection response.
+      await this.peer.waitForUpdate(() => this.state.commands !== before, signal)
+    }
+    this.commandsBeforeSelection = undefined
+    await this.peer.waitForUpdate(() => this.state.commands !== undefined, signal, timeoutMs)
+    return this.state.commands
   }
 
   get image(): boolean {
@@ -317,6 +344,7 @@ class StdioSession implements BackendSession {
         await this.selectOption(option, value, signal)
       } else if (legacy) {
         if (modes?.currentModeId !== value) {
+          this.commandsBeforeSelection = this.state.commands
           await interruptible(() => this.peer.request('session/set_mode', { sessionId: this.id, modeId: value }), signal)
         }
       } else {
@@ -351,6 +379,7 @@ class StdioSession implements BackendSession {
       throw new Error(`ACP 选项 ${option.id} 不支持 ${value}`)
     }
     if (option.currentValue === value) return
+    this.commandsBeforeSelection = this.state.commands
     if (modelOption(option)) this.state.usage = undefined
     const response = await interruptible(() => this.peer.request('session/set_config_option', {
       sessionId: this.id,
@@ -365,8 +394,8 @@ class StdioSession implements BackendSession {
 
   async compact(signal: AbortSignal): Promise<boolean> {
     signal.throwIfAborted()
-    await this.peer.waitForUpdate(() => this.state.compactAvailable !== undefined, signal)
-    if (!this.state.compactAvailable) return false
+    const commands = await this.waitForCommands(signal)
+    if (!commands?.some(command => command.name === 'compact' && command.input == null)) return false
     const previousUsage = this.state.usage
     this.state.usage = undefined
     let compacted = false
@@ -424,6 +453,7 @@ class StdioSession implements BackendSession {
   }
 
   async close(): Promise<void> {
+    this.peer.commandsChanged = undefined
     try {
       if (this.capabilities.sessionCapabilities?.close != null && !this.peer.connection.signal.aborted) {
         await interruptible(

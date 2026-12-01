@@ -5,6 +5,8 @@ import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { contextUsage } from './stream.js'
 
+type PromptContext = 'initial' | 'handoff'
+
 export interface Binding {
   dshSessionId: string
   backend: string
@@ -12,6 +14,8 @@ export interface Binding {
   remoteSessionId: string
   prefix: string
   prefixKind?: 'messages'
+  pendingContext?: PromptContext
+  confirmedCommandIds?: string[]
 }
 
 export interface AcpTrace {
@@ -73,7 +77,7 @@ export function resumeFrom(
   request: GenerateOptions,
   bindingKey: Pick<Binding, 'dshSessionId' | 'backend' | 'cwd'>,
   committed: ReadonlySet<string> | string | undefined,
-): { id: string; after: number } | undefined {
+): { id: string; after: number; pendingContext?: PromptContext } | undefined {
   if (request.purpose || !committed) return undefined
   const index = request.messages.findLastIndex(message => message.role === 'assistant' && message.id !== undefined
     && (typeof committed === 'string' ? message.id === committed : committed.has(message.id)))
@@ -84,7 +88,10 @@ export function resumeFrom(
     || binding.backend !== bindingKey.backend || binding.cwd !== bindingKey.cwd
     || typeof binding.remoteSessionId !== 'string' || !binding.remoteSessionId
     || binding.prefix !== prefixHash(request, index, binding.prefixKind)) return undefined
-  return { id: binding.remoteSessionId, after: index + 1 }
+  return {
+    id: binding.remoteSessionId, after: index + 1,
+    ...(binding.pendingContext !== undefined && { pendingContext: binding.pendingContext }),
+  }
 }
 
 export async function toAcpImage(
@@ -96,8 +103,9 @@ export async function toAcpImage(
   return { type: 'image', mimeType: found.ref.mediaType, data: Buffer.from(found.data).toString('base64') }
 }
 
-interface Continuation {
-  kind: 'resume' | 'handoff' | 'initial'
+export interface Continuation {
+  kind: 'resume' | PromptContext
+  contextKind?: PromptContext
   after: number
   currentInputIds: ReadonlySet<string>
   inputIds?: ReadonlySet<string>
@@ -112,7 +120,7 @@ interface Continuation {
 }
 
 export const inputSources = new Set<string>([
-  'user', 'user-question-reply', 'agent-message', 'subagent-settled', 'goal',
+  'user', 'user-question-reply', 'acp-command', 'agent-message', 'subagent-settled', 'goal',
 ])
 
 export function isCompactionCheckpoint(message: RequestMessage): boolean {
@@ -141,6 +149,17 @@ export function continuationInputs(request: GenerateOptions, policy: Continuatio
     seen.add(id)
     return true
   })
+}
+
+function isAcpCommand(message: RequestMessage): boolean {
+  return message.role === 'user' && message.source?.kind === 'acp-command'
+}
+
+/** An ACP command consumes its own prompt, including all of its argument text. */
+export function nextPromptInputs(inputs: readonly RequestMessage[]): readonly RequestMessage[] {
+  const commandIndex = inputs.findIndex(isAcpCommand)
+  if (commandIndex === -1) return inputs
+  return inputs.slice(0, commandIndex === 0 ? 1 : commandIndex)
 }
 
 function isDelegationTool(name: unknown): boolean {
@@ -209,6 +228,8 @@ function delegationReceipts(events: readonly SessionEvent[] = []): Map<string, S
 
 function handoff(request: GenerateOptions, current: readonly RequestMessage[], policy: Continuation) {
   const seen = new Set<string | undefined>(current.map(message => message.id))
+  // Keep later inputs for their own batch, even when this batch needs a handoff.
+  for (const message of continuationInputs(request, policy)) seen.add(message.id)
   if (policy.initialDelegationId) seen.add(policy.initialDelegationId)
   const receipts = delegationReceipts(policy.sessionEvents)
   const originals = new Map(policy.originalMessages?.map(message => [message.id, message]))
@@ -286,8 +307,17 @@ export async function buildContinuationPrompt(
   image: boolean,
   readImage: ReadImage,
   signal: AbortSignal,
+  inputs: readonly RequestMessage[] = continuationInputs(request, policy),
 ): Promise<AcpContent[]> {
-  const current = continuationInputs(request, policy)
+  const current = nextPromptInputs(inputs)
+  const first = current[0]
+  const command = first && isAcpCommand(first)
+  if (command) {
+    signal.throwIfAborted()
+    // DSH may already have projected the command's trailing attachments into text handles.
+    if (first.content[0]?.type !== 'text') throw new Error('ACP 指令消息必须以指令文本开头')
+  }
+
   const input: AcpContent[] = []
   for (const message of current) {
     for (const block of message.content) {
@@ -299,14 +329,15 @@ export async function buildContinuationPrompt(
       }
     }
   }
-  if (!input.length || policy.kind === 'resume') return input
+  const contextKind = policy.contextKind ?? policy.kind
+  if (command || !input.length || contextKind === 'resume') return input
 
   const system = request.system ?? request.messages.findLast(message => message.role === 'system')?.content
     .flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
   const guide = policy.hasToolBridge ? delegationGuide(request) : undefined
   const prefix = guide ? [textBlock(guide)] : []
   const fits = policy.fits ?? (() => true)
-  if (policy.kind === 'initial') {
+  if (contextKind === 'initial') {
     const prompt = [...(system ? [textBlock(system)] : []), ...prefix, ...input]
     return fits(prompt) ? prompt : input
   }

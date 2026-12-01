@@ -14,6 +14,8 @@ const checkpointSchema = z.object({
   prefix: z.string(),
   nextSeq: z.number().int().nonnegative(),
   confirmedInputIds: z.array(z.string()).optional(),
+  pendingContext: z.enum(['initial', 'handoff']).optional(),
+  commands: z.array(z.object({ name: z.string(), description: z.string(), input: z.object({ hint: z.string() }).optional() })).optional(),
   usage: z.object({ used: z.number().int().nonnegative(), size: z.number().int().positive() }).optional(),
 })
 export type ContinuationCheckpoint = z.infer<typeof checkpointSchema>
