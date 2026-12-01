@@ -25,6 +25,7 @@ const promptWindows = { 'agy-model': 250_000, 'late-usage-model': 160_000 }
 const promptContextTokens = { 'codex-model': 157_000, 'agy-model': 92_000, 'late-usage-model': 40_000 }
 let sessionId
 let mcpServers = []
+let loadOnlyBridge
 let note
 let selectedModel = initialModel
 let effort = 'low'
@@ -52,7 +53,8 @@ const reportContext = (used, contextWindow = catalogWindows[selectedModel], cost
   if (contextWindow !== undefined) update({ sessionUpdate: 'usage_update', used, size: contextWindow, cost })
 }
 const chunk = (tag, value) => update({ sessionUpdate: tag, content: { type: 'text', text: value } })
-const record = value => appendFile(join(state, 'requests.jsonl'), JSON.stringify({ backend, ...value }) + '\n')
+const record = value => appendFile(join(state, 'requests.jsonl'),
+  JSON.stringify({ backend, ...(loadOnly && { pid: process.pid }), ...value }) + '\n')
 const reportCompactState = used => {
   compactUsed = used
   update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: 'Compact the session' }] })
@@ -90,20 +92,28 @@ async function fixturePermission() {
   if (outcome?.outcome?.optionId !== 'once') throw new Error('missing one-time native approval')
 }
 
-async function fixtureTool(value = 'committed native result') {
+async function fixtureTool(value = 'committed native result', name = 'fixture_echo') {
   const server = mcpServers.find(candidate => candidate.name === 'dsh')
   if (!server) throw new Error('missing DSH MCP bridge')
-  const connection = new Client({ name: 'mock-acp', version: '1' })
-  const transport = new StdioClientTransport({ command: server.command, args: server.args })
+  const connection = loadOnlyBridge ?? new Client({ name: 'mock-acp', version: '1' })
   try {
-    await connection.connect(transport)
+    if (!loadOnlyBridge) {
+      await connection.connect(new StdioClientTransport({ command: server.command, args: server.args }))
+      if (loadOnly) {
+        loadOnlyBridge = connection
+        await record({ method: 'bridge/connect', sessionId })
+      }
+    }
     const { tools } = await connection.listTools()
-    if (!tools.some(tool => tool.name === 'fixture_echo')) throw new Error('native tool was not advertised')
-    const result = await connection.callTool({ name: 'fixture_echo', arguments: { value } })
+    const fixtureTools = tools.filter(tool => tool.name.startsWith('fixture_'))
+    if (!fixtureTools.some(tool => tool.name === name) || (loadOnly && fixtureTools.length !== 1)) {
+      throw new Error('unexpected native tools: ' + fixtureTools.map(tool => tool.name).join(', '))
+    }
+    const result = await connection.callTool({ name, arguments: { value } })
     if (result.isError) throw new Error(JSON.stringify(result))
     return result.content[0].text
   } finally {
-    await connection.close()
+    if (connection !== loadOnlyBridge) await connection.close()
   }
 }
 
@@ -204,6 +214,13 @@ async function request(method, params) {
         chunk('agent_message_chunk', isCompaction ? 'Fixture compacted the session' : 'Compact fixture reply')
         return { stopReason: 'end_turn' }
       }
+      const tool = loadOnly && /^Use native tool (fixture_\w+) to echo (.+)$/.exec(promptText.at(-1))
+      if (tool) {
+        const [, name, value] = tool
+        const echoed = await fixtureTool(value, name)
+        chunk('agent_message_chunk', 'DSH tool echoed ' + echoed)
+        return { stopReason: 'end_turn' }
+      }
       chunk('agent_thought_chunk', backend + ' thought')
       if (promptText.at(-1) === 'cancel me') {
         chunk('agent_message_chunk', 'pending user cancellation')
@@ -238,6 +255,8 @@ async function request(method, params) {
       note?.({ stopReason: 'cancelled' })
       return {}
     case 'session/close':
+      await loadOnlyBridge?.close()
+      loadOnlyBridge = undefined
       return {}
     default:
       throw new Error('unexpected method ' + method)

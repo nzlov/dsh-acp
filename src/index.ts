@@ -16,7 +16,8 @@ import type { AgentBackend, BackendSession } from './backend.js'
 import { readCodexContextWindows } from './codex-catalog.js'
 import { Config, type AgentConfig } from './config.js'
 import { openContinuationStore, type ContinuationCheckpoint, type ContinuationState, type ContinuationStore } from './continuation-store.js'
-import { buildContinuationPrompt, continuationInputs, inputSources, isCompactionCheckpoint, latestContextUsage, nextPromptInputs, prefixHash, resumeFrom, toAcpImage, traceOf, type AcpTrace, type Continuation, type ReadImage } from './history.js'
+import { buildContinuationPrompt, continuationInputs, isCompactionCheckpoint, latestContextUsage, nextPromptInputs, HistoryPrefix, prefixHash, resumeFrom, toAcpImage, traceOf, type AcpTrace, type Continuation, type ReadImage } from './history.js'
+import { HostHistory } from './host-history.js'
 import { contextUsage, finishReason, persistentUpdates, TextBlocks, turnUsage } from './stream.js'
 import { ToolBridge } from './tools.js'
 import { ActiveTurn, SessionRouter } from './turn.js'
@@ -98,6 +99,8 @@ class AcpAdapter extends LlmAdapter {
   continuationStore?: ContinuationStore
   updateCommands?: ReturnType<typeof installAcpCommands>
   private readonly continuations = new WeakMap<Agent['session'], ContinuationState>()
+  private readonly prefixes = new WeakMap<Agent['session'], HistoryPrefix>()
+  private readonly hostHistory = new WeakMap<Agent['session'], HostHistory>()
 
   constructor(private readonly ctx: Context, private readonly config: Config) {
     super()
@@ -269,15 +272,15 @@ class AcpAdapter extends LlmAdapter {
     if (request.purpose || request.sessionId === undefined) return undefined
     const agent = this.ctx.agents.get(request.sessionId)
     if (!agent) return undefined
-    const { lastTurn, openTurnStartSeq, lastStepStartSeq } = this.ctx.agents.turnBoundaryOf(agent.session)
+    const { session } = agent
+    const { lastTurn, openTurnStartSeq, lastStepStartSeq } = this.ctx.agents.turnBoundaryOf(session)
     if (openTurnStartSeq === null) return undefined
-    const currentInputs = new Set<string>()
-    const turnInputs = new Set<string>()
-    const confirmedCommandIds = new Set<string>()
-    const inputIds = new Set<string>()
-    const committed = new Set<string>()
-    const scheduledInputs = new Set<string>()
-    const saved = this.continuations.get(agent.session) ?? this.continuationStore?.read(agent.id)
+    let history = this.hostHistory.get(session)
+    if (!history) {
+      history = new HostHistory(session, this.routes)
+      this.hostHistory.set(session, history)
+    }
+    const saved = this.continuations.get(session) ?? this.continuationStore?.read(agent.id)
     const route = this.routes.get(request.provider)
     const rejectionScope = JSON.stringify([
       request.provider, request.model, route?.backend.fingerprint,
@@ -285,51 +288,9 @@ class AcpAdapter extends LlmAdapter {
     ])
     const rejectedByRoute = saved?.rejectedByRoute ?? {}
     const rejectedInputs = new Set(rejectedByRoute[rejectionScope])
-    let checkpoint = saved?.checkpoint
-    let interruptedTurn: number | undefined
-    const events = agent.session.snapshotEvents()
-    for (const event of events) {
-      if (event.type !== 'agent/inbox/spliced' || event.data.target !== 'next-turn') continue
-      for (const message of event.data.inserted) if (String(message.source.kind) === 'schedule') scheduledInputs.add(message.id)
-    }
-    for (const event of events) {
-      if (agent.session.isOwnSeq(event.seq)) {
-        if (event.type === 'turn/end') {
-          const { kind } = event.data.reason
-          if (kind === 'aborted' || kind === 'interrupted') {
-            if (checkpoint && event.seq >= checkpoint.nextSeq) checkpoint = undefined
-            committed.clear()
-            if (kind === 'interrupted' && !checkpoint) interruptedTurn = event.data.turn
-          } else if (kind === 'completed') {
-            interruptedTurn = undefined
-          }
-        } else if (event.type === 'assistant/message') {
-          const { message } = event.data
-          const binding = traceOf(message)?.binding
-          if (binding) {
-            committed.add(message.id)
-            if (event.seq >= openTurnStartSeq && binding.dshSessionId === agent.id) {
-              for (const id of binding.confirmedCommandIds ?? []) confirmedCommandIds.add(id)
-            }
-          }
-          if (!this.routes.has(message.source.provider) && message.content.some(block => block.type === 'text')) {
-            if (checkpoint && event.seq >= checkpoint.nextSeq) checkpoint = undefined
-            committed.clear()
-          }
-        }
-      }
-      if (event.type !== 'user/message') continue
-      const { id, source } = event.data
-      if (!inputSources.has(source.kind) && !scheduledInputs.has(id)) continue
-      inputIds.add(id)
-      if (event.seq < openTurnStartSeq) continue
-      turnInputs.add(id)
-      if (source.kind === 'acp-command' && saved?.checkpoint?.confirmedInputIds?.includes(id)) confirmedCommandIds.add(id)
-      if (lastStepStartSeq === null || event.seq >= lastStepStartSeq) currentInputs.add(id)
-    }
     return {
-      agent, turn: lastTurn, currentInputs, turnInputs, confirmedCommandIds, inputIds, committed, checkpoint,
-      rejectedInputs, rejectedByRoute, rejectionScope, interruptedTurn,
+      agent, turn: lastTurn, rejectedInputs, rejectedByRoute, rejectionScope,
+      ...history.read(openTurnStartSeq, lastStepStartSeq, saved?.checkpoint),
     }
   }
 
@@ -392,6 +353,17 @@ class AcpAdapter extends LlmAdapter {
     throw new LlmError(text, 'INVALID_REQUEST')
   }
 
+  private requestPrefix(host: HostStep | undefined, request: GenerateOptions, after: number): string {
+    if (!host) return prefixHash(request, after, 'messages')
+    const session = host.agent.session
+    let prefix = this.prefixes.get(session)
+    if (!prefix) {
+      prefix = new HistoryPrefix()
+      this.prefixes.set(session, prefix)
+    }
+    return prefix.get(request, after)
+  }
+
   private async checkpoint(host: HostStep, run: ActiveTurn): Promise<void> {
     const { binding, submitted, session } = run
     if (!binding || !submitted || !session) return
@@ -407,7 +379,7 @@ class AcpAdapter extends LlmAdapter {
       provider: run.provider, model: run.model,
       ...(run.effort !== undefined && { effort: run.effort }),
       backend: binding.backend, cwd: binding.cwd, remoteSessionId: session.id,
-      after, prefix: prefixHash(submitted, after, 'messages'),
+      after, prefix: this.requestPrefix(host, submitted, after),
       ...(run.pendingContext && { pendingContext: run.pendingContext }),
       nextSeq: host.agent.session.seq,
       confirmedInputIds: [...run.deliveredInputs],
@@ -520,17 +492,10 @@ class AcpAdapter extends LlmAdapter {
         const binding = id ? { dshSessionId: id, cwd, backend: route.backend.fingerprint } : undefined
         run = new ActiveTurn(request.provider, request.model, request.reasoningEffort, host?.turn, signal, this.config.turnTimeoutMs, binding)
         this.router.set(id, run)
-        if (host && route.config.tools && request.tools?.length) {
-          const active = run
-          const bridge = await ToolBridge.open(request.tools, (name, args) => active.dispatch(name, args))
-          if (run.signal.aborted) await bridge.close()
-          run.signal.throwIfAborted()
-          run.bridge = bridge
-        }
         const saved = host?.checkpoint
         const previous = saved
           ? saved.provider === request.provider && saved.backend === binding?.backend && saved.cwd === cwd
-            && saved.after <= request.messages.length && saved.prefix === prefixHash(request, saved.after, 'messages')
+            && saved.after <= request.messages.length && saved.prefix === this.requestPrefix(host, request, saved.after)
             ? { id: saved.remoteSessionId, after: saved.after, pendingContext: saved.pendingContext }
             : undefined
           : binding ? resumeFrom(request, binding, host?.committed) : undefined
@@ -539,13 +504,33 @@ class AcpAdapter extends LlmAdapter {
         const previousModel = saved?.model ?? (checkpoint?.role === 'assistant' ? checkpoint.source.model : undefined)
         const previousEffort = saved?.effort
         const owner = host?.agent ?? (request.sessionId && this.ctx.agents.get(request.sessionId))
-        const location = {
-          cwd, mcpServers: run.bridge ? [run.bridge.serverSpec] : [],
-          permissions: this.permissions(owner || undefined),
-        }
+        const permissions = this.permissions(owner || undefined)
+        const tools = request.tools ?? []
+        const wantsBridge = Boolean(host && route.config.tools && tools.length)
         const active = run
-        const open = async (resume: boolean) => {
-          const session = await route.backend.open({
+        const dispatch = (name: string, args: Record<string, unknown>) => active.dispatch(name, args)
+        let cached
+        if (id !== undefined) {
+          const options = this.optionStore?.read(id, request)
+          active.connectionKey = JSON.stringify([
+            request.provider, request.model, request.reasoningEffort, route.backend.fingerprint, cwd,
+            permissions, options && [...options], wantsBridge,
+          ])
+          cached = await this.router.take(id, active.connectionKey, previous?.id)
+        }
+        if (cached) {
+          active.session = cached.session
+          active.bridge = cached.bridge
+          active.bridge?.update(tools)
+          active.bridge?.setDispatch(dispatch)
+        } else if (wantsBridge) {
+          active.bridge = await ToolBridge.open(tools, dispatch)
+        }
+        active.signal.throwIfAborted()
+
+        const location = { cwd, mcpServers: active.bridge ? [active.bridge.serverSpec] : [], permissions }
+        const open = async (resume: boolean, existing?: BackendSession) => {
+          const session = existing ?? await route.backend.open({
             ...location,
             ...(resume && { previousSessionId: previous?.id, previousModel, previousEffort }),
           }, active.signal)
@@ -563,7 +548,8 @@ class AcpAdapter extends LlmAdapter {
         }
         // Carry command receipts across ACP sessions opened during the same DSH turn.
         for (const id of host?.confirmedCommandIds ?? []) active.deliveredInputs.add(id)
-        let session = await open(Boolean(previous))
+        let session = await open(Boolean(previous), cached?.session)
+        let resumed = cached !== undefined || session.resumed
         const configuredWindow = host?.agent.session.requestContext()?.contextWindow
           ?? route.observedWindows.get(request.model)?.size ?? route.codexCatalog?.windows.get(request.model)
           ?? route.config.contextWindows[request.model]
@@ -574,7 +560,7 @@ class AcpAdapter extends LlmAdapter {
           confirmedInputIds: saved?.confirmedInputIds && new Set(saved.confirmedInputIds),
         }
         let prepared
-        if (session.resumed) {
+        if (resumed) {
           active.pendingContext = previous?.pendingContext
           prepared = await this.preparePrompt(host, active, session, request, pending, session.contextWindow() ?? configuredWindow)
           active.previousUsage = previousModel === request.model
@@ -585,12 +571,13 @@ class AcpAdapter extends LlmAdapter {
             sample?.used ?? 0, estimatedInputTokens(prepared.prompt))) {
             await session.close()
             session = await open(false)
+            resumed = false
             active.previousUsage = undefined
             active.compacted = false
             active.updates.length = 0
           }
         }
-        if (session.resumed) {
+        if (resumed) {
           if (saved?.confirmedInputIds) {
             for (const id of saved.confirmedInputIds) active.deliveredInputs.add(id)
           } else {
@@ -614,7 +601,7 @@ class AcpAdapter extends LlmAdapter {
         const initialWindow = session.contextWindow()
         if (host && initialWindow !== undefined) this.publishContextWindow(route, request, initialWindow, host.agent.session)
         active.prompt(request, prepared.inputs, prepared.prompt, permission => this.approve(host, permission, active.signal),
-          host && this.observeUsage(route, host, active, !session.resumed))
+          host && this.observeUsage(route, host, active, !resumed))
       } else {
         const pending = run.waiting
         if (!pending) throw new Error('ACP 回合尚未交付原生工具续步')
@@ -694,12 +681,13 @@ class AcpAdapter extends LlmAdapter {
           ...(run.binding && run.session && run.submitted && {
             binding: {
               ...run.binding, remoteSessionId: run.session.id, prefixKind: 'messages',
-              prefix: prefixHash(run.submitted, run.submitted.messages.length, 'messages'),
+              prefix: this.requestPrefix(host, run.submitted, run.submitted.messages.length),
               ...(run.pendingContext && { pendingContext: run.pendingContext }),
               ...(run.confirmedCommandIds.size > 0 && { confirmedCommandIds: [...run.confirmedCommandIds] }),
             },
           }),
         }
+        if (id !== undefined && run.submitted && event.response.stopReason === 'end_turn') this.router.keep(id, run)
         yield { type: 'finish', reason: finishReason(event.response), replayState: { response: trace } }
         return
       }
@@ -772,9 +760,16 @@ export function apply(ctx: Context, config: Config): void {
     })
   })
   ctx.on('session/event', (session, event) => {
-    if (event.type === 'turn/end') void adapter.router.stop(session.id, event.data.turn)
+    if (event.type === 'model/selection' || event.type === 'approval/policy' || String(event.type) === 'permission/preset') {
+      void adapter.router.discardIdle(session.id)
+      return
+    }
+    if (event.type !== 'turn/end') return
+    if (event.data.reason.kind !== 'completed') void adapter.router.discardIdle(session.id, event.data.turn)
+    void adapter.router.stop(session.id, event.data.turn)
   })
   ctx.on('session/disposed', session => {
+    void adapter.router.discardIdle(session.id)
     void adapter.router.stop(session.id)
   })
   ctx.effect(() => () => adapter.router.dispose(), 'dsh-acp: release active turns')

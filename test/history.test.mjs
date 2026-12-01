@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fileHandleText, projectFilesToText } from '@deepseek-ai/dsh-llm'
-import { buildContinuationPrompt, continuationInputs, nextPromptInputs, prefixHash, resumeFrom } from '../lib/history.js'
+import { buildContinuationPrompt, continuationInputs, HistoryPrefix, nextPromptInputs, prefixHash, resumeFrom } from '../lib/history.js'
+import { HostHistory } from '../lib/host-history.js'
 import { turnUsage } from '../lib/stream.js'
 
 const text = value => [{ type: 'text', text: value }]
@@ -272,6 +273,68 @@ test('native continuation filters explicit confirmations independently of the hi
   }, false, () => assert.fail('no image expected'), AbortSignal.timeout(100))
 
   assert.deepEqual(blocks, [...unconfirmed.content, ...resent.content])
+})
+
+test('incremental history reuses its old scan and preserves a schedule splice and interruption', () => {
+  const events = []
+  const ranges = []
+  const session = {
+    id: 'session-fixture',
+    get seq() { return events.length },
+    isOwnSeq: seq => seq >= 1,
+    snapshotEvents(from, until) {
+      ranges.push([from, until])
+      return events.slice(from, until)
+    },
+  }
+  const append = (type, data) => events.push({ type, data, seq: events.length })
+  const saved = { nextSeq: 2, confirmedInputIds: ['command'] }
+  append('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
+  append('user/message', { ...user('scheduled', 'deferred schedule'), source: { kind: 'schedule' } })
+  const index = new HostHistory(session, new Map())
+  const first = index.read(1, 1, saved)
+  assert.equal(first.checkpoint, saved)
+  assert.equal(first.interruptedTurn, undefined)
+
+  append('agent/inbox/spliced', { target: 'next-turn', inserted: [{ id: 'scheduled', source: { kind: 'schedule' } }] })
+  append('user/message', command('command', 'review'))
+  append('turn/end', { turn: 2, reason: { kind: 'interrupted' } })
+  ranges.length = 0
+  const next = index.read(3, 3, saved)
+  assert.deepEqual(ranges, [[2, 5], [3, 5]])
+  assert.deepEqual([...next.inputIds], ['scheduled', 'command'])
+  assert.deepEqual([...next.currentInputs], ['command'])
+  assert.deepEqual([...next.confirmedCommandIds], ['command'])
+  assert.equal(next.checkpoint, undefined)
+  assert.equal(next.interruptedTurn, 2)
+})
+
+test('the incremental DSH prefix preserves historical checkpoint hashes and detects edits', () => {
+  const index = new HistoryPrefix()
+  const makeRequest = (messages, system) => Object.freeze({
+    messages: Object.freeze(messages), system, tools: [{ name: 'tool' }],
+  })
+  const original = Object.freeze(user('old', 'older text with Unicode and "quotes": 你好'))
+  const next = Object.freeze(user('new', 'next input'))
+  const verify = (request, after) => {
+    const actual = index.get(request, after)
+    assert.equal(actual, prefixHash(request, after, 'messages'))
+    return actual
+  }
+  verify(makeRequest([], undefined), 0)
+  const prior = verify(makeRequest([original], undefined), 1)
+  const grown = makeRequest([original, next], undefined)
+  assert.equal(verify(grown, 1), prior)
+  verify(grown, 2)
+  const replaced = makeRequest([Object.freeze(user('old', 'changed history')), next], undefined)
+  assert.notEqual(verify(replaced, 1), prior)
+  verify(replaced, 2)
+  verify(makeRequest([original, next], 'Changed system instructions'), 2)
+
+  const mutable = { messages: [user('old', 'mutable')] }
+  const before = verify(mutable, 1)
+  mutable.messages[0].content[0].text = 'modified'
+  assert.notEqual(verify(mutable, 1), before)
 })
 
 test('a binding only resumes a matching committed DSH prefix in its original session', () => {

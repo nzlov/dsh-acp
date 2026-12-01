@@ -44,9 +44,11 @@ export interface TurnCallbacks {
 export interface BackendSession {
   readonly id: string
   readonly resumed: boolean
+  readonly reusable: boolean
   readonly image: boolean
   readonly availableCommands?: readonly AvailableCommand[]
   observeCommands(listener: (commands: readonly AvailableCommand[]) => void, signal: AbortSignal): Promise<void>
+  clearCommandObserver(): void
   waitForCommands(signal: AbortSignal, timeoutMs?: number): Promise<readonly AvailableCommand[] | undefined>
   models(): BackendModel[]
   contextWindow(): number | undefined

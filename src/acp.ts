@@ -264,6 +264,10 @@ class StdioSession implements BackendSession {
     if (this.state.commands !== undefined) listener(this.state.commands)
   }
 
+  clearCommandObserver(): void {
+    this.peer.commandsChanged = undefined
+  }
+
   async waitForCommands(signal: AbortSignal, timeoutMs?: number): Promise<readonly AvailableCommand[] | undefined> {
     const before = this.commandsBeforeSelection
     if (before && this.state.commands === before) {
@@ -273,6 +277,11 @@ class StdioSession implements BackendSession {
     this.commandsBeforeSelection = undefined
     await this.peer.waitForUpdate(() => this.state.commands !== undefined, signal, timeoutMs)
     return this.state.commands
+  }
+
+  get reusable(): boolean {
+    return this.capabilities.loadSession === true && this.capabilities.sessionCapabilities?.resume == null
+      && !this.peer.connection.signal.aborted && this.peer.child.exitCode === null && this.peer.child.signalCode === null
   }
 
   get image(): boolean {

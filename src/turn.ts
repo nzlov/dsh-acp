@@ -47,6 +47,7 @@ export class ActiveTurn {
   readonly confirmedCommandIds = new Set<string>()
   remainingInputIds = new Set<string>()
   pendingContext?: Binding['pendingContext']
+  connectionKey?: string
   readonly binding?: Omit<Binding, 'prefix' | 'remoteSessionId'>
   submitted?: GenerateOptions
   compacted = false
@@ -138,9 +139,64 @@ export class ActiveTurn {
   }
 }
 
+type IdleConnection = {
+  session: BackendSession
+  bridge?: ToolBridge
+  key: string
+  turn: number | undefined
+  timer: ReturnType<typeof setTimeout>
+}
+
+const idleTimeoutMs = 60_000
+const idleConnectionLimit = 8
+
 /** One active ACP prompt per DSH session, including pauses while DSH runs tools. */
 export class SessionRouter {
   private readonly active = new Map<string, ActiveTurn>()
+  private readonly idle = new Map<string, IdleConnection>()
+  private readonly retiring = new Map<string, Promise<void>>()
+
+  async take(id: string, key: string, previousId: string | undefined): Promise<IdleConnection | undefined> {
+    await this.retiring.get(id)
+    const cached = this.idle.get(id)
+    if (!cached) return undefined
+    if (cached.key !== key || cached.session.id !== previousId || !cached.session.reusable) {
+      await this.discardIdle(id)
+      return undefined
+    }
+    this.idle.delete(id)
+    clearTimeout(cached.timer)
+    return cached
+  }
+
+  keep(id: string, run: ActiveTurn): void {
+    const { session, bridge, connectionKey: key, number: turn } = run
+    if (!session?.reusable || key === undefined || run.signal.aborted) return
+    void this.discardIdle(id)
+    session.clearCommandObserver()
+    bridge?.setDispatch(undefined)
+    run.session = undefined
+    run.bridge = undefined
+    const timer = setTimeout(() => void this.discardIdle(id, turn), idleTimeoutMs)
+    timer.unref()
+    this.idle.set(id, { session, bridge, key, turn, timer })
+    if (this.idle.size > idleConnectionLimit) {
+      const oldest = this.idle.keys().next().value
+      if (oldest !== undefined) void this.discardIdle(oldest)
+    }
+  }
+
+  async discardIdle(id: string, turn?: number): Promise<void> {
+    const cached = this.idle.get(id)
+    if (!cached || (turn !== undefined && cached.turn !== turn)) return
+    this.idle.delete(id)
+    clearTimeout(cached.timer)
+    const closed = Promise.allSettled([cached.session.close(), cached.bridge?.close()]).then(() => {
+      if (this.retiring.get(id) === closed) this.retiring.delete(id)
+    })
+    this.retiring.set(id, closed)
+    await closed
+  }
 
   get(sessionId: string | undefined): ActiveTurn | undefined {
     return sessionId === undefined ? undefined : this.active.get(sessionId)
@@ -164,6 +220,10 @@ export class SessionRouter {
   }
 
   async dispose(): Promise<void> {
-    await Promise.all([...this.active].map(([id, run]) => this.release(id, run)))
+    await Promise.all([
+      ...[...this.active].map(([id, run]) => this.release(id, run)),
+      ...this.retiring.values(),
+      ...[...this.idle.keys()].map(id => this.discardIdle(id)),
+    ])
   }
 }

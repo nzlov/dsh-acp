@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, type Hash } from 'node:crypto'
 import type { ContentBlock as AcpContent, SessionUpdate, Usage } from '@agentclientprotocol/sdk'
 import { fileHandleText, textOnlyImageText, type GenerateOptions, type RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
@@ -71,6 +71,41 @@ export function prefixHash(request: GenerateOptions, end = request.messages.leng
     kind === 'messages' ? undefined : request.tools,
     request.messages.slice(0, end).map(message => [message.id, historyRow(message)]),
   ])).digest('hex')
+}
+
+/** Reuse the hashed bytes of an unchanged, frozen DSH request prefix. */
+export class HistoryPrefix {
+  private previous?: {
+    system: string | undefined
+    messages: readonly RequestMessage[]
+    after: number
+    hash: Hash
+    digest: string
+  }
+
+  get(request: GenerateOptions, after: number): string {
+    const { system, messages } = request
+    // DSH freezes the assembled request and its message graph.
+    if (!Object.isFrozen(request) || !Object.isFrozen(messages)) return prefixHash(request, after, 'messages')
+    const previous = this.previous
+    let start = 0
+    if (previous && previous.system === system && previous.after <= after) {
+      while (start < previous.after && previous.messages[start] === messages[start]) start++
+      if (start !== previous.after) start = 0
+      else if (start === after) return previous.digest
+    }
+    const hash = start > 0 && previous
+      ? previous.hash.copy()
+      : createHash('sha256').update(JSON.stringify([system, null]).slice(0, -1) + ',[')
+    for (let index = start; index < after; index++) {
+      const message = messages[index]
+      if (index > 0) hash.update(',')
+      hash.update(JSON.stringify([message.id, historyRow(message)]))
+    }
+    const digest = hash.copy().update(']]').digest('hex')
+    this.previous = { system, messages, after, hash, digest }
+    return digest
+  }
 }
 
 export function resumeFrom(
@@ -201,6 +236,44 @@ function checkpointExcerpts(lines: string[]): Excerpt[] {
     part => unresolved.test(part) || userConstraint.test(part) || /^## (?:Pending Jobs|Critical Context)\b/u.test(part))
 }
 
+type HandoffExcerpts = {
+  quotes?: Excerpt[]
+  checkpoints?: Excerpt[]
+  progress?: Excerpt[]
+  validations?: Excerpt[]
+}
+
+const extractedHandoff = new WeakMap<RequestMessage, HandoffExcerpts>()
+const textLines = (message: RequestMessage) => message.content.flatMap(block => block.type === 'text' ? [block.text] : [])
+
+function messageExcerpts(message: RequestMessage): HandoffExcerpts {
+  const cached = extractedHandoff.get(message)
+  if (cached) return cached
+
+  let result: HandoffExcerpts = {}
+  if (isCompactionCheckpoint(message)) {
+    result = { checkpoints: checkpointExcerpts(textLines(message)).reverse() }
+  } else if (message.role === 'user' && ['user', 'user-question-reply'].includes(message.source?.kind ?? '')) {
+    const attachments = message.content.flatMap(block =>
+      block.type === 'file' || block.type === 'image' ? [`附件 ${block.attachment.name} (${block.attachment.attachmentId})`] : [])
+    result = { quotes: archiveExcerpts(textLines(message).concat(attachments), () => true,
+      part => unresolved.test(part) || userConstraint.test(part)) }
+  } else if (message.role === 'assistant') {
+    result = { progress: archiveExcerpts(textLines(message),
+      part => !proposal.test(part) && (unresolved.test(part) || reportedProgress.test(part)),
+      part => unresolved.test(part)) }
+  } else if (message.role === 'tool' && !message.isError) {
+    const validations = textLines(message).flatMap(text => {
+      // Keep test runner counts without replaying the surrounding tool output.
+      const counts = text.match(/^(?:#|ℹ) (?:pass|fail) \d+[ \t]*$/gmu)
+      return counts?.length ? [{ text: counts.join('\n'), priority: false }] : []
+    })
+    result = { validations }
+  }
+  if (Object.isFrozen(message) && Object.isFrozen(message.content)) extractedHandoff.set(message, result)
+  return result
+}
+
 function delegationReceipts(events: readonly SessionEvent[] = []): Map<string, Set<string>> {
   const calls = new Set<string>()
   const receipts = new Map<string, Set<string>>()
@@ -241,20 +314,12 @@ function handoff(request: GenerateOptions, current: readonly RequestMessage[], p
   for (const message of request.messages.toReversed()) {
     if (message.id && seen.has(message.id)) continue
     if (message.id) seen.add(message.id)
-    const lines = message.content.flatMap(block => block.type === 'text' ? [block.text] : [])
-    if (message.role === 'system') {
-      if (!instructions.length) instructions.push(...lines)
-    } else if (message.role === 'user' && ['user', 'user-question-reply'].includes(message.source?.kind ?? '')) {
-      const attachments = message.content.flatMap(block =>
-        block.type === 'file' || block.type === 'image' ? [`附件 ${block.attachment.name} (${block.attachment.attachmentId})`] : [])
-      quotes.push(...archiveExcerpts(lines.concat(attachments), () => true, part => unresolved.test(part) || userConstraint.test(part)))
-    } else if (isCompactionCheckpoint(message)) {
-      checkpoints.push(...checkpointExcerpts(lines).reverse())
-    } else if (message.role === 'assistant') {
-      progress.push(...archiveExcerpts(lines,
-        part => !proposal.test(part) && (unresolved.test(part) || reportedProgress.test(part)),
-        part => unresolved.test(part)))
-    } else if (message.role === 'tool') {
+    const extracted = messageExcerpts(message)
+    if (extracted.quotes) quotes.push(...extracted.quotes)
+    if (extracted.checkpoints) checkpoints.push(...extracted.checkpoints)
+    if (extracted.progress) progress.push(...extracted.progress)
+    if (message.role === 'system' && !instructions.length) instructions.push(...textLines(message))
+    if (message.role === 'tool') {
       for (const name of receipts.get(message.source.callId) ?? []) {
         progress.push({ text: `DSH 已启动子代理 ${name}。`, priority: true })
       }
@@ -267,13 +332,7 @@ function handoff(request: GenerateOptions, current: readonly RequestMessage[], p
           validations.push({ text: `产物 ${name ? `${name} (${attachmentId})` : attachmentId}`, priority: false })
         }
       }
-      for (const block of message.content) {
-        if (block.type === 'text') {
-          // Keep test runner counts without replaying the surrounding tool output.
-          const counts = block.text.match(/^(?:#|ℹ) (?:pass|fail) \d+[ \t]*$/gmu)
-          if (counts?.length) validations.push({ text: counts.join('\n'), priority: false })
-        }
-      }
+      if (extracted.validations) validations.push(...extracted.validations)
     }
   }
   const base = 'DSH 会话交接\n' + (request.sessionId ? `完整记录留在 DSH 会话 ${request.sessionId}，需要时按消息或产物引用查阅。\n` : '')

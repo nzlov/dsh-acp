@@ -376,14 +376,12 @@ test('stock DSH commits native tool events and preserves one session through ACP
       .map(event => event.data.id)
     assert.deepEqual(repeatedMessages, [original.id, resend.id, resend.id, nextInput.id])
     const loadWire = (await readRequests()).filter(event => event.backend === 'load-only')
-    assert.deepEqual(loadWire.map(event => event.method), [
-      'session/prompt', 'session/load', 'session/prompt', 'session/load', 'session/prompt',
-    ])
-    assert.equal(new Set(loadWire.map(event => event.sessionId)).size, 1)
+    assert.deepEqual(loadWire.map(event => event.method), ['session/prompt', 'session/prompt', 'session/prompt'])
+    assert.equal(new Set(loadWire.map(event => [event.sessionId, event.pid].join(':'))).size, 1)
     assert.match(loadWire[0].promptText[0], /Fixture system prompt/)
     assert.doesNotMatch(loadWire[0].promptText.join('\n'), /^DSH 会话交接/m)
     assert.equal(loadWire[0].promptText.at(-1), repeatedInput)
-    assert.deepEqual(loadWire[2].promptText, [repeatedInput])
+    assert.deepEqual(loadWire[1].promptText, [repeatedInput])
     assert.deepEqual(loadWire.at(-1).promptText, [nextInput.content[0].text])
 
     loadHandle.agent.model.select(agy)
@@ -782,6 +780,119 @@ test('stock DSH clears ACP occupancy when cold recovery creates a new session on
   assert.ok(handoff.includes(interruptedInput))
   assert.equal(replacement.promptText.at(-1), current)
   assert.deepEqual(readPressure(restored.agent), { contextWindow: 2_048 })
+})
+
+test('stock DSH reuses a load-only ACP tool bridge and cold-loads after the ACP process exits', hostTestOptions, async t => {
+  const stock = useDshHost(hostLocation)
+  const ACP = await import('../lib/index.js')
+  const { Context } = await stock('cordis')
+  const { createUserMessage } = await stock('dsh-llm')
+  const { defineTool } = await stock('dsh-tools')
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-load-only-'))
+  const ctx = new Context()
+  t.after(async () => {
+    await ctx.fiber.dispose()
+    await rm(directory, { force: true, recursive: true })
+  })
+  const install = async (name, config = {}) => {
+    const plugin = await stock(name)
+    await ctx.plugin(plugin.default ?? plugin, config).await()
+  }
+  for (const name of [
+    'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm', 'dsh-tools',
+    'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop', 'dsh-storage',
+  ]) await install(name)
+  await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
+  await install('dsh-storage-json', { root: join(directory, 'storages') })
+  await install('dsh-storage-domain', { backend: 'json' })
+  await ctx.plugin(ACP, { agents: [
+    { id: 'load-only', command: process.execPath, args: [fixture, 'load-only', directory], cwd: directory },
+  ] }).await()
+
+  const calls = []
+  const registerTool = name => ctx.tools.register(defineTool({
+    name,
+    description: 'Echo the value from the current ACP prompt.',
+    parameters: { value: { type: 'string', required: true } },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute({ value }) {
+      calls.push([name, value])
+      return value
+    },
+  }))
+  const handle = await ctx.agents.create({
+    meta: { cwd: directory }, agentOptions: { provider: 'acp-load-only', model: 'default' },
+  })
+  const { agent } = handle
+  const message = text => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+  const run = async (target, input) => {
+    const offset = target.session.seq
+    target.followup(input)
+    await target.whenIdle()
+    const events = target.session.snapshotEvents(offset)
+    const end = events.findLast(event => event.type === 'turn/end')
+    assert.equal(end?.data.reason.kind, 'completed', JSON.stringify(end?.data.reason))
+    return events
+  }
+  const readWire = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+  const first = message('Use native tool fixture_first to echo first value')
+  const second = message('Use native tool fixture_second to echo second value')
+  let unregister = registerTool('fixture_first')
+  for (const [input, name, value] of [[first, 'fixture_first', 'first value'], [second, 'fixture_second', 'second value']]) {
+    const events = await run(agent, input)
+    const call = events.find(event => event.type === 'tool/call')
+    const result = events.find(event => event.type === 'tool/result')
+    const reply = events.findLast(event => event.type === 'assistant/message')
+    assert.equal(events.filter(event => event.type === 'turn/start').length, 1)
+    assert.equal(events.filter(event => event.type === 'step/start').length, 2)
+    assert.equal(call?.data.name, name)
+    assert.equal(result?.data.message.source.callId, call.data.callId)
+    assert.equal(result.data.message.isError, false)
+    assert.ok(call.seq < result.seq && result.seq < reply.seq)
+    assert.ok(reply.data.message.content.some(block => block.type === 'text' && block.text === 'DSH tool echoed ' + value))
+    if (input === first) {
+      unregister()
+      unregister = registerTool('fixture_second')
+    }
+  }
+  assert.deepEqual(calls, [['fixture_first', 'first value'], ['fixture_second', 'second value']])
+  const warmWire = await readWire()
+  assert.deepEqual(warmWire.map(event => event.method), ['session/prompt', 'bridge/connect', 'session/prompt'])
+  const [{ sessionId, pid }] = warmWire
+  assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid)
+  assert.ok(warmWire.every(event => event.sessionId === sessionId && event.pid === pid))
+  assert.deepEqual(warmWire.at(-1).promptText, [second.content[0].text])
+
+  process.kill(pid)
+  await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }), { timeout: 5_000 })
+  agent.inject(second)
+  const afterExitInput = message('Continue after the ACP process exits.')
+  const afterExit = await run(agent, afterExitInput)
+  assert.deepEqual(afterExit.filter(event => event.type === 'user/message').map(event => event.data.id), [second.id, afterExitInput.id])
+  const afterExitWire = await readWire()
+  const recovered = afterExitWire.slice(warmWire.length)
+  assert.deepEqual(recovered.map(event => [event.method, event.sessionId, event.promptText]), [
+    ['session/load', sessionId, undefined],
+    ['session/prompt', sessionId, [afterExitInput.content[0].text]],
+  ])
+  assert.notEqual(recovered[0].pid, pid)
+  assert.equal(recovered[1].pid, recovered[0].pid)
+
+  await ctx.sessions.flush(agent.session)
+  await handle.dispose()
+  const restored = await ctx.agents.resume({ resumeSessionId: agent.id })
+  restored.agent.inject(afterExitInput)
+  const afterReopen = message('Continue from the persisted DSH session.')
+  await run(restored.agent, afterReopen)
+  const reopened = (await readWire()).slice(afterExitWire.length)
+  assert.deepEqual(reopened.map(event => [event.method, event.sessionId, event.promptText]), [
+    ['session/load', sessionId, undefined],
+    ['session/prompt', sessionId, [afterReopen.content[0].text]],
+  ])
+  assert.notEqual(reopened[0].pid, recovered[0].pid)
+  assert.equal(reopened[1].pid, reopened[0].pid)
+  await restored.dispose()
+  unregister()
 })
 
 test('stock DSH rebuilds from a history whose only visible turn is a compaction checkpoint', hostTestOptions, async t => {

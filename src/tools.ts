@@ -24,7 +24,7 @@ export class ToolBridge {
     address: string,
     private readonly server: NetServer,
     private readonly directory: string,
-    private readonly dispatch: DispatchTool,
+    private dispatch: DispatchTool | undefined,
   ) {
     this.serverSpec = { name: 'dsh', command: process.execPath, args: [proxy, address], env: [] }
     server.on('connection', socket => this.attach(socket))
@@ -53,6 +53,10 @@ export class ToolBridge {
     }
   }
 
+  setDispatch(dispatch: DispatchTool | undefined): void {
+    this.dispatch = dispatch
+  }
+
   update(schemas: readonly ToolSchema[]): void {
     if (JSON.stringify(schemas) === JSON.stringify(this.schemas)) return
     this.schemas = schemas
@@ -78,7 +82,7 @@ export class ToolBridge {
       })),
     }))
     session.setRequestHandler(CallToolRequestSchema, ({ params }) => {
-      if (!this.schemas.some(schema => schema.name === params.name)) {
+      if (!this.dispatch || !this.schemas.some(schema => schema.name === params.name)) {
         return { isError: true, content: [{ type: 'text', text: `当前步骤没有工具 ${params.name}` }] }
       }
       return this.dispatch(params.name, params.arguments ?? {})
