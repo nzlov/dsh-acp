@@ -741,8 +741,7 @@ export function apply(ctx: Context, config: Config): void {
   })
   ctx.inject(['sessionProjections'], async scope => {
     await scope.sessionProjections.register(acpCostProjection)
-    await installReasoningMemory(scope, (selection, signal) =>
-      adapter.routes.get(selection.provider)?.backend.inspect(selection.model, signal))
+    await installReasoningMemory(scope, provider => adapter.routes.get(provider)?.backend, () => adapter.optionStore)
   })
   ctx.on('agent/created', ({ agent, source }) => {
     if (source !== 'startup') adapter.restoreContextWindows(agent)
@@ -755,19 +754,21 @@ export function apply(ctx: Context, config: Config): void {
       return () => { adapter.continuationStore = undefined }
     }, 'dsh-acp: persist continuation checkpoints')
   })
-  ctx.inject(['storageDomain', 'typert', 'sessionController'], async scope => {
+  ctx.inject(['storageDomain'], async scope => {
     const store = await openOptionStore(scope)
     scope.effect(() => {
       adapter.optionStore = store
       return () => { adapter.optionStore = undefined }
     }, 'dsh-acp: route option selections')
-    scope.typert.remotes.register(optionRemote)
-    scope.plugin(AcpOptionsController, {
-      store,
-      async inspect(selection, cwd, signal) {
-        const route = adapter.routes.get(selection.provider)
-        return route && (await route.backend.inspect(selection.model, signal, cwd)).options
-      },
+    scope.inject(['typert', 'sessionController'], remoteScope => {
+      remoteScope.typert.remotes.register(optionRemote)
+      remoteScope.plugin(AcpOptionsController, {
+        store,
+        async inspect(selection, cwd, signal) {
+          const route = adapter.routes.get(selection.provider)
+          return route && (await route.backend.inspect(selection.model, signal, cwd)).options
+        },
+      })
     })
   })
   ctx.on('session/event', (session, event) => {

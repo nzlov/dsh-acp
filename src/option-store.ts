@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
-import { optionValueSchema, routeSchema, type OptionChange, type OptionValue, type Route } from './options.js'
+import { modelKey, optionValueSchema, routeSchema, type OptionChange, type OptionValue, type Route } from './options.js'
 
 const choicesSchema = z.array(z.object({ id: z.string(), value: optionValueSchema }))
 const preferenceSchema = z.object({
@@ -11,6 +11,7 @@ const preferenceSchema = z.object({
   selections: choicesSchema,
   defaults: choicesSchema,
 })
+const reasoningSchema = z.object({ effort: z.string().min(1).nullable() })
 type Choices = z.infer<typeof choicesSchema>
 type Preference = z.infer<typeof preferenceSchema>
 
@@ -21,15 +22,16 @@ const spec = defineDomain({
   tables: {
     selections: domainTable<string, Choices>(choicesSchema),
     preferences: domainTable<string, Preference>(preferenceSchema),
+    reasoning: domainTable(reasoningSchema),
   },
 })
 
-function keyFor(sessionId: string, route: Route): string {
-  return createHash('sha256').update(JSON.stringify([sessionId, route.provider, route.model])).digest('hex')
+function recordKey(key: string): string {
+  return createHash('sha256').update(key).digest('hex')
 }
 
-function modelKey(route: Route): string {
-  return JSON.stringify([route.provider, route.model])
+function keyFor(sessionId: string, route: Route): string {
+  return recordKey(JSON.stringify([sessionId, route.provider, route.model]))
 }
 
 function choiceMap(...groups: (Choices | undefined)[]): Map<string, OptionValue> {
@@ -53,6 +55,8 @@ export async function openOptionStore(ctx: Context) {
   }, 'dsh-acp: close option store')
   const legacySelections = domain.table('selections')
   const preferences = domain.table('preferences')
+  const reasoning = domain.table('reasoning')
+  const pendingReasoning = new Map<string, z.infer<typeof reasoningSchema>>()
   const latestByModel = new Map<string, Preference>()
   for (const [, preference] of preferences.entries()) {
     const key = modelKey(preference.route)
@@ -65,6 +69,23 @@ export async function openOptionStore(ctx: Context) {
   }
 
   return {
+    readReasoningEffort(route: Route): string | null | undefined {
+      const key = recordKey(modelKey(route))
+      return (pendingReasoning.get(key) ?? reasoning.get(key))?.effort
+    },
+    saveReasoningEffort(route: Route, effort: string | null): Promise<void> {
+      const key = recordKey(modelKey(route))
+      const choice = { effort }
+      // A new session can start before the native selection's disk write settles.
+      pendingReasoning.set(key, choice)
+      const operation = pending.then(async () => {
+        if (reasoning.get(key)?.effort !== effort) await reasoning.put(key, choice)
+      }).finally(() => {
+        if (pendingReasoning.get(key) === choice) pendingReasoning.delete(key)
+      })
+      pending = operation.catch(() => {})
+      return operation
+    },
     read(sessionId: string, route: Route): ReadonlyMap<string, OptionValue> {
       return choiceMap(latestByModel.get(modelKey(route))?.defaults, selections(keyFor(sessionId, route)))
     },

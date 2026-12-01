@@ -22,6 +22,10 @@ export type OptionChange = z.infer<typeof optionChangeSchema>
 export type AcpOption = z.infer<typeof optionSchema>
 export type OptionView = z.infer<typeof optionViewSchema>
 
+export function modelKey({ provider, model }: Route): string {
+  return JSON.stringify([provider, model])
+}
+
 export function matchesRoute(route: Route | undefined, { provider, model }: Route): boolean {
   return route?.provider === provider && route.model === model
 }

@@ -401,7 +401,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
   }
 })
 
-test('stock DSH restores ACP reasoning effort per session model and preserves an explicit default', hostTestOptions, async t => {
+test('stock DSH restores ACP reasoning by backend and model across sessions and restart', hostTestOptions, async t => {
   const stock = useDshHost(hostLocation)
   const ACP = await import('../lib/index.js')
   const { Context } = await stock('cordis')
@@ -410,8 +410,14 @@ test('stock DSH restores ACP reasoning effort per session model and preserves an
   const modelA = { provider: 'acp-agy', model: 'agy-initial-model' }
   const modelB = { provider: 'acp-agy', model: 'agy-model' }
   const highA = { ...modelA, reasoningEffort: 'high' }
+  const lowA = { ...modelA, reasoningEffort: 'low' }
   const lowB = { ...modelB, reasoningEffort: 'low' }
+  const otherBackend = { ...modelA, provider: 'acp-other' }
   let ctx
+  let nextSession = 0
+  const create = agentOptions => ctx.agents.create({
+    sessionId: `session-reasoning-${++nextSession}`, meta: { cwd: directory }, agentOptions,
+  })
   t.after(async () => {
     try {
       await ctx?.fiber.dispose()
@@ -432,13 +438,16 @@ test('stock DSH restores ACP reasoning effort per session model and preserves an
       ['dsh-tool-executor-native'],
       ['dsh-agent'],
       ['dsh-agent-loop'],
+      ['dsh-storage'],
+      ['dsh-storage-json', { root: join(directory, 'storages') }],
+      ['dsh-storage-domain', { backend: 'json' }],
     ]) {
       const plugin = await stock(name)
       await ctx.plugin(plugin.default ?? plugin, config ?? {}).await()
     }
-    const acpFiber = ctx.plugin(ACP, { agents: [{
-      id: 'agy', command: process.execPath, args: [fixture, 'agy', directory], cwd: directory, tools: false,
-    }] })
+    const acpFiber = ctx.plugin(ACP, { agents: ['agy', 'other'].map(id => ({
+      id, command: process.execPath, args: [fixture, 'agy', directory], cwd: directory, tools: false,
+    })) })
     await acpFiber.await()
     return acpFiber
   }
@@ -468,30 +477,44 @@ test('stock DSH restores ACP reasoning effort per session model and preserves an
   }
 
   await boot()
-  const handle = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: modelA })
+  const handle = await create(modelA)
   const { agent } = handle
   const sessionId = agent.session.id
   await select(agent, highA)
+  const beforePrompt = await create(modelA)
+  assertNext(beforePrompt.agent, highA)
+  await beforePrompt.dispose()
   await run(agent, 'Set the first model to high.', highA, 'high')
   await select(agent, lowB)
   await run(agent, 'Set the second model to low.', lowB, 'low')
   await select(agent, modelA)
   assertNext(agent, highA)
   await run(agent, 'Return to the first model.', highA, 'high')
+  const fresh = await create(modelB)
+  assertNext(fresh.agent, lowB)
+  await select(fresh.agent, modelA)
+  assertNext(fresh.agent, highA)
+  await run(fresh.agent, 'Use the first model in a new session.', highA, 'high')
+  await select(fresh.agent, lowA)
+  await fresh.dispose()
+
+  await select(agent, modelB)
+  await select(agent, modelA)
+  assertNext(agent, highA)
   await select(agent, modelB)
   assertNext(agent, lowB)
   await run(agent, 'Leave the second model selected before restart.', lowB, 'low')
 
-  const fresh = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: modelB })
-  await select(fresh.agent, modelB)
-  await select(fresh.agent, modelA)
-  assertNext(fresh.agent, modelA)
-  await run(fresh.agent, 'Use the first model in a new session.', modelA, 'low')
-  await fresh.dispose()
-
   await handle.dispose()
   await ctx.fiber.dispose()
   const acpFiber = await boot()
+  const restarted = await create(modelA)
+  assertNext(restarted.agent, lowA)
+  await restarted.dispose()
+  const separate = await create(otherBackend)
+  assert.deepEqual(separate.agent.model.current(), otherBackend)
+  await separate.dispose()
+
   const resumedHandle = await ctx.agents.resume({ resumeSessionId: sessionId })
   const { agent: resumed } = resumedHandle
   assertNext(resumed, lowB)
@@ -528,6 +551,11 @@ test('stock DSH restores ACP reasoning effort per session model and preserves an
   await select(reopened, modelA)
   assertNext(reopened, modelA)
   await run(reopened, 'Keep the first model at its default.', modelA, 'low')
+
+  const afterDefault = await create(modelA)
+  assert.deepEqual(afterDefault.agent.model.current(), modelA)
+  await run(afterDefault.agent, 'Use the explicit default in another session.', modelA, 'low')
+  await afterDefault.dispose()
 })
 
 async function createCompactFixture(t, { persist = false, usageOnlyOnFill = false } = {}) {
