@@ -51,6 +51,64 @@ test('stock DSH blocks a restricted turn on an unmapped ACP agent', testOptions,
   assert.deepEqual((await fixture.wire()).filter(entry => entry.method === 'session/prompt'), [])
 })
 
+test('stock DSH crops AGY mode to default/plan, syncs permissions, and restores baseline when exiting plan', testOptions, async t => {
+  const fixture = await boot(t, 'agy-mode')
+  const signal = new AbortController().signal
+  const initialOptions = await fixture.options.list(fixture.agent, signal)
+  assert.deepEqual(initialOptions?.options, [{
+    id: 'mode',
+    name: 'Permission mode',
+    type: 'select',
+    currentValue: 'default',
+    values: [
+      { id: 'default', name: 'Default' },
+      { id: 'plan', name: 'Plan' },
+    ],
+  }])
+  await assert.rejects(
+    fixture.options.select(fixture.agent, { provider: 'acp-agy-mode', model: 'default', id: 'mode', value: 'auto' }, signal),
+    error => error.code === 'dsh-acp/option-unavailable',
+  )
+
+  fixture.setPermissions('workspace-write', 'ask')
+  assert.equal((await fixture.turn('Turn 1: workspace-write ask'))?.kind, 'completed')
+
+  fixture.setPermissions('danger-full-access', 'never', true)
+  assert.equal((await fixture.turn('Turn 2: autoReview syncs auto'))?.kind, 'completed')
+  assert.equal((await fixture.options.list(fixture.agent, signal))?.options[0]?.currentValue, 'default')
+
+  await fixture.options.select(fixture.agent, { provider: 'acp-agy-mode', model: 'default', id: 'mode', value: 'plan' }, signal)
+  assert.equal((await fixture.turn('Turn 3: plan stays active under autoReview'))?.kind, 'completed')
+
+  fixture.setPermissions('workspace-write', 'ask', false)
+  assert.equal((await fixture.turn('Turn 4: plan stays active across permission change'))?.kind, 'completed')
+
+  await fixture.options.select(fixture.agent, { provider: 'acp-agy-mode', model: 'default', id: 'mode', value: 'default' }, signal)
+  assert.equal((await fixture.turn('Turn 5: exiting plan restores workspace-write baseline'))?.kind, 'completed')
+
+  fixture.setPermissions('danger-full-access', 'never', true)
+  await fixture.options.select(fixture.agent, { provider: 'acp-agy-mode', model: 'default', id: 'mode', value: 'plan' }, signal)
+  assert.equal((await fixture.turn('Turn 6: enter plan again under autoReview'))?.kind, 'completed')
+
+  await fixture.options.select(fixture.agent, { provider: 'acp-agy-mode', model: 'default', id: 'mode', value: 'default' }, signal)
+  assert.equal((await fixture.turn('Turn 7: exiting plan restores auto under autoReview'))?.kind, 'completed')
+
+  fixture.setPermissions('danger-full-access', 'never', false)
+  assert.equal((await fixture.turn('Turn 8: danger-full-access without autoReview restores default'))?.kind, 'completed')
+
+  const prompts = (await fixture.wire()).filter(entry => entry.method === 'session/prompt')
+  assert.deepEqual(prompts.map(entry => entry.mode), [
+    'default',
+    'auto',
+    'plan',
+    'plan',
+    'default',
+    'plan',
+    'auto',
+    'default',
+  ])
+})
+
 async function assertPermissionTurns(fixture, setter, scenarios) {
   let sessionId
   const expected = []
@@ -110,10 +168,18 @@ async function boot(t, id, permissionOptions) {
     ['dsh-agent-loop'],
     ['dsh-sandbox-policy', { mode: 'workspace-write', workspaceRoot: directory }],
     ['dsh-user-approval', { policy: 'ask' }],
+    ['dsh-storage'],
+    ['dsh-storage-json', { root: join(directory, 'storages') }],
+    ['dsh-storage-domain', { backend: 'json' }],
+    ['dsh-typert-registry'],
   ]) {
     const plugin = await stock(name)
     await ctx.plugin(plugin.default ?? plugin, config ?? {}).await()
   }
+
+  let autoReview = false
+  ctx.provide('sessionController', {})
+  ctx.provide('permissionPresets', { current: () => autoReview ? 'auto' : 'default' })
 
   await ctx.plugin(ACP, { startupTimeoutMs: 5_000, agents: [{
     id,
@@ -123,15 +189,19 @@ async function boot(t, id, permissionOptions) {
     tools: false,
     ...(permissionOptions && { permissionOptions }),
   }] }).await()
+  await new Promise(resolve => ctx.inject(['acpOptions'], () => resolve()))
   const { agent } = await ctx.agents.create({
     meta: { cwd: directory },
     agentOptions: { provider: `acp-${id}`, model: 'default' },
   })
 
   return {
-    setPermissions(sandbox, approval) {
+    agent,
+    get options() { return ctx.get('acpOptions') },
+    setPermissions(sandbox, approval, auto = false) {
       setSandboxMode(agent.session, sandbox)
       ctx.approval.setPolicy(agent, approval)
+      autoReview = auto
     },
     async turn(input) {
       const seq = agent.session.seq
@@ -158,12 +228,21 @@ async function mockAcp() {
   const [variant, wirePath] = process.argv.slice(1)
   const legacy = variant === 'permissions-legacy'
   const codex = legacy || variant === 'permissions-v1'
-  const values = codex
-    ? ['fixture-default', 'read-only', 'workspace-write', 'agent-full-access']
-    : ['fixture-default', 'review', 'review-without-approval', 'edit-workspace']
-  const options = values.map(value => ({ value, name: value }))
+  const agyMode = variant === 'agy-mode'
+  const options = agyMode
+    ? [
+        { value: 'default', name: 'Default' },
+        { value: 'acceptEdits', name: 'Accept edits' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'plan', name: 'Plan' },
+      ]
+    : (codex
+        ? ['fixture-default', 'read-only', 'workspace-write', 'agent-full-access']
+        : ['fixture-default', 'review', 'review-without-approval', 'edit-workspace']
+      ).map(value => ({ value, name: value }))
+  const values = options.map(option => option.value)
   let sessionId
-  let mode = 'fixture-default'
+  let mode = agyMode ? 'default' : 'fixture-default'
 
   const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
   const update = value => send({ method: 'session/update', params: { sessionId, update: value } })

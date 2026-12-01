@@ -47,3 +47,9 @@ export function codexPermissionMode({ sandbox, approval, autoReview }: HostPermi
   // The DSH session's approval service still decides those requests.
   return 'workspace-write'
 }
+
+export function agyPermissionMode({ autoReview }: HostPermissions, available: readonly string[]): string | undefined {
+  if (autoReview && available.includes('auto')) return 'auto'
+  if (available.includes('default')) return 'default'
+  return available.find(value => value !== 'plan')
+}

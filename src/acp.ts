@@ -12,7 +12,10 @@ import type {
 } from './backend.js'
 import type { AgentConfig } from './config.js'
 import { acceptsOptionValue, type AcpOption, type OptionValue } from './options.js'
-import { codexAgentName, codexPermissionMode, isAgy, isAgyPermissionFlag, launchArgs, permissionKey, type HostPermissions } from './permissions.js'
+import {
+  agyPermissionMode, codexAgentName, codexPermissionMode, isAgy, isAgyPermissionFlag, launchArgs, permissionKey,
+  type HostPermissions,
+} from './permissions.js'
 import { contextUsage } from './stream.js'
 
 type SelectOption = Extract<SessionConfigOption, { type: 'select' }>
@@ -46,11 +49,37 @@ function effortOption(option: SessionConfigOption): option is SelectOption {
     || /^(effort|reasoning[_-]?effort|thinking([_-]?level)?|thought[_-]?level)$/i.test(option.id))
 }
 
+function planModeOption(option: SessionConfigOption): SelectOption | undefined {
+  if (option.type !== 'select') return undefined
+  if (option.category !== 'mode' && option.id !== 'mode') return undefined
+  return optionValues(option).some(value => value.id === 'plan') ? option : undefined
+}
+
+function hasPermissionChoicesInPlanMode(option: SelectOption): boolean {
+  return optionValues(option).some(value => value.id !== 'default' && value.id !== 'plan')
+}
+
 function extensionOption(option: SessionConfigOption): AcpOption | undefined {
   if ([modelOption, effortOption].some(matches => matches(option))) return undefined
+  const planMode = planModeOption(option)
+  if (planMode) {
+    const values = optionValues(planMode)
+    const baseline = values.find(value => value.id === 'default')
+    const plan = values.find(value => value.id === 'plan')!
+    return {
+      id: planMode.id,
+      name: planMode.name,
+      ...(planMode.description && { description: planMode.description }),
+      type: 'select',
+      currentValue: planMode.currentValue === 'plan' ? 'plan' : 'default',
+      values: [
+        { id: 'default', name: baseline?.name ?? 'Default', ...(baseline?.description && { description: baseline.description }) },
+        plan,
+      ],
+    }
+  }
   const category = option.category
-  if (category !== 'model_config' && category !== 'speed' && category !== 'collaboration_mode'
-    && !(category === 'mode' && option.type === 'select' && optionValues(option).some(value => value.id === 'plan'))) {
+  if (category !== 'model_config' && category !== 'speed' && category !== 'collaboration_mode') {
     return undefined
   }
   const label = { id: option.id, name: option.name, ...(option.description && { description: option.description }) }
@@ -314,13 +343,26 @@ class StdioSession implements BackendSession {
     return extensionOption(option)
   }
 
+  private baselinePlanMode(option: SelectOption): string | undefined {
+    const available = optionValues(option).map(entry => entry.id)
+    if (this.permissions && (isAgy(this.config) || hasPermissionChoicesInPlanMode(option))) {
+      return agyPermissionMode(this.permissions, available)
+    }
+    return available.includes('default') ? 'default' : available.find(id => id !== 'plan')
+  }
+
   async applyOptions(values: ReadonlyMap<string, OptionValue>, signal: AbortSignal): Promise<void> {
     for (const id of this.configOptions.map(option => option.id)) {
       const value = values.get(id)
       if (value === undefined) continue
       const option = this.configOptions.find(candidate => candidate.id === id)
       const extension = option && this.extension(option)
-      if (option && extension && acceptsOptionValue(extension, value)) await this.selectOption(option, value, signal)
+      if (!option || !extension || !acceptsOptionValue(extension, value)) continue
+      const planMode = planModeOption(option)
+      const target = planMode && value === 'default'
+        ? (this.baselinePlanMode(planMode) ?? value)
+        : value
+      await this.selectOption(option, target, signal)
     }
   }
 
@@ -331,6 +373,14 @@ class StdioSession implements BackendSession {
     const values = this.config.permissionOptions?.[key]
       ?? (this.agentName === codexAgentName ? { mode: codexPermissionMode(permissions) } : undefined)
     if (!values || Object.keys(values).length === 0) {
+      const planMode = this.configOptions.map(planModeOption).find(Boolean)
+      if (planMode && permissions.sandbox !== 'read-only' && (isAgy(this.config) || hasPermissionChoicesInPlanMode(planMode))) {
+        if (planMode.currentValue !== 'plan') {
+          const target = agyPermissionMode(permissions, optionValues(planMode).map(entry => entry.id))
+          if (target !== undefined) await this.selectOption(planMode, target, signal)
+        }
+        return
+      }
       if (isAgy(this.config) && permissions.sandbox !== 'read-only') return
       if (!values && key === 'danger-full-access:never') return
       throw new Error(`ACP 底座 ${this.config.id} 缺少 DSH 权限 ${key} 对应的 permissionOptions 配置`)
