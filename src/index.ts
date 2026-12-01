@@ -23,6 +23,7 @@ import { optionRemote } from './options-remote.js'
 import { openOptionStore, type OptionStore } from './option-store.js'
 import { acpCostProjection, appendUsage, reportedCost } from './live-usage.js'
 import { matchesRoute } from './options.js'
+import { installReasoningMemory } from './reasoning-memory.js'
 
 export { Config }
 export const name = 'dsh-acp'
@@ -617,6 +618,8 @@ export function apply(ctx: Context, config: Config): void {
   ctx.llm.registerAdapter([...adapter.routes.keys()], adapter)
   ctx.inject(['sessionProjections'], async scope => {
     await scope.sessionProjections.register(acpCostProjection)
+    await installReasoningMemory(scope, (selection, signal) =>
+      adapter.routes.get(selection.provider)?.backend.inspect(selection.model, signal))
   })
   ctx.on('agent/created', ({ agent, source }) => {
     if (source !== 'startup') adapter.restoreContextWindows(agent)

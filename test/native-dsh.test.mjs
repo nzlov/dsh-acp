@@ -175,7 +175,10 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assertContext(first, handle.agent.session, 250_000, 92_000)
     assert.equal((await first.llm.resolveModelInfo(agy.provider, agy.model)).context?.contextWindow, 250_000)
     assert.equal((await first.llm.resolveModelInfo(agy.provider, 'agy-initial-model')).context?.contextWindow, 350_000)
-    handle.agent.model.select(codex)
+    await first.llm.resolveCallConfig(route)
+    handle.agent.model.select(route)
+    await Promise.resolve()
+    assert.deepEqual(handle.agent.model.current(), codex)
     await run(handle.agent, 'return to Codex')
     assertContext(first, handle.agent.session, 500_000, 157_000)
     assert.equal(executions, 1)
@@ -396,6 +399,135 @@ test('stock DSH commits native tool events and preserves one session through ACP
     if (context) await context.fiber.dispose()
     await rm(directory, { force: true, recursive: true })
   }
+})
+
+test('stock DSH restores ACP reasoning effort per session model and preserves an explicit default', hostTestOptions, async t => {
+  const stock = useDshHost(hostLocation)
+  const ACP = await import('../lib/index.js')
+  const { Context } = await stock('cordis')
+  const { createUserMessage } = await stock('dsh-llm')
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-reasoning-'))
+  const modelA = { provider: 'acp-agy', model: 'agy-initial-model' }
+  const modelB = { provider: 'acp-agy', model: 'agy-model' }
+  const highA = { ...modelA, reasoningEffort: 'high' }
+  const lowB = { ...modelB, reasoningEffort: 'low' }
+  let ctx
+  t.after(async () => {
+    try {
+      await ctx?.fiber.dispose()
+    } finally {
+      await rm(directory, { force: true, recursive: true })
+    }
+  })
+
+  const boot = async () => {
+    ctx = new Context()
+    for (const [name, config] of [
+      ['dsh-session'],
+      ['dsh-session-projection'],
+      ['dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' }],
+      ['dsh-system-prompt'],
+      ['dsh-llm'],
+      ['dsh-tools'],
+      ['dsh-tool-executor-native'],
+      ['dsh-agent'],
+      ['dsh-agent-loop'],
+    ]) {
+      const plugin = await stock(name)
+      await ctx.plugin(plugin.default ?? plugin, config ?? {}).await()
+    }
+    const acpFiber = ctx.plugin(ACP, { agents: [{
+      id: 'agy', command: process.execPath, args: [fixture, 'agy', directory], cwd: directory, tools: false,
+    }] })
+    await acpFiber.await()
+    return acpFiber
+  }
+  const select = async (agent, selection) => {
+    await ctx.llm.resolveCallConfig(selection)
+    agent.model.select(selection)
+    await Promise.resolve()
+  }
+  const assertNext = (agent, expected) => {
+    const { modelSelection } = ctx.sessionProjections.snapshot(agent.session, ['modelSelection']).values
+    assert.deepEqual(modelSelection.next, expected)
+  }
+  const run = async (agent, input, expectedSelection, wireEffort) => {
+    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: input }] }))
+    await agent.whenIdle()
+    const events = agent.session.snapshotEvents()
+    const end = events.findLast(event => event.type === 'turn/end')
+    assert.equal(end?.data.reason.kind, 'completed', JSON.stringify(end?.data.reason))
+    const { config } = events.findLast(event => event.type === 'request/header').data.header
+    assert.equal(config.provider, expectedSelection.provider)
+    assert.equal(config.model, expectedSelection.model)
+    assert.equal(config.reasoningEffort, expectedSelection.reasoningEffort)
+    const wire = (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+    const prompts = wire.filter(event => event.method === 'session/prompt' && event.promptText.at(-1) === input)
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0].effort, wireEffort)
+  }
+
+  await boot()
+  const handle = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: modelA })
+  const { agent } = handle
+  const sessionId = agent.session.id
+  await select(agent, highA)
+  await run(agent, 'Set the first model to high.', highA, 'high')
+  await select(agent, lowB)
+  await run(agent, 'Set the second model to low.', lowB, 'low')
+  await select(agent, modelA)
+  assertNext(agent, highA)
+  await run(agent, 'Return to the first model.', highA, 'high')
+  await select(agent, modelB)
+  assertNext(agent, lowB)
+  await run(agent, 'Leave the second model selected before restart.', lowB, 'low')
+
+  const fresh = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: modelB })
+  await select(fresh.agent, modelB)
+  await select(fresh.agent, modelA)
+  assertNext(fresh.agent, modelA)
+  await run(fresh.agent, 'Use the first model in a new session.', modelA, 'low')
+  await fresh.dispose()
+
+  await handle.dispose()
+  await ctx.fiber.dispose()
+  const acpFiber = await boot()
+  const resumedHandle = await ctx.agents.resume({ resumeSessionId: sessionId })
+  const { agent: resumed } = resumedHandle
+  assertNext(resumed, lowB)
+  await ctx.llm.resolveCallConfig(modelA)
+  await ctx.llm.resolveCallConfig(lowB)
+  resumed.model.select(modelA)
+  resumed.model.select(lowB)
+  await Promise.resolve()
+  assertNext(resumed, lowB)
+
+  await select(resumed, modelA)
+  assertNext(resumed, highA)
+  await run(resumed, 'Restore the first model after restart.', highA, 'high')
+
+  await select(resumed, modelB)
+  assertNext(resumed, lowB)
+  // Keep the native selection event without giving ACP a chance to restore the effort.
+  await acpFiber.dispose()
+  resumed.model.select(modelA)
+  assertNext(resumed, modelA)
+  await ctx.sessions.flush(resumed.session)
+  await resumedHandle.dispose()
+  await ctx.fiber.dispose()
+
+  await boot()
+  const { agent: reopened } = await ctx.agents.resume({ resumeSessionId: sessionId })
+  assertNext(reopened, highA)
+  await run(reopened, 'Use the restored effort after an interrupted switch.', highA, 'high')
+
+  await select(reopened, modelA)
+  assertNext(reopened, modelA)
+  await select(reopened, modelB)
+  assertNext(reopened, lowB)
+  await select(reopened, modelA)
+  assertNext(reopened, modelA)
+  await run(reopened, 'Keep the first model at its default.', modelA, 'low')
 })
 
 async function createCompactFixture(t, { persist = false, usageOnlyOnFill = false } = {}) {
