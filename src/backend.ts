@@ -3,6 +3,7 @@ import type {
   RequestPermissionResponse, SessionUpdate,
 } from '@agentclientprotocol/sdk'
 import type { AcpOption, OptionValue } from './options.js'
+import type { HostPermissions } from './permissions.js'
 
 export interface BackendModel {
   id: string
@@ -25,6 +26,7 @@ export interface SessionLocation {
   previousModel?: string
   previousEffort?: string
   mcpServers?: McpServer[]
+  permissions?: HostPermissions
 }
 
 export interface PromptRequestSize {
@@ -50,6 +52,7 @@ export interface BackendSession {
   efforts(): BackendModel[]
   options(): AcpOption[]
   applyOptions(values: ReadonlyMap<string, OptionValue>, signal: AbortSignal): Promise<void>
+  syncPermissions(signal: AbortSignal): Promise<void>
   compact(signal: AbortSignal): Promise<boolean>
   promptRequestSize(input: ContentBlock[]): PromptRequestSize
   prompt(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal): Promise<PromptResponse>

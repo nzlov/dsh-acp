@@ -50,6 +50,7 @@ async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
       await install('dsh-subprocess-local')
       await install('dsh-sandbox-local')
       await install('dsh-sandbox-policy', { mode: 'workspace-write', workspaceRoot: directory })
+      await install('dsh-user-approval')
       await install('dsh-ptc-runtime-node')
       await install('dsh-tool-executor-ptc')
     } else {
@@ -57,6 +58,10 @@ async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
     }
     await ctx.plugin(ACP, { agents: (switchBackend ? ['child-fixture', 'replacement'] : ['child-fixture']).map(id => ({
       id, command: process.execPath, args: [fixture, directory, id, ptc ? 'ptc' : 'native'], cwd: directory,
+      ...(ptc && { permissionOptions: {
+        'workspace-write:ask': { mode: 'workspace-ask' },
+        'workspace-write:never': { mode: 'workspace-never' },
+      } }),
     })) }).await()
 
     const { agent } = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: route })
@@ -123,6 +128,11 @@ async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
     const continuationText = continuation.textBlocks.filter(block => !block.startsWith('To delegate work to a child session visible in DSH,'))
     const noticeText = notice.data.content.map(block => block.text)
     assert.equal(parentPrompt.backend, 'child-fixture')
+    if (ptc) {
+      assert.equal(parentPrompt.mode, 'workspace-ask')
+      assert.equal(wire.find(event => event.method === 'session/prompt' && event.sessionId === childBinding.remoteSessionId)?.mode,
+        'workspace-never')
+    }
     assert.equal(continuation.sessionId, parentBinding.remoteSessionId)
     assert.doesNotMatch(continuationText.join('\n'), /started subagent investigator|Complete the delegated task/)
     if (switchBackend) {

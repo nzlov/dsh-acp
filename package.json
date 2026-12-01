@@ -13,9 +13,13 @@
       "default": "./lib/index.js"
     },
     "./client": "./lib/client.js",
-    "./token-meter": "./lib/token-meter.js"
+    "./token-meter": "./lib/token-meter.js",
+    "./package.json": "./package.json"
   },
   "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "inject": [

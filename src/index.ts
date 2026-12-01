@@ -24,6 +24,7 @@ import { openOptionStore, type OptionStore } from './option-store.js'
 import { acpCostProjection, appendUsage, reportedCost } from './live-usage.js'
 import { matchesRoute } from './options.js'
 import { installReasoningMemory } from './reasoning-memory.js'
+import type { HostPermissions } from './permissions.js'
 
 export { Config }
 export const name = 'dsh-acp'
@@ -48,6 +49,13 @@ interface HostStep {
   rejectedByRoute: ContinuationState['rejectedByRoute']
   rejectionScope: string
   interruptedTurn?: number
+}
+
+interface SandboxPolicy {
+  resolve(request: { session: Agent['session'] }): {
+    mode: HostPermissions['sandbox']
+    additionalWritableRoots?: readonly string[]
+  }
 }
 
 const cancelled = { outcome: { outcome: 'cancelled' as const } }
@@ -136,6 +144,22 @@ class AcpAdapter extends LlmAdapter {
     const route = this.routes.get(provider)
     if (!route) throw new Error(`未知 ACP 路由 ${provider}`)
     return route
+  }
+
+  private permissions(agent: Agent | undefined): HostPermissions | undefined {
+    if (!agent) return undefined
+    const { ctx, session } = agent
+    const sandboxPolicy: SandboxPolicy | undefined = ctx.get('sandboxPolicy')
+    const sandbox = sandboxPolicy?.resolve({ session })
+    if (!sandbox) return undefined
+    const approval = ctx.get('approval')
+    const presets: { current(session: Agent['session']): string } | undefined = ctx.get('permissionPresets')
+    return {
+      sandbox: sandbox.mode,
+      approval: approval ? approval.overrideOf(session) ?? approval.config.policy ?? 'ask' : 'never',
+      autoReview: presets?.current(session) === 'auto',
+      additionalDirectories: sandbox.additionalWritableRoots,
+    }
   }
 
   private rememberContextWindow(route: Route, model: string, size: number, time: number): void {
@@ -420,7 +444,11 @@ class AcpAdapter extends LlmAdapter {
         const checkpointTrace = traceOf(checkpoint)
         const previousModel = saved?.model ?? (checkpoint?.role === 'assistant' ? checkpoint.source.model : undefined)
         const previousEffort = saved?.effort
-        const location = { cwd, mcpServers: run.bridge ? [run.bridge.serverSpec] : [] }
+        const owner = host?.agent ?? (request.sessionId && this.ctx.agents.get(request.sessionId))
+        const location = {
+          cwd, mcpServers: run.bridge ? [run.bridge.serverSpec] : [],
+          permissions: this.permissions(owner || undefined),
+        }
         const active = run
         const open = async (resume: boolean) => {
           const session = await route.backend.open({
@@ -431,6 +459,7 @@ class AcpAdapter extends LlmAdapter {
           active.signal.throwIfAborted()
           await session.select(request.model, request.reasoningEffort, active.signal)
           if (options?.size) await session.applyOptions(options, active.signal)
+          await session.syncPermissions(active.signal)
           return session
         }
         let session = await open(Boolean(previous))

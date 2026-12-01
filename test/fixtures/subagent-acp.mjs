@@ -10,6 +10,11 @@ const [directory, backend, toolMode] = process.argv.slice(2)
 const ptc = toolMode === 'ptc'
 let sessionId
 let servers
+let mode = 'workspace-ask'
+const configOptions = () => ptc ? [{
+  type: 'select', id: 'mode', category: 'mode', name: 'Permission mode', currentValue: mode,
+  options: ['workspace-ask', 'workspace-never'].map(value => ({ value, name: value })),
+}] : []
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
 const record = value => appendFile(join(directory, 'subagent-requests.jsonl'), JSON.stringify({ backend, sessionId, ...value }) + '\n')
 
@@ -57,7 +62,7 @@ async function request(method, params) {
       sessionId = randomUUID()
       servers = params.mcpServers
       await writeFile(join(directory, sessionId), backend)
-      return { sessionId }
+      return { sessionId, configOptions: configOptions() }
     case 'session/resume':
       if (await readFile(join(directory, params.sessionId), 'utf8') !== backend) {
         throw new Error('ACP session crossed agents')
@@ -65,10 +70,16 @@ async function request(method, params) {
       sessionId = params.sessionId
       servers = params.mcpServers
       await record({ method })
-      return {}
+      return { configOptions: configOptions() }
+    case 'session/set_config_option':
+      if (params.configId !== 'mode' || !configOptions()[0]?.options.some(option => option.value === params.value)) {
+        throw new Error('Unexpected permission option')
+      }
+      mode = params.value
+      return { configOptions: configOptions() }
     case 'session/prompt': {
       const textBlocks = params.prompt.flatMap(block => block.type === 'text' ? [block.text] : [])
-      await record({ method, textBlocks })
+      await record({ method, textBlocks, mode })
       let text
       if (textBlocks.some(block => block.includes('ACP child completed the task'))) {
         text = 'Parent received the result'

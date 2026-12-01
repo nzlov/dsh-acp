@@ -4,7 +4,7 @@
 
 ## 构建和配置
 
-插件基于 DSH `0.2.2-rc.5` 和 Node.js 22.19 及以上版本。使用 `npm ci` 安装依赖，再用 `npm run build` 生成发布文件。将命令中的路径替换为本项目的绝对路径，执行 `dsh plugin --profile web add /absolute/path/to/dsh-acp` 安装。在该 profile 的 `cordis.patch.yml` 中配置插件条目。
+插件基于 DSH `0.2.2-rc.5` 和 Node.js 22.19 及以上版本。运行 `npm ci`、`npm run build` 和 `npm pack`，然后用 `dsh plugin --profile web add /absolute/path/to/dsh-acp-0.1.0.tgz` 安装组合包。安装后可在 Web 侧栏的「插件 → 已安装」管理它。在该 profile 的 `cordis.patch.yml` 中覆盖 `dsh-acp` 条目的配置。
 
 ```yaml
 - id: dsh-acp
@@ -14,7 +14,7 @@
         command: codex-acp
       - id: agy
         command: agy
-        args: [acp]
+        args: [acp, --dangerously-skip-permissions]
 ```
 
 Codex 路由使用 `@agentclientprotocol/codex-acp` 提供的 `codex-acp` 命令，Antigravity 路由使用 `agy`。先用底座的登录流程完成认证，再在原生模型目录里选择 `acp-codex` 或 `acp-agy` 的模型。建议在当前回合结束后切换。已开始的请求使用当时选定的底座。底座注册项还支持 `args`、`env`、探测用 `cwd`、按模型定义的 `contextWindows` 和原生工具开关 `tools`。实际对话进程使用 DSH 会话工作区。可用 `startupTimeoutMs` 和 `turnTimeoutMs` 配置初始化和回合时限。
@@ -26,6 +26,31 @@ Codex 路由使用 `@agentclientprotocol/codex-acp` 提供的 `codex-acp` 命令
 只在回合中公布容量的底座可先从空白会话使用。Codex ACP 的首次切换可用本机 `codex debug models --bundled` 目录补齐容量。底座和目录均未提供容量时，可按模型配置 `contextWindows`，供 DSH 模型切换检查使用。
 
 Web 输入框在模型名称左侧用一个菜单显示当前底座的可选设置。按钮显示已选值，例如 Codex 的「普通/默认」。模型与推理档位由 DSH 原生选择器保存。同一会话切回已用过的 ACP 模型时，会恢复该底座和模型最近选择且仍受支持的推理档位。主动选择「Default」会清除该模型的推理档位记忆。ACP 扩展选项按底座和模型记住最近选择，新会话会继承这些设置，已有会话的明确选择优先。设置从该模型的下一个 ACP 回合生效。
+
+### 会话权限
+
+每次打开或续接 ACP 会话时，插件读取 DSH 会话的有效沙箱模式和审批策略。通过 DSH 权限菜单切换后，下一轮启动的底座使用新权限。已在执行的底座进程沿用启动时的权限。
+
+| DSH 沙箱 / 审批 | Codex ACP | Antigravity ACP |
+| --- | --- | --- |
+| `read-only` / `ask` 或 `never` | `read-only` | AGY 没有原生只读沙箱，报错并等待切换权限或底座 |
+| `workspace-write` / `ask` 或 `never` | `workspace-write` | 启用终端沙箱，关闭跳过审批 |
+| `danger-full-access` / `ask` | `workspace-write`，沙箱外执行可申请审批 | 关闭终端沙箱和跳过审批，继续按 AGY 审批规则处理 |
+| `danger-full-access` / `never` | `agent-full-access` | 关闭终端沙箱，启用 `--dangerously-skip-permissions` |
+| DSH Auto review | `agent`，使用 Codex 自身的自动审核 | 启用终端沙箱，关闭跳过审批 |
+
+Codex 和 AGY 发出的 ACP 审批仍由 DSH 处理。DSH 的 `ask` 请求确认，`never` 拒绝审批请求。底座自身的配置、命令规则及受管理权限也会参与执行判断。已有 DSH 会话以原生权限为准，AGY 路由中的启动参数同时提供无会话探测的默认值。
+
+其他底座可用 `permissionOptions` 为各 `沙箱模式:审批策略` 组合映射到底座公布的选项。DSH Auto review 可用 `auto:ask` 或 `auto:never` 匹配。也可用它指定 Codex 的自定义权限 profile。选项 ID 和取值应以底座实际公布的配置为准。例如，某底座用 `execution` 和 `confirm` 分别控制执行范围和审批时，可以配置：
+
+```yaml
+permissionOptions:
+  'read-only:ask':
+    execution: read
+    confirm: true
+```
+
+插件优先用 `session/set_config_option`，仅公布旧版 `modes` 时可为 `mode` 使用 `session/set_mode`。缺少限制权限的映射或底座未接受设置时，本轮在发送输入前返回错误。未配置映射的通用底座在「完全权限」下沿用自己的权限配置，仍可向 DSH 发起单次审批请求。
 
 ### 原生上下文指示器
 
@@ -49,7 +74,7 @@ Web 输入框在模型名称左侧用一个菜单显示当前底座的可选设�
 
 上下文预算优先使用 ACP 上报的容量和用量。预算不足时，已续接的会话优先使用底座公布的原生压缩命令。新建会话优先缩短交接。底座的请求限制可通过 `maxPromptRequestBytes` 和 `maxPromptTextCharacters` 配置。已识别的 Codex ACP 默认按 1,048,576 个文本字符检查。ACP 未提供模型 tokenizer 时，上下文预算使用估算值。
 
-底座通过 `dsh` MCP 服务发起的请求走 DSH 原生工具执行与审批。原生 `tool/call` 和 `tool/result` 进入同一会话，工具结果返回给等待中的 ACP 回合。底座自行执行的工具、计划和上下文用量按 ACP 实报存入助手消息的重放元数据。底座主动发起的 ACP 工具审批请求由 DSH 审批服务处理一次性授权。底座内部工具的权限与沙箱由底座自身配置决定。
+底座通过 `dsh` MCP 服务发起的请求走 DSH 原生工具执行与审批。原生 `tool/call` 和 `tool/result` 进入同一会话，工具结果返回给等待中的 ACP 回合。底座自行执行的工具、计划和上下文用量按 ACP 实报存入助手消息的重放元数据。
 
 启用了 DSH 委派工具时，ACP 可通过 `dsh` MCP 使用 `subagent` 或 `subagent_fork`。使用程序化工具调用的会话通过 `run_code` 调用 SDK 公布的委派工具。DSH 创建并记录子会话，原生会话树和编队可显示子会话，子会话也可以使用 ACP 模型。DSH 会把跨 Agent 消息和子会话完成通知送入收件方当前的 ACP 回合。底座自行管理的子会话仍需单独的会话生命周期接入。[ACP 子会话协议](https://agentclientprotocol.com/protocol/v1/subagents)
 

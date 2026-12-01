@@ -5,13 +5,14 @@ import { setTimeout as delay } from 'node:timers/promises'
 import {
   client, ndJsonStream, RequestError,
   type AgentCapabilities, type AgentRequestMethod, type AgentRequestParamsByMethod,
-  type ClientConnection, type ContentBlock, type SessionConfigOption,
+  type ClientConnection, type ContentBlock, type SessionConfigOption, type SessionModeState,
 } from '@agentclientprotocol/sdk'
 import type {
   AgentBackend, BackendModel, BackendSession, ModelInspection, PromptRequestSize, SessionLocation, TurnCallbacks,
 } from './backend.js'
 import type { AgentConfig } from './config.js'
 import { acceptsOptionValue, type AcpOption, type OptionValue } from './options.js'
+import { codexAgentName, codexPermissionMode, isAgy, isAgyPermissionFlag, launchArgs, permissionKey, type HostPermissions } from './permissions.js'
 import { contextUsage } from './stream.js'
 
 type SelectOption = Extract<SessionConfigOption, { type: 'select' }>
@@ -20,7 +21,6 @@ const defaultModel: BackendModel = { id: 'default', name: '底座默认模型' }
 const cancelled = { outcome: { outcome: 'cancelled' as const } }
 const sessionUpdateGraceMs = 150
 const contextResumeTimeoutMs = 1_000
-const codexAgentName = '@agentclientprotocol/codex-acp'
 const codexMaxPromptTextCharacters = 1_048_576
 
 interface SessionState {
@@ -87,8 +87,8 @@ class StdioPeer {
   readonly child: ReturnType<typeof spawn>
   readonly exited: Promise<void>
 
-  constructor(config: AgentConfig, cwd: string) {
-    const child = spawn(config.command, config.args, {
+  constructor(config: AgentConfig, cwd: string, args: string[]) {
+    const child = spawn(config.command, args, {
       cwd,
       env: { ...process.env, ...config.env },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -206,6 +206,8 @@ class StdioSession implements BackendSession {
     private readonly previous: Pick<SessionLocation, 'previousModel' | 'previousEffort'> | undefined,
     private readonly config: AgentConfig,
     readonly agentName?: string,
+    private readonly permissions?: HostPermissions,
+    private readonly modes?: SessionModeState | null,
   ) {
     this.state = peer.bindSession(id)
     if (configOptions?.length) this.state.configOptions = configOptions
@@ -275,9 +277,14 @@ class StdioSession implements BackendSession {
 
   options(): AcpOption[] {
     return this.configOptions.flatMap(option => {
-      const extension = extensionOption(option)
+      const extension = this.extension(option)
       return extension === undefined ? [] : [extension]
     })
+  }
+
+  private extension(option: SessionConfigOption): AcpOption | undefined {
+    if (Object.values(this.config.permissionOptions ?? {}).some(values => Object.hasOwn(values, option.id))) return undefined
+    return extensionOption(option)
   }
 
   async applyOptions(values: ReadonlyMap<string, OptionValue>, signal: AbortSignal): Promise<void> {
@@ -285,8 +292,36 @@ class StdioSession implements BackendSession {
       const value = values.get(id)
       if (value === undefined) continue
       const option = this.configOptions.find(candidate => candidate.id === id)
-      const extension = option && extensionOption(option)
+      const extension = option && this.extension(option)
       if (option && extension && acceptsOptionValue(extension, value)) await this.selectOption(option, value, signal)
+    }
+  }
+
+  async syncPermissions(signal: AbortSignal): Promise<void> {
+    const { permissions, modes } = this
+    if (!permissions) return
+    const key = permissionKey(permissions)
+    const values = this.config.permissionOptions?.[key]
+      ?? (this.agentName === codexAgentName ? { mode: codexPermissionMode(permissions) } : undefined)
+    if (!values || Object.keys(values).length === 0) {
+      if (isAgy(this.config) && permissions.sandbox !== 'read-only') return
+      if (!values && key === 'danger-full-access:never') return
+      throw new Error(`ACP 底座 ${this.config.id} 缺少 DSH 权限 ${key} 对应的 permissionOptions 配置`)
+    }
+    const advertised = (id: string) => this.configOptions.find(option => option.id === id)
+    for (const [id, value] of Object.entries(values)) {
+      const legacy = id === 'mode' && typeof value === 'string' && modes?.availableModes.some(mode => mode.id === value)
+      if (!advertised(id) && !legacy) await this.peer.waitForUpdate(() => advertised(id) !== undefined, signal)
+      const option = advertised(id)
+      if (option) {
+        await this.selectOption(option, value, signal)
+      } else if (legacy) {
+        if (modes?.currentModeId !== value) {
+          await interruptible(() => this.peer.request('session/set_mode', { sessionId: this.id, modeId: value }), signal)
+        }
+      } else {
+        throw new Error(`ACP 底座 ${this.config.id} 未公布 DSH 权限 ${key} 需要的选项 ${id}`)
+      }
     }
   }
 
@@ -408,14 +443,16 @@ export class StdioBackend implements AgentBackend {
   private readonly catalog = new Map<string, { expires: number, value: BackendModel[] | ModelInspection }>()
 
   constructor(private readonly config: AgentConfig, private readonly startupTimeoutMs: number) {
+    // AGY's permission flags affect the process policy, not the identity of its saved sessions.
+    const args = isAgy(config) ? config.args.filter(argument => !isAgyPermissionFlag(argument)) : config.args
     this.fingerprint = createHash('sha256').update(JSON.stringify([
-      config.id, config.command, config.args, Object.entries(config.env).sort(), config.tools,
+      config.id, config.command, args, Object.entries(config.env).sort(), config.tools,
     ])).digest('hex')
   }
 
   async open(location: SessionLocation, signal: AbortSignal): Promise<StdioSession> {
     signal.throwIfAborted()
-    const peer = new StdioPeer(this.config, location.cwd)
+    const peer = new StdioPeer(this.config, location.cwd, launchArgs(this.config, location.permissions))
     try {
       const startup = AbortSignal.any([signal, AbortSignal.timeout(this.startupTimeoutMs)])
       const hello = await interruptible(() => peer.request('initialize', {
@@ -426,24 +463,36 @@ export class StdioBackend implements AgentBackend {
       if (hello.protocolVersion !== 1) throw new Error(`底座协议版本 ${hello.protocolVersion} 不受支持`)
       const capabilities = hello.agentCapabilities ?? {}
       const agentName = hello.agentInfo?.name
-      const workspace = { cwd: location.cwd, mcpServers: location.mcpServers ?? [] }
+      const workspace = {
+        cwd: location.cwd, mcpServers: location.mcpServers ?? [],
+        ...(location.permissions && capabilities.sessionCapabilities?.additionalDirectories != null && {
+          additionalDirectories: location.permissions.sandbox === 'workspace-write'
+            ? [...(location.permissions.additionalDirectories ?? [])] : [],
+        }),
+      }
+      const prepare = (
+        id: string, resumed: boolean, response?: { configOptions?: SessionConfigOption[] | null; modes?: SessionModeState | null } | void,
+      ) => new StdioSession(id, resumed, peer, capabilities, response?.configOptions,
+        resumed ? location : undefined, this.config, agentName, location.permissions, response?.modes)
       const sessionId = location.previousSessionId
       if (sessionId) {
         const methods: ('session/resume' | 'session/load')[] = []
         if (capabilities.sessionCapabilities?.resume != null) methods.push('session/resume')
         if (capabilities.loadSession === true) methods.push('session/load')
         for (const method of methods) {
+          let response
           try {
-            const response = await interruptible(() => peer.request(method, { sessionId, ...workspace }), startup)
-            return new StdioSession(sessionId, true, peer, capabilities, response?.configOptions, location, this.config, agentName)
+            response = await interruptible(() => peer.request(method, { sessionId, ...workspace }), startup)
           } catch (error) {
             if (!lostSession(error)) throw error
             peer.forgetSession(sessionId)
+            continue
           }
+          return prepare(sessionId, true, response)
         }
       }
       const response = await interruptible(() => peer.request('session/new', workspace), startup)
-      return new StdioSession(response.sessionId, false, peer, capabilities, response.configOptions, undefined, this.config, agentName)
+      return prepare(response.sessionId, false, response)
     } catch (error) {
       await peer.close()
       if (error instanceof RequestError && error.code === -32000) {
