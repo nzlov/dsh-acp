@@ -3,6 +3,7 @@ import type { ContentBlock, PromptResponse, SessionUpdate } from '@agentclientpr
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import type { BackendSession, TurnCallbacks } from './backend.js'
 import type { Binding } from './history.js'
+import type { GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolBridge } from './tools.js'
 
 export interface PendingTool {
@@ -44,6 +45,9 @@ export class ActiveTurn {
   readonly updates: SessionUpdate[] = []
   readonly deliveredInputs = new Set<string>()
   readonly binding?: Omit<Binding, 'prefix' | 'remoteSessionId'>
+  submitted?: GenerateOptions
+  compacted = false
+  previousUsage?: ReturnType<BackendSession['contextUsage']>
   session?: BackendSession
   bridge?: ToolBridge
   waiting?: PendingTool
@@ -86,15 +90,18 @@ export class ActiveTurn {
     })
   }
 
-  prompt(input: ContentBlock[], approve: TurnCallbacks['approve']): void {
+  prompt(request: GenerateOptions, messages: readonly RequestMessage[], input: ContentBlock[], approve: TurnCallbacks['approve']): void {
     if (!this.session) throw new Error('ACP 会话未建立')
     void this.session.prompt(input, {
       approve,
       update: update => this.events.send({ type: 'update', update }),
-    }, this.signal).then(
-      response => this.events.send({ type: 'done', response }),
-      error => this.events.send({ type: 'error', error }),
-    )
+    }, this.signal).then(response => {
+      if (response.stopReason !== 'cancelled') {
+        this.submitted = request
+        for (const message of messages) if (message.id) this.deliveredInputs.add(message.id)
+      }
+      this.events.send({ type: 'done', response })
+    }, error => this.events.send({ type: 'error', error }))
   }
 
   next(): Promise<TurnEvent> {

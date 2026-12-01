@@ -22,7 +22,16 @@ export interface ModelInspection {
 export interface SessionLocation {
   cwd: string
   previousSessionId?: string
+  previousModel?: string
+  previousEffort?: string
   mcpServers?: McpServer[]
+}
+
+export interface PromptRequestSize {
+  bytes: number
+  maxBytes?: number
+  textCharacters: number
+  maxTextCharacters?: number
 }
 
 export interface TurnCallbacks {
@@ -36,10 +45,13 @@ export interface BackendSession {
   readonly image: boolean
   models(): BackendModel[]
   contextWindow(): number | undefined
+  contextUsage(): { used: number; size: number } | undefined
   select(model: string, effort: string | undefined, signal: AbortSignal): Promise<void>
   efforts(): BackendModel[]
   options(): AcpOption[]
   applyOptions(values: ReadonlyMap<string, OptionValue>, signal: AbortSignal): Promise<void>
+  compact(signal: AbortSignal): Promise<boolean>
+  promptRequestSize(input: ContentBlock[]): PromptRequestSize
   prompt(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal): Promise<PromptResponse>
   close(): Promise<void>
 }

@@ -1,9 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-user-approval'
-import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk'
+import type { ContentBlock, RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import {
   LlmAdapter, LlmError, ReasoningEffortId, ToolCallId, fileHandleText, textOnlyImageText,
@@ -11,10 +10,11 @@ import {
   type ToolResultMessage,
 } from '@deepseek-ai/dsh-llm'
 import { StdioBackend } from './acp.js'
-import type { AgentBackend } from './backend.js'
+import type { AgentBackend, BackendSession } from './backend.js'
 import { readCodexContextWindows } from './codex-catalog.js'
 import { Config, type AgentConfig } from './config.js'
-import { buildPrompt, latestContextUsage, prefixHash, resumeFrom, toAcpImage, traceOf, type AcpTrace, type ReadImage } from './history.js'
+import { openContinuationStore, type ContinuationCheckpoint, type ContinuationState, type ContinuationStore } from './continuation-store.js'
+import { buildContinuationPrompt, continuationInputs, inputSources, isCompactionCheckpoint, latestContextUsage, prefixHash, resumeFrom, toAcpImage, traceOf, type AcpTrace, type ReadImage } from './history.js'
 import { contextUsage, finishReason, persistentUpdates, TextBlocks, turnUsage } from './stream.js'
 import { ToolBridge } from './tools.js'
 import { ActiveTurn, SessionRouter } from './turn.js'
@@ -37,16 +37,52 @@ interface HostStep {
   agent: Agent
   turn: number
   currentInputs: Set<string>
-  previousAssistant?: string
+  turnInputs: Set<string>
+  inputIds: Set<string>
+  committed: Set<string>
+  checkpoint?: ContinuationCheckpoint
+  rejectedInputs: Set<string>
+  rejectedByRoute: ContinuationState['rejectedByRoute']
+  rejectionScope: string
+  interruptedTurn?: number
 }
 
 const cancelled = { outcome: { outcome: 'cancelled' as const } }
-const currentInputSources = new Set<string>(['user', 'agent-message', 'subagent-settled'])
+
+function requestLimit(session: BackendSession, prompt: ContentBlock[]): string | undefined {
+  const { bytes, maxBytes, textCharacters, maxTextCharacters } = session.promptRequestSize(prompt)
+  if (maxTextCharacters !== undefined && textCharacters > maxTextCharacters) {
+    return 'ACP 单次请求文本为 ' + textCharacters + ' 字符，超过底座上限 ' + maxTextCharacters + ' 字符'
+  }
+  if (maxBytes !== undefined && bytes > maxBytes) {
+    return 'ACP 单次请求为 ' + bytes + ' 字节，超过底座上限 ' + maxBytes + ' 字节'
+  }
+  return undefined
+}
+
+function estimatedInputTokens(prompt: ContentBlock[]): number {
+  // ACP supplies model capacity, but no tokenizer or model-specific image cost.
+  return prompt.reduce((total, block) => total
+    + (block.type === 'text' ? Math.ceil(Buffer.byteLength(block.text, 'utf8') / 3) + 1 : 1024), 0)
+}
+
+function initialDelegationId(agent: Agent): string | undefined {
+  const { session } = agent
+  if (session.header.origin !== 'subagent') return undefined
+  // DSH queues the initial delegation with the same source as human prompts.
+  const initial = session.snapshotEvents().find(event => event.type === 'agent/inbox/spliced'
+    && session.isOwnSeq(event.seq) && event.data.target === 'next-turn' && event.data.inserted.length > 0)
+  if (initial?.type !== 'agent/inbox/spliced') return undefined
+  const message = initial.data.inserted[0]
+  return message?.source.kind === 'user' ? message.id : undefined
+}
 
 class AcpAdapter extends LlmAdapter {
   readonly routes = new Map<string, Route>()
   readonly router = new SessionRouter()
   optionStore?: OptionStore
+  continuationStore?: ContinuationStore
+  private readonly continuations = new WeakMap<Agent['session'], ContinuationState>()
 
   constructor(private readonly ctx: Context, private readonly config: Config) {
     super()
@@ -136,25 +172,125 @@ class AcpAdapter extends LlmAdapter {
     const { lastTurn, openTurnStartSeq, lastStepStartSeq } = this.ctx.agents.turnBoundaryOf(agent.session)
     if (openTurnStartSeq === null) return undefined
     const currentInputs = new Set<string>()
-    let previousAssistant: string | undefined
-    const tail = agent.session.snapshotEvents()
-    let previousTurnCompleted = false
-    for (let index = tail.length - 1; index >= 0; index--) {
-      const event = tail[index]
-      if (event.seq >= openTurnStartSeq) {
-        if (event.type === 'user/message' && currentInputSources.has(event.data.source.kind)
-          && (lastStepStartSeq === null || event.seq >= lastStepStartSeq)) currentInputs.add(event.data.id)
-      } else if (event.type === 'turn/end') {
-        if (event.data.turn !== lastTurn - 1 || event.data.reason.kind !== 'completed') break
-        previousTurnCompleted = true
-      } else if (event.type === 'assistant/message' && previousTurnCompleted && event.data.turn === lastTurn - 1) {
-        previousAssistant = event.data.message.id
-        break
-      } else if (event.type === 'turn/start') {
-        break
-      }
+    const turnInputs = new Set<string>()
+    const inputIds = new Set<string>()
+    const committed = new Set<string>()
+    const scheduledInputs = new Set<string>()
+    const saved = this.continuations.get(agent.session) ?? this.continuationStore?.read(agent.id)
+    const route = this.routes.get(request.provider)
+    const rejectionScope = JSON.stringify([
+      request.provider, request.model, route?.backend.fingerprint,
+      route?.config.maxPromptTextCharacters, route?.config.maxPromptRequestBytes,
+    ])
+    const rejectedByRoute = saved?.rejectedByRoute ?? {}
+    const rejectedInputs = new Set(rejectedByRoute[rejectionScope])
+    let checkpoint = saved?.checkpoint
+    let interruptedTurn: number | undefined
+    const events = agent.session.snapshotEvents()
+    for (const event of events) {
+      if (event.type !== 'agent/inbox/spliced' || event.data.target !== 'next-turn') continue
+      for (const message of event.data.inserted) if (String(message.source.kind) === 'schedule') scheduledInputs.add(message.id)
     }
-    return { agent, turn: lastTurn, currentInputs, previousAssistant }
+    for (const event of events) {
+      if (agent.session.isOwnSeq(event.seq)) {
+        if (event.type === 'turn/end') {
+          const { kind } = event.data.reason
+          if (kind === 'aborted' || kind === 'interrupted') {
+            if (checkpoint && event.seq >= checkpoint.nextSeq) checkpoint = undefined
+            committed.clear()
+            if (kind === 'interrupted' && !checkpoint) interruptedTurn = event.data.turn
+          } else if (kind === 'completed') {
+            interruptedTurn = undefined
+          }
+        } else if (event.type === 'assistant/message') {
+          const { message } = event.data
+          if (traceOf(message)?.binding) committed.add(message.id)
+          if (!this.routes.has(message.source.provider) && message.content.some(block => block.type === 'text')) {
+            if (checkpoint && event.seq >= checkpoint.nextSeq) checkpoint = undefined
+            committed.clear()
+          }
+        }
+      }
+      if (event.type !== 'user/message') continue
+      const { id, source } = event.data
+      if (!inputSources.has(source.kind) && !scheduledInputs.has(id)) continue
+      inputIds.add(id)
+      if (event.seq < openTurnStartSeq) continue
+      turnInputs.add(id)
+      if (lastStepStartSeq === null || event.seq >= lastStepStartSeq) currentInputs.add(id)
+    }
+    return {
+      agent, turn: lastTurn, currentInputs, turnInputs, inputIds, committed, checkpoint,
+      rejectedInputs, rejectedByRoute, rejectionScope, interruptedTurn,
+    }
+  }
+
+  private async compactIfNeeded(
+    host: HostStep | undefined, run: ActiveTurn, capacity: number | undefined, used: number, tokens: number,
+  ): Promise<boolean> {
+    if (capacity === undefined || used + tokens <= capacity) return true
+    const session = run.session
+    if (used <= 0 || tokens > capacity || !session || !await session.compact(run.signal)) return false
+    run.compacted = true
+    const updated = session.contextUsage()
+    for (let index = run.updates.length - 1; index >= 0; index--) {
+      if (run.updates[index].sessionUpdate === 'usage_update') run.updates.splice(index, 1)
+    }
+    if (updated) run.updates.push({ sessionUpdate: 'usage_update', ...updated })
+    const checkpoint = host?.checkpoint
+    if (host && checkpoint?.remoteSessionId === session.id && checkpoint.model === run.model) {
+      const { usage: _previousUsage, ...rest } = checkpoint
+      await this.saveContinuation(host, { ...rest, ...(updated && { usage: updated }) })
+    }
+    // A successful compact command can omit the new occupancy.
+    return (updated?.used ?? 0) + tokens <= (updated?.size ?? capacity)
+  }
+
+  private async saveContinuation(host: HostStep, checkpoint = host.checkpoint): Promise<void> {
+    const rejectedByRoute = host.rejectedInputs.size
+      ? { ...host.rejectedByRoute, [host.rejectionScope]: [...host.rejectedInputs] }
+      : host.rejectedByRoute
+    const state = { ...(checkpoint && { checkpoint }), rejectedByRoute }
+    this.continuations.set(host.agent.session, state)
+    host.checkpoint = checkpoint
+    await this.continuationStore?.save(host.agent.id, state)
+  }
+
+  private async rejectInput(
+    host: HostStep | undefined, session: BackendSession, request: GenerateOptions,
+    messages: ReturnType<typeof continuationInputs>, signal: AbortSignal, text: string,
+  ): Promise<never> {
+    if (host) {
+      let changed = false
+      for (const message of messages) {
+        if (!message.id || host.rejectedInputs.has(message.id)) continue
+        const blocks = await buildContinuationPrompt({ ...request, messages: [message] }, {
+          kind: 'resume', after: 0, currentInputIds: new Set([message.id]),
+        }, session.image, this.readImage, signal)
+        if (requestLimit(session, blocks)) {
+          host.rejectedInputs.add(message.id)
+          changed = true
+        }
+      }
+      if (changed) await this.saveContinuation(host)
+    }
+    throw new LlmError(text, 'INVALID_REQUEST')
+  }
+
+  private async checkpoint(host: HostStep, run: ActiveTurn): Promise<void> {
+    const { binding, submitted, session } = run
+    if (!binding || !submitted || !session) return
+    const sample = session.contextUsage() ?? (!run.compacted ? run.previousUsage : undefined)
+    await this.saveContinuation(host, {
+      provider: run.provider, model: run.model,
+      ...(run.effort !== undefined && { effort: run.effort }),
+      backend: binding.backend, cwd: binding.cwd, remoteSessionId: session.id,
+      after: submitted.messages.length,
+      prefix: prefixHash(submitted, submitted.messages.length, 'messages'),
+      nextSeq: host.agent.session.seq,
+      confirmedInputIds: [...run.deliveredInputs],
+      ...(sample && { usage: sample }),
+    })
   }
 
   private readonly readImage: ReadImage = (ref, signal) => {
@@ -216,10 +352,6 @@ class AcpAdapter extends LlmAdapter {
         await this.router.release(id, run)
         run = undefined
       }
-      if (run?.waiting && host && [...host.currentInputs].some(messageId => !run?.deliveredInputs.has(messageId))) {
-        await this.router.release(id, run)
-        run = undefined
-      }
       if (!run) {
         const cwd = host?.agent.session.header.cwd ?? route.config.cwd ?? process.cwd()
         const options = id === undefined ? undefined : this.optionStore?.read(id, request)
@@ -233,24 +365,94 @@ class AcpAdapter extends LlmAdapter {
           run.signal.throwIfAborted()
           run.bridge = bridge
         }
-        const previous = binding ? resumeFrom(request, binding, host?.previousAssistant) : undefined
-        const session = await route.backend.open({
-          cwd,
-          mcpServers: run.bridge ? [run.bridge.serverSpec] : [],
-          previousSessionId: previous?.id,
-        }, run.signal)
-        if (run.signal.aborted) await session.close()
-        run.signal.throwIfAborted()
-        run.session = session
-        await run.session.select(request.model, request.reasoningEffort, run.signal)
-        if (options?.size) await run.session.applyOptions(options, run.signal)
+        const saved = host?.checkpoint
+        const previous = saved
+          ? saved.provider === request.provider && saved.backend === binding?.backend && saved.cwd === cwd
+            && saved.after <= request.messages.length && saved.prefix === prefixHash(request, saved.after, 'messages')
+            ? { id: saved.remoteSessionId, after: saved.after }
+            : undefined
+          : binding ? resumeFrom(request, binding, host?.committed) : undefined
+        const checkpoint = !saved && previous ? request.messages[previous.after - 1] : undefined
+        const checkpointTrace = traceOf(checkpoint)
+        const previousModel = saved?.model ?? (checkpoint?.role === 'assistant' ? checkpoint.source.model : undefined)
+        const previousEffort = saved?.effort
+        const location = { cwd, mcpServers: run.bridge ? [run.bridge.serverSpec] : [] }
+        const active = run
+        const open = async (resume: boolean) => {
+          const session = await route.backend.open({
+            ...location,
+            ...(resume && { previousSessionId: previous?.id, previousModel, previousEffort }),
+          }, active.signal)
+          active.session = session
+          active.signal.throwIfAborted()
+          await session.select(request.model, request.reasoningEffort, active.signal)
+          if (options?.size) await session.applyOptions(options, active.signal)
+          return session
+        }
+        let session = await open(Boolean(previous))
+        const configuredWindow = host?.agent.session.requestContext()?.contextWindow
+          ?? route.observedWindows.get(request.model)?.size ?? route.codexCatalog?.windows.get(request.model)
+          ?? route.config.contextWindows[request.model]
+        const pending = {
+          kind: 'resume' as const, after: previous?.after ?? 0,
+          currentInputIds: host?.currentInputs ?? new Set<string>(), inputIds: host?.inputIds,
+          deliveredInputIds: host?.rejectedInputs,
+          confirmedInputIds: saved?.confirmedInputIds && new Set(saved.confirmedInputIds),
+        }
+        let prompt: ContentBlock[] = []
+        let inputs = continuationInputs(request, pending)
+        if (session.resumed) {
+          prompt = await buildContinuationPrompt(request, pending, session.image, this.readImage, active.signal)
+          const limit = requestLimit(session, prompt)
+          if (limit) await this.rejectInput(host, session, request, inputs, active.signal, limit)
+          active.previousUsage = previousModel === request.model
+            ? saved?.usage ?? (checkpointTrace && latestContextUsage(checkpointTrace))
+            : undefined
+          const sample = session.contextUsage() ?? active.previousUsage
+          if (!await this.compactIfNeeded(host, active, sample?.size ?? configuredWindow, sample?.used ?? 0, estimatedInputTokens(prompt))) {
+            await session.close()
+            session = await open(false)
+            active.previousUsage = undefined
+            active.compacted = false
+            active.updates.length = 0
+          }
+        }
+        if (session.resumed) {
+          if (saved?.confirmedInputIds) {
+            for (const id of saved.confirmedInputIds) active.deliveredInputs.add(id)
+          } else {
+            for (const message of request.messages.slice(0, pending.after)) {
+              if (message.role === 'user' && message.id && host?.inputIds.has(message.id)) active.deliveredInputs.add(message.id)
+            }
+          }
+        } else {
+          const capacity = session.contextWindow() ?? configuredWindow
+          const currentInputIds = host?.turnInputs ?? new Set<string>()
+          const hasHistory = request.messages.some(message => message.role === 'assistant' || isCompactionCheckpoint(message)
+            || (message.role === 'user' && message.id && host?.inputIds.has(message.id) && !currentInputIds.has(message.id)))
+          const policy = {
+            kind: hasHistory ? 'handoff' as const : 'initial' as const, after: 0, currentInputIds,
+            deliveredInputIds: host?.rejectedInputs,
+            hasToolBridge: active.bridge !== undefined,
+            initialDelegationId: host && initialDelegationId(host.agent),
+            interruptedTurn: host?.interruptedTurn,
+            originalMessages: host?.agent.session.deriveMessages(),
+            sessionEvents: host?.agent.session.snapshotEvents(),
+            fits: (blocks: ContentBlock[]) => !requestLimit(session, blocks)
+              && (capacity === undefined || estimatedInputTokens(blocks) <= capacity),
+          }
+          inputs = continuationInputs(request, policy)
+          prompt = await buildContinuationPrompt(request, policy, session.image, this.readImage, active.signal)
+          const limit = requestLimit(session, prompt)
+          if (limit) await this.rejectInput(host, session, request, inputs, active.signal, limit)
+          if (capacity !== undefined && estimatedInputTokens(prompt) > capacity) {
+            throw new LlmError('ACP 当前输入超过目标模型的上下文预算', 'CONTEXT_WINDOW_EXCEEDED')
+          }
+        }
+        if (!prompt.length) throw new LlmError('ACP 请求没有尚未送达的输入', 'INVALID_REQUEST')
         const initialWindow = session.contextWindow()
         if (initialWindow !== undefined) this.publishContextWindow(route, request, initialWindow, host)
-        const prompt = await buildPrompt(request, run.session.resumed ? previous?.after ?? 0 : 0,
-          host?.currentInputs ?? new Set(), run.session.image, this.readImage, run.signal, run.bridge !== undefined)
-        for (const message of request.messages) if (message.id) run.deliveredInputs.add(message.id)
-        const active = run
-        run.prompt(prompt, permission => this.approve(host, permission, active.signal))
+        active.prompt(request, inputs, prompt, permission => this.approve(host, permission, active.signal))
       } else {
         const pending = run.waiting
         if (!pending) throw new Error('ACP 回合尚未交付原生工具续步')
@@ -298,17 +500,44 @@ class AcpAdapter extends LlmAdapter {
           continue
         }
 
+        if (host && run.submitted) await this.checkpoint(host, run)
         yield* blocks.end()
         const usage = turnUsage(event.response.usage)
         if (usage) yield { type: 'usage', usage }
+        // Keep the original ACP prompt alive while a native tool is returning.
+        // Once it completes, deliver messages that DSH admitted during the pause.
+        if (event.response.stopReason === 'end_turn' && host && run.session) {
+          const continued = {
+            kind: 'resume' as const, after: 0, currentInputIds: host.turnInputs,
+            inputIds: new Set<string>(), deliveredInputIds: new Set([...run.deliveredInputs, ...host.rejectedInputs]),
+          }
+          const additional = continuationInputs(request, continued)
+          if (additional.length) {
+            const active = run
+            const session = run.session
+            const prompt = await buildContinuationPrompt(request, continued, session.image, this.readImage, run.signal)
+            const limit = requestLimit(session, prompt)
+            if (limit) await this.rejectInput(host, session, request, additional, run.signal, limit)
+            const sample = session.contextUsage() ?? (!run.compacted ? run.previousUsage : undefined)
+            const capacity = sample?.size ?? session.contextWindow() ?? host.agent.session.requestContext()?.contextWindow
+              ?? route.config.contextWindows[request.model]
+            if (!await this.compactIfNeeded(host, run, capacity, sample?.used ?? 0, estimatedInputTokens(prompt))) {
+              throw new LlmError('ACP 当前输入超过目标模型的上下文预算', 'CONTEXT_WINDOW_EXCEEDED')
+            }
+            if (prompt.length) {
+              active.prompt(request, additional, prompt, permission => this.approve(host, permission, active.signal))
+              continue
+            }
+          }
+        }
         const trace: AcpTrace = {
           kind: 'dsh-acp', version: 1,
           stopReason: event.response.stopReason,
           updates: run.updates,
           ...(event.response.usage != null && { usage: event.response.usage }),
           ...(event.response._meta != null && { responseMeta: event.response._meta }),
-          ...(run.binding && run.session && {
-            binding: { ...run.binding, remoteSessionId: run.session.id, prefix: prefixHash(request) },
+          ...(run.binding && run.session && run.submitted && {
+            binding: { ...run.binding, remoteSessionId: run.session.id, prefixKind: 'messages', prefix: prefixHash(run.submitted, run.submitted.messages.length, 'messages') },
           }),
         }
         yield { type: 'finish', reason: finishReason(event.response), replayState: { response: trace } }
@@ -346,6 +575,13 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('agent/created', ({ agent, source }) => {
     if (source !== 'startup') adapter.restoreContextWindows(agent)
     return undefined
+  })
+  ctx.inject(['storageDomain'], async scope => {
+    const store = await openContinuationStore(scope)
+    scope.effect(() => {
+      adapter.continuationStore = store
+      return () => { adapter.continuationStore = undefined }
+    }, 'dsh-acp: persist continuation checkpoints')
   })
   ctx.inject(['storageDomain', 'typert', 'sessionController'], async scope => {
     const store = await openOptionStore(scope)

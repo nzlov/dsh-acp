@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,10 +15,12 @@ const testOptions = {
   timeout: 30_000,
 }
 
-test('ACP tools create a native DSH child session on an ACP route', testOptions, () => verifySubagent(false))
-test('ACP run_code creates a native DSH child session through PTC', testOptions, () => verifySubagent(true))
+test('ACP tools create a native DSH child and resume its parent in the same turn', testOptions, () => verifySubagent())
+test('ACP run_code creates a native DSH child and resumes its parent through PTC', testOptions, () => verifySubagent({ ptc: true }))
+test('switching ACP agents in the same DSH turn carries the child result and original user input', testOptions,
+  () => verifySubagent({ switchBackend: true }))
 
-async function verifySubagent(ptc) {
+async function verifySubagent({ ptc = false, switchBackend = false } = {}) {
   const requireHost = createRequire(hostLocation)
   const stock = name => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + name)).href)
   const { Context } = await stock('cordis')
@@ -26,6 +28,7 @@ async function verifySubagent(ptc) {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-subagent-'))
   const ctx = new Context()
   const route = { provider: 'acp-child-fixture', model: 'default' }
+  const replacement = { provider: 'acp-replacement', model: 'default' }
   try {
     const install = async (name, config = {}) => {
       const module = await stock(name)
@@ -53,15 +56,30 @@ async function verifySubagent(ptc) {
     } else {
       await install('dsh-tool-executor-native')
     }
-    await ctx.plugin(ACP, { agents: [{
-      id: 'child-fixture', command: process.execPath, args: ptc ? [fixture, 'ptc'] : [fixture], cwd: directory,
-    }] }).await()
+    await ctx.plugin(ACP, { agents: (switchBackend ? ['child-fixture', 'replacement'] : ['child-fixture']).map(id => ({
+      id, command: process.execPath, args: [fixture, directory, id, ptc ? 'ptc' : 'native'], cwd: directory,
+    })) }).await()
 
     const { agent } = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: route })
-    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Delegate via DSH' }] }))
+    let child
+    ctx.on('agent/turn-stopping', async ({ agent: stopping }) => {
+      if (stopping !== agent || child) return
+      const { subagentCatalog } = ctx.sessionProjections.snapshot(agent.session, ['subagentCatalog']).values
+      assert.equal(subagentCatalog.length, 1)
+      child = ctx.agents.get(subagentCatalog[0].id)
+      assert.ok(child)
+      if (switchBackend) agent.model.select(replacement)
+      // Release the fixture only after the parent's first reply has committed.
+      await writeFile(join(directory, 'parent-stopping'), '')
+      await ctx.subagents.waitForTreeWork(agent)
+    })
+    const input = 'Delegate via DSH'
+    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: input }] }))
     await agent.whenIdle()
-    const firstTurn = agent.session.snapshotEvents().find(event => event.type === 'turn/end')
+    const parentEvents = agent.session.snapshotEvents()
+    const firstTurn = parentEvents.find(event => event.type === 'turn/end')
     assert.equal(firstTurn?.data.reason.kind, 'completed', JSON.stringify(firstTurn?.data.reason))
+    assert.equal(parentEvents.filter(event => event.type === 'turn/start').length, 1)
 
     const { subagentCatalog } = ctx.sessionProjections.snapshot(agent.session, ['subagentCatalog']).values
     assert.equal(subagentCatalog.length, 1)
@@ -69,12 +87,6 @@ async function verifySubagent(ptc) {
     assert.equal(entry.name, 'investigator')
     assert.equal(entry.label, 'Check the fixture')
     assert.equal(entry.mode, 'continuable')
-    const child = ctx.agents.get(entry.id)
-    assert.ok(child)
-    await ctx.subagents.waitForTreeWork(agent)
-    await agent.whenIdle()
-
-    const parentEvents = agent.session.snapshotEvents()
     const toolName = ptc ? 'run_code' : 'subagent'
     const spawn = parentEvents.find(event => event.type === 'tool/call' && event.data.name === toolName)
     assert.ok(spawn)
@@ -87,6 +99,7 @@ async function verifySubagent(ptc) {
     }
     const notice = parentEvents.find(event => event.type === 'user/message' && event.data.source.kind === 'subagent-settled')
     assert.equal(notice?.data.source.senderSessionId, entry.id)
+    assert.ok(notice.seq > toolResult.seq && notice.seq < firstTurn.seq)
     const childEvents = child.session.snapshotEvents()
     const childEnd = childEvents.find(event => event.type === 'turn/end')
     assert.equal(notice.data.source.stopReason, 'completed', JSON.stringify(childEnd?.data.reason))
@@ -104,6 +117,28 @@ async function verifySubagent(ptc) {
     assert.equal(childBinding.dshSessionId, entry.id)
     assert.equal(parentBinding.dshSessionId, agent.id)
     assert.notEqual(childBinding.remoteSessionId, parentBinding.remoteSessionId)
+
+    const wire = (await readFile(join(directory, 'subagent-requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+    const parentPrompt = wire.find(event => event.method === 'session/prompt' && event.textBlocks.includes(input))
+    const continuation = wire.filter(event => event.method === 'session/prompt').at(-1)
+    const continuationText = continuation.textBlocks.filter(block => !block.startsWith('To delegate work to a child session visible in DSH,'))
+    const noticeText = notice.data.content.map(block => block.text)
+    assert.equal(parentPrompt.backend, 'child-fixture')
+    assert.equal(continuation.sessionId, parentBinding.remoteSessionId)
+    assert.doesNotMatch(continuationText.join('\n'), /started subagent investigator|Complete the delegated task/)
+    if (switchBackend) {
+      assert.equal(continuation.backend, 'replacement')
+      assert.notEqual(continuation.sessionId, parentPrompt.sessionId)
+      assert.ok(continuationText.some(block => block.startsWith('DSH 会话交接')
+        && block.includes('The parent delegated the fixture inspection.')))
+      assert.deepEqual(continuationText.slice(-noticeText.length - 1), [input, ...noticeText])
+      assert.equal(continuationText.join('\n').split('ACP child completed the task').length - 1, 1)
+    } else {
+      assert.equal(continuation.backend, 'child-fixture')
+      assert.equal(continuation.sessionId, parentPrompt.sessionId)
+      assert.ok(wire.some(event => event.method === 'session/resume' && event.sessionId === parentPrompt.sessionId))
+      assert.deepEqual(continuation.textBlocks, noticeText)
+    }
   } finally {
     await ctx.fiber.dispose()
     await rm(directory, { recursive: true, force: true })

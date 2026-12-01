@@ -10,11 +10,12 @@ import * as ACP from '../lib/index.js'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const fixture = fileURLToPath(new URL('./mock-acp.mjs', import.meta.url))
-
-test('stock DSH commits native tool events and preserves one session through ACP switches and restart', {
+const hostTestOptions = {
   skip: !hostLocation && 'Set DSH_ACP_TEST_HOST to the absolute path to the installed DSH package.json',
   timeout: 30_000,
-}, async () => {
+}
+
+test('stock DSH commits native tool events and preserves one session through ACP switches and restart', hostTestOptions, async () => {
   const requireHost = createRequire(hostLocation)
   const stock = packageName => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + packageName)).href)
   const { Context } = await stock('cordis')
@@ -28,6 +29,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
   const agy = { provider: 'acp-agy', model: 'agy-model' }
   const late = { provider: 'acp-late-usage', model: 'late-usage-model' }
   const unknown = { provider: 'acp-without-usage', model: 'without-usage-model' }
+  const loadOnly = { provider: 'acp-load-only', model: 'default' }
   const native = { provider: 'native-fixture', model: 'native-model' }
   const nativeWindow = 128_000
   const nativeUsage = { inputTokens: 8_000, cacheReadTokens: 2_000, outputTokens: 40 }
@@ -92,18 +94,20 @@ test('stock DSH commits native tool events and preserves one session through ACP
         }))
       },
     }).await()
-    await ctx.plugin(ACP, { agents: ['codex', 'agy', 'late-usage', 'without-usage'].map(id => ({
+    await ctx.plugin(ACP, { agents: ['codex', 'agy', 'late-usage', 'without-usage', 'load-only'].map(id => ({
       id, command: process.execPath, args: [fixture, id, directory], cwd: directory,
     })) }).await()
     return ctx
   }
 
-  const run = async (agent, text) => {
-    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+  const run = async (agent, text, source = { kind: 'user' }) => {
+    const message = typeof text === 'string' ? createUserMessage({ source, content: [{ type: 'text', text }] }) : text
+    agent.followup(message)
     await agent.whenIdle()
     const end = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
     assert.equal(end?.data.reason.kind, 'completed', JSON.stringify(end?.data.reason))
   }
+  const readRequests = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
   const assertContext = (ctx, session, contextWindow, used) => {
     const { contextPressure } = ctx.sessionProjections.snapshot(session, ['contextPressure']).values
     assert.equal(contextPressure.contextWindow, contextWindow)
@@ -129,7 +133,8 @@ test('stock DSH commits native tool events and preserves one session through ACP
       error => error.code === 'dsh-acp/option-unavailable')
     await options.select(handle.agent, { ...route, id: 'fast-mode', value: true }, signal)
     await options.select(handle.agent, { ...route, id: 'collaboration_mode', value: 'plan' }, signal)
-    await run(handle.agent, 'start with Codex')
+    const priorInput = 'Keep the release review pending. Do not deploy the fixture.'
+    await run(handle.agent, priorInput)
     assertContext(first, handle.agent.session, 500_000, 157_000)
     await run(handle.agent, 'use the native tool')
     assert.equal(handle.agent.session.requestContext()?.contextWindow, 500_000)
@@ -140,7 +145,18 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assert.deepEqual((await options.list(handle.agent, signal)).options, [])
     await assert.rejects(options.select(handle.agent, { ...route, id: 'fast-mode', value: false }, signal),
       error => error.code === 'dsh-acp/option-unavailable')
-    await run(handle.agent, 'switch to Antigravity')
+    const scheduledInput = 'run the scheduled task on Antigravity'
+    const injectedSchedule = 'schedule metadata injected alongside the task'
+    const beforeSchedule = handle.agent.session.seq
+    handle.agent.inject(createUserMessage({
+      source: { kind: 'schedule' }, content: [{ type: 'text', text: injectedSchedule }],
+    }))
+    await run(handle.agent, scheduledInput, { kind: 'schedule' })
+    const scheduledEvents = handle.agent.session.snapshotEvents(beforeSchedule)
+    assert.equal(scheduledEvents.filter(event => event.type === 'step/start').length, 1)
+    assert.deepEqual(scheduledEvents
+      .filter(event => event.type === 'user/message' && event.data.source.kind === 'schedule')
+      .map(event => event.data.content[0].text), [injectedSchedule, scheduledInput])
     assert.equal(handle.agent.session.requestContext()?.contextWindow, 250_000)
     assertContext(first, handle.agent.session, 250_000, 92_000)
     assert.equal((await first.llm.resolveModelInfo(agy.provider, agy.model)).context?.contextWindow, 250_000)
@@ -204,7 +220,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assert.deepEqual(restoredOptions.options.map(option => option.currentValue), [true, 'plan'])
     await run(restored.agent, 'continue after restart')
     assertContext(restarted, restored.agent.session, 500_000, 157_000)
-    const wire = (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+    const wire = await readRequests()
     const prompts = wire.filter(event => event.method === 'session/prompt' && ['codex', 'agy'].includes(event.backend))
     assert.equal(prompts.length, 5)
     assert.equal(prompts[0].sessionId, prompts[1].sessionId)
@@ -214,8 +230,18 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assert.ok(prompts.filter(prompt => prompt.backend === 'codex')
       .every(prompt => prompt.fast === true && prompt.collaborationMode === 'plan'))
     assert.equal(prompts[2].fast, undefined)
-    assert.match(prompts[2].promptText[0], /committed native result/)
-    assert.doesNotMatch(prompts[1].promptText.join(' '), /start with Codex/)
+    assert.match(prompts[0].promptText[0], /Fixture system prompt/)
+    assert.deepEqual(prompts[1].promptText, ['use the native tool'])
+    assert.ok(wire.some(event => event.method === 'session/resume' && event.sessionId === prompts[1].sessionId))
+    assert.equal(prompts[2].promptText.at(-1), scheduledInput)
+    const handoff = prompts[2].promptText.slice(0, -1).join('\n')
+    assert.match(handoff, /^DSH 会话交接/m)
+    assert.ok(handoff.includes(priorInput))
+    assert.ok(handoff.includes('The native inspection completed.'))
+    assert.doesNotMatch(handoff, /committed native result|codex thought/)
+    assert.ok(!prompts[2].promptText.join('\n').includes(injectedSchedule))
+    assert.ok(!prompts[3].promptText.join('\n').includes(scheduledInput))
+    assert.deepEqual(prompts[4].promptText, ['continue after restart'])
     assert.equal(executions, 1)
 
     restored.agent.followup(createUserMessage({
@@ -231,13 +257,309 @@ test('stock DSH commits native tool events and preserves one session through ACP
     const cancellation = restored.agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
     assert.equal(cancellation.data.reason.kind, 'aborted')
     await run(restored.agent, 'recover after cancellation')
-    const afterCancel = (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+    const afterCancel = await readRequests()
     const prompt = afterCancel.filter(event => event.method === 'session/prompt').at(-1)
     assert.ok(afterCancel.some(event => event.method === 'session/cancel'))
     assert.notEqual(prompt.sessionId, prompts[4].sessionId)
+
+    const parentEvents = restored.agent.session.snapshotEvents()
+    const inheritedEventCount = parentEvents.findLast(event => event.type === 'turn/end').seq + 1
+    const child = await restarted.agents.create({
+      sessionId: 'session-acp-fork-fixture',
+      meta: { cwd: directory, parentSession: sessionId, isSeeded: true, origin: 'subagent', delegationDepth: 1 },
+      seed: parentEvents.slice(0, inheritedEventCount),
+      inheritedEventCount,
+      agentOptions: codex,
+    })
+    // DSH enqueues the initial delegation with the same source as direct user input.
+    const delegation = 'perform the initial delegated task in the forked child'
+    await run(child.agent, delegation)
+    const childPrompt = (await readRequests()).findLast(event => event.method === 'session/prompt')
+    assert.notEqual(childPrompt.sessionId, prompt.sessionId)
+    const inheritedHandoff = childPrompt.promptText.find(block => block.startsWith('DSH 会话交接'))
+    assert.ok(inheritedHandoff)
+    assert.ok(inheritedHandoff.includes(priorInput))
+    assert.ok(inheritedHandoff.includes('Inspection finished. The release review is pending.'))
+    assert.doesNotMatch(childPrompt.promptText.join('\n'), /committed native result|codex thought/)
+    assert.equal(childPrompt.promptText.at(-1), delegation)
+
+    const childUserInput = 'continue in the forked child'
+    await run(child.agent, childUserInput)
+    child.agent.model.select(agy)
+    const childSwitchInput = 'continue after switching the forked child to Antigravity'
+    await run(child.agent, childSwitchInput)
+    const rebuiltChildPrompt = (await readRequests()).findLast(event => event.method === 'session/prompt')
+    assert.equal(rebuiltChildPrompt.backend, 'agy')
+    assert.notEqual(rebuiltChildPrompt.sessionId, childPrompt.sessionId)
+    const childHandoff = rebuiltChildPrompt.promptText.slice(0, -1).join('\n')
+    assert.match(childHandoff, /^DSH 会话交接/m)
+    assert.ok(childHandoff.includes(childUserInput))
+    assert.doesNotMatch(childHandoff, /committed native result|codex thought/)
+    assert.ok(!childHandoff.includes(delegation))
+    assert.equal(rebuiltChildPrompt.promptText.at(-1), childSwitchInput)
+    await child.dispose()
     await restored.dispose()
+
+    const loadHandle = await restarted.agents.create({
+      sessionId: 'session-acp-load-only-fixture', meta: { cwd: directory }, agentOptions: loadOnly,
+    })
+    const repeatedInput = 'Verify the open review item.'
+    const original = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: repeatedInput }] })
+    const resend = createUserMessage({ source: original.source, content: original.content })
+    await run(loadHandle.agent, original)
+    await run(loadHandle.agent, resend)
+    // DSH accepts a repeated ID after the first delivery leaves its inbox.
+    const nextInput = createUserMessage({ source: original.source, content: [{ type: 'text', text: 'Check the review deadline.' }] })
+    loadHandle.agent.inject(resend)
+    await run(loadHandle.agent, nextInput)
+    const repeatedMessages = loadHandle.agent.session.snapshotEvents()
+      .filter(event => event.type === 'user/message' && event.data.source.kind === 'user')
+      .map(event => event.data.id)
+    assert.deepEqual(repeatedMessages, [original.id, resend.id, resend.id, nextInput.id])
+    const loadWire = (await readRequests()).filter(event => event.backend === 'load-only')
+    assert.deepEqual(loadWire.map(event => event.method), [
+      'session/prompt', 'session/load', 'session/prompt', 'session/load', 'session/prompt',
+    ])
+    assert.equal(new Set(loadWire.map(event => event.sessionId)).size, 1)
+    assert.match(loadWire[0].promptText[0], /Fixture system prompt/)
+    assert.doesNotMatch(loadWire[0].promptText.join('\n'), /^DSH 会话交接/m)
+    assert.equal(loadWire[0].promptText.at(-1), repeatedInput)
+    assert.deepEqual(loadWire[2].promptText, [repeatedInput])
+    assert.deepEqual(loadWire.at(-1).promptText, [nextInput.content[0].text])
+
+    loadHandle.agent.model.select(agy)
+    const switchInput = 'Continue the review on Antigravity.'
+    await run(loadHandle.agent, switchInput)
+    const switched = (await readRequests()).findLast(event => event.method === 'session/prompt')
+    assert.equal(switched.backend, 'agy')
+    assert.notEqual(switched.sessionId, loadWire[0].sessionId)
+    assert.equal(switched.promptText.at(-1), switchInput)
+    assert.equal(switched.promptText.slice(0, -1).join('\n').split(repeatedInput).length - 1, 2)
+    await loadHandle.dispose()
   } finally {
     if (context) await context.fiber.dispose()
     await rm(directory, { force: true, recursive: true })
   }
+})
+
+async function createCompactFixture(t, { persist = false } = {}) {
+  const requireHost = createRequire(hostLocation)
+  const stock = name => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + name)).href)
+  const { Context } = await stock('cordis')
+  const { createUserMessage } = await stock('dsh-llm')
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-compact-'))
+  const ctx = new Context()
+  t.after(async () => {
+    await ctx.fiber.dispose()
+    await rm(directory, { force: true, recursive: true })
+  })
+  const install = async (name, config = {}) => {
+    const plugin = await stock(name)
+    await ctx.plugin(plugin.default ?? plugin, config).await()
+  }
+  for (const name of [
+    'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm',
+    'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop',
+  ]) await install(name)
+  if (persist) {
+    await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
+    await install('dsh-storage')
+    await install('dsh-storage-json', { root: join(directory, 'storages') })
+    await install('dsh-storage-domain', { backend: 'json' })
+  }
+  await ctx.plugin(ACP, { agents: [
+    {
+      id: 'compact', command: process.execPath, args: [fixture, 'compact', directory], cwd: directory, tools: false,
+      maxPromptTextCharacters: 1_024, maxPromptRequestBytes: 2_048,
+    },
+    { id: 'agy', command: process.execPath, args: [fixture, 'agy', directory], cwd: directory, tools: false },
+  ] }).await()
+  const handle = await ctx.agents.create({
+    meta: { cwd: directory }, agentOptions: { provider: 'acp-compact', model: 'compact-model' },
+  })
+  const { agent } = handle
+  const message = text => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+  const run = async (input, target = agent) => {
+    target.followup(typeof input === 'string' ? message(input) : input)
+    await target.whenIdle()
+    return target.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason
+  }
+  const readRequests = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+  return { ctx, handle, agent, message, run, readRequests }
+}
+
+test('stock DSH compacts ACP context before sending the next input and enforces request limits', hostTestOptions, async t => {
+  const { agent, run, readRequests } = await createCompactFixture(t)
+  const readPrompts = async () => (await readRequests()).filter(event => event.method === 'session/prompt')
+  const fill = 'Fill the fixture context.'
+  const afterCompaction = 'Continue from the compacted session.'
+  const withRoom = 'Continue with room left in context.'
+  for (const input of [fill, afterCompaction, withRoom]) {
+    const reason = await run(input)
+    assert.equal(reason?.kind, 'completed', JSON.stringify(reason))
+  }
+  const events = agent.session.snapshotEvents()
+  const replies = events.filter(event => event.type === 'assistant/message').map(event => event.data.message)
+  assert.equal(replies.length, 3)
+  assert.ok(replies.every(message => message.content.some(block => block.text === 'Compact fixture reply')))
+  const prompts = await readPrompts()
+  assert.equal(prompts[0].promptText.at(-1), fill)
+  assert.equal(new Set(prompts.map(event => event.sessionId)).size, 1)
+  assert.deepEqual(prompts.slice(1).map(event => event.promptText), [['/compact'], [afterCompaction], [withRoom]])
+  const usage = replies.map(message => message.source.replayState.response.updates
+    .findLast(update => update.sessionUpdate === 'usage_update')?.used)
+  assert.deepEqual(usage, [2_048, 64, 64])
+
+  const tooManyCharacters = await run('x'.repeat(1_025))
+  assert.equal(tooManyCharacters?.kind, 'error', JSON.stringify(tooManyCharacters))
+  assert.match(tooManyCharacters.error.message, /1[,_]?024.*字符|字符.*1[,_]?024/)
+  const tooManyBytes = await run('界'.repeat(800))
+  assert.equal(tooManyBytes?.kind, 'error', JSON.stringify(tooManyBytes))
+  assert.match(tooManyBytes.error.message, /2[,_]?048.*字节|字节.*2[,_]?048/)
+  assert.deepEqual(await readPrompts(), prompts)
+
+  const retry = 'Continue with a shorter request.'
+  const recovered = await run(retry)
+  assert.equal(recovered?.kind, 'completed', JSON.stringify(recovered))
+  const afterRetry = await readPrompts()
+  assert.equal(afterRetry.length, prompts.length + 1)
+  assert.equal(afterRetry.at(-1).promptText.at(-1), retry)
+})
+
+test('stock DSH resumes the last confirmed ACP prompt after a later step fails in the same turn', hostTestOptions, async t => {
+  const { ctx, agent, message, run, readRequests } = await createCompactFixture(t)
+  const stop = ctx.on('agent/turn-stopping', ({ agent: stopping }) => {
+    if (stopping !== agent) return
+    stop()
+    agent.inject(message('x'.repeat(1_025)))
+  })
+
+  const firstInput = 'Review the first fixture item.'
+  const failed = await run(firstInput)
+  assert.equal(failed?.kind, 'error', JSON.stringify(failed))
+  assert.match(failed.error.message, /1[,_]?024.*字符|字符.*1[,_]?024/)
+  const events = agent.session.snapshotEvents()
+  const turns = events.filter(event => event.type === 'turn/start')
+  assert.equal(turns.length, 1)
+  const steps = events.filter(event => event.type === 'step/start')
+  assert.deepEqual(steps.map(event => [event.data.turn, event.data.step]), [
+    [turns[0].data.turn, 1], [turns[0].data.turn, 2],
+  ])
+  assert.ok(events.some(event => event.type === 'assistant/message'
+    && event.data.message.content.some(block => block.text === 'Compact fixture reply')))
+  const beforeRetry = await readRequests()
+  const firstPrompts = beforeRetry.filter(event => event.method === 'session/prompt')
+  assert.equal(firstPrompts.length, 1)
+  assert.equal(firstPrompts[0].promptText.at(-1), firstInput)
+
+  const retry = 'Review the next fixture item.'
+  const recovered = await run(retry)
+  assert.equal(recovered?.kind, 'completed', JSON.stringify(recovered))
+  const retryWire = (await readRequests()).slice(beforeRetry.length)
+  assert.deepEqual(retryWire.map(event => [event.method, event.sessionId, event.promptText]), [
+    ['session/resume', firstPrompts[0].sessionId, undefined],
+    ['session/prompt', firstPrompts[0].sessionId, [retry]],
+  ])
+})
+
+test('stock DSH recovers a small input from a rejected ACP batch and can resend the large input on another route', hostTestOptions, async t => {
+  const { agent, message, run, readRequests } = await createCompactFixture(t)
+  assert.equal((await run('Start the fixture review.'))?.kind, 'completed')
+  const firstPrompts = (await readRequests()).filter(event => event.method === 'session/prompt')
+  assert.equal(firstPrompts.length, 1)
+
+  const smallText = 'Review the small item.'
+  const largeText = 'x'.repeat(1_025)
+  const small = message(smallText)
+  const large = message(largeText)
+  agent.inject(small)
+  const failed = await run(large)
+  assert.equal(failed?.kind, 'error', JSON.stringify(failed))
+  assert.match(failed.error.message, /1[,_]?024.*字符|字符.*1[,_]?024/)
+  const admitted = agent.session.snapshotEvents().filter(event => event.type === 'user/message' && event.data.source.kind === 'user')
+  assert.deepEqual(admitted.slice(-2).map(event => event.data.id), [small.id, large.id])
+  const rejectedWire = await readRequests()
+  assert.deepEqual(rejectedWire.filter(event => event.method === 'session/prompt'), firstPrompts)
+
+  const retry = 'Continue the review.'
+  const recovered = await run(retry)
+  assert.equal(recovered?.kind, 'completed', JSON.stringify(recovered))
+  const recoveredWire = await readRequests()
+  const remoteId = firstPrompts[0].sessionId
+  assert.deepEqual(recoveredWire.slice(rejectedWire.length).map(event => [event.method, event.sessionId, event.promptText]), [
+    ['session/resume', remoteId, undefined],
+    ['session/prompt', remoteId, [smallText, retry]],
+  ])
+
+  agent.model.select({ provider: 'acp-agy', model: 'agy-model' })
+  const switched = await run(large)
+  assert.equal(switched?.kind, 'completed', JSON.stringify(switched))
+  const replacementPrompts = (await readRequests()).slice(recoveredWire.length).filter(event => event.method === 'session/prompt')
+  assert.equal(replacementPrompts.length, 1)
+  const replacement = replacementPrompts[0]
+  assert.equal(replacement.backend, 'agy')
+  assert.notEqual(replacement.sessionId, remoteId)
+  assert.equal(replacement.promptText.at(-1), largeText)
+  assert.ok(replacement.promptText.slice(0, -1).every(block => !block.includes(largeText)))
+})
+
+test('stock DSH starts a new ACP session when cold recovery closes an interrupted turn', hostTestOptions, async t => {
+  const { ctx, handle, agent, message, run, readRequests } = await createCompactFixture(t, { persist: true })
+  assert.equal((await run('Inventory the release changes.'))?.kind, 'completed')
+  const previousWire = await readRequests()
+  const previousPrompt = previousWire.findLast(event => event.method === 'session/prompt')
+  assert.ok(previousPrompt)
+
+  const { session } = agent
+  const lastTurn = session.snapshotEvents().findLast(event => event.type === 'turn/end')
+  const turn = lastTurn.data.turn + 1
+  session.append('turn/start', { turn })
+  session.append('step/start', { turn, step: 1 })
+  const interruptedInput = 'Check the deployment decision.'
+  session.append('user/message', message(interruptedInput), { surfaceOp: 'append' })
+  await ctx.sessions.flush(session)
+  await handle.dispose()
+
+  const restored = await ctx.agents.resume({ resumeSessionId: session.id })
+  const closer = restored.agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
+  assert.deepEqual(closer.data, { turn, reason: { kind: 'interrupted' } })
+
+  const current = 'Resume release verification.'
+  const recovered = await run(current, restored.agent)
+  assert.equal(recovered?.kind, 'completed', JSON.stringify(recovered))
+  const recoveryWire = (await readRequests()).slice(previousWire.length)
+  assert.deepEqual(recoveryWire.map(event => event.method), ['session/prompt'])
+  const [replacement] = recoveryWire
+  assert.notEqual(replacement.sessionId, previousPrompt.sessionId)
+  const handoff = replacement.promptText.find(block => block.startsWith('DSH 会话交接'))
+  assert.ok(handoff?.includes(`第 ${turn} 轮执行结果未知`))
+  assert.ok(handoff.includes(interruptedInput))
+  assert.equal(replacement.promptText.at(-1), current)
+})
+
+test('stock DSH rebuilds from a history whose only visible turn is a compaction checkpoint', hostTestOptions, async t => {
+  const { agent, run, readRequests } = await createCompactFixture(t)
+  const requireHost = createRequire(hostLocation)
+  const stock = name => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + name)).href)
+  const { createUserMessage } = await stock('dsh-llm')
+  const { CompactionId, compactCheckpointSource } = await stock('dsh-compaction')
+  assert.equal((await run('Review the release fixture.'))?.kind, 'completed')
+
+  const { session } = agent
+  const startSeq = session.snapshotEvents().find(event => event.type === 'user/message' && event.data.source.kind === 'user').seq
+  const endSeq = session.snapshotEvents().findLast(event => event.type === 'assistant/message').seq
+  const nodes = session.surface.nodes
+  const sourceEventSeqs = nodes.slice(nodes.indexOf(startSeq), nodes.indexOf(endSeq) + 1)
+  const constraint = 'Release approval is still pending. Do not deploy.'
+  session.append('user/message', createUserMessage({
+    source: compactCheckpointSource(CompactionId('compaction-acp-fixture')),
+    content: [{ type: 'text', text: `<compacted-summary>\n## Pending Jobs\n- ${constraint}\n</compacted-summary>` }],
+  }), { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs })
+  const current = 'Continue the checks.'
+  const reason = await run(current)
+  assert.equal(reason?.kind, 'completed', JSON.stringify(reason))
+  const prompts = (await readRequests()).filter(event => event.method === 'session/prompt')
+  assert.notEqual(prompts[1].sessionId, prompts[0].sessionId)
+  assert.ok(prompts[1].promptText.some(block => block.startsWith('DSH 会话交接') && block.includes(constraint)))
+  assert.equal(prompts[1].promptText.at(-1), current)
 })

@@ -4,10 +4,12 @@ import { Readable, Writable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   client, ndJsonStream, RequestError,
-  type AgentCapabilities, type ClientConnection, type ContentBlock,
-  type NewSessionResponse, type SessionConfigOption,
+  type AgentCapabilities, type AgentRequestMethod, type AgentRequestParamsByMethod,
+  type ClientConnection, type ContentBlock, type SessionConfigOption,
 } from '@agentclientprotocol/sdk'
-import type { AgentBackend, BackendModel, BackendSession, ModelInspection, SessionLocation, TurnCallbacks } from './backend.js'
+import type {
+  AgentBackend, BackendModel, BackendSession, ModelInspection, PromptRequestSize, SessionLocation, TurnCallbacks,
+} from './backend.js'
 import type { AgentConfig } from './config.js'
 import { acceptsOptionValue, type AcpOption, type OptionValue } from './options.js'
 import { contextUsage } from './stream.js'
@@ -16,8 +18,16 @@ type SelectOption = Extract<SessionConfigOption, { type: 'select' }>
 
 const defaultModel: BackendModel = { id: 'default', name: '底座默认模型' }
 const cancelled = { outcome: { outcome: 'cancelled' as const } }
-const contextUpdateGraceMs = 150
+const sessionUpdateGraceMs = 150
 const contextResumeTimeoutMs = 1_000
+const codexAgentName = '@agentclientprotocol/codex-acp'
+const codexMaxPromptTextCharacters = 1_048_576
+
+interface SessionState {
+  usage?: ReturnType<typeof contextUsage>
+  configOptions?: SessionConfigOption[]
+  compactAvailable?: boolean
+}
 
 function optionValues(option: SelectOption): BackendModel[] {
   return option.options.flatMap(entry => ('options' in entry ? entry.options : [entry]).map(value => ({
@@ -71,8 +81,9 @@ class StdioPeer {
   readonly connection: ClientConnection
   callbacks?: TurnCallbacks
   private sessionId?: string
-  private readonly contextWindows = new Map<string, number>()
-  private onContextWindow?: () => void
+  private readonly sessions = new Map<string, SessionState>()
+  private onSessionUpdate?: () => void
+  private nextRequestId = 0
   readonly child: ReturnType<typeof spawn>
   readonly exited: Promise<void>
 
@@ -91,12 +102,22 @@ class StdioPeer {
     const protocol = client({ name: 'dsh-acp' })
       .onNotification('session/update', ({ params }) => {
         const { sessionId, update } = params
-        const context = contextUsage(update)
-        if (context && (this.sessionId === undefined || this.sessionId === sessionId)) {
-          this.contextWindows.set(sessionId, context.size)
-          this.onContextWindow?.()
+        if (this.sessionId !== undefined && this.sessionId !== sessionId) return
+        const state = this.sessions.get(sessionId) ?? {}
+        const usage = contextUsage(update)
+        if (usage) {
+          state.usage = usage
+        } else if (update.sessionUpdate === 'available_commands_update') {
+          state.compactAvailable = update.availableCommands.some(command => command.name === 'compact' && command.input == null)
+        } else if (update.sessionUpdate === 'config_option_update') {
+          state.configOptions = update.configOptions
+        } else {
+          if (this.sessionId === sessionId) this.callbacks?.update(update)
+          return
         }
-        if (sessionId === this.sessionId) this.callbacks?.update(update)
+        this.sessions.set(sessionId, state)
+        if (this.sessionId === sessionId) this.onSessionUpdate?.()
+        if (this.sessionId === sessionId) this.callbacks?.update(update)
       })
       .onRequest('session/request_permission', async ({ params }) => {
         if (params.sessionId !== this.sessionId || !this.callbacks) return cancelled
@@ -112,31 +133,42 @@ class StdioPeer {
     })
   }
 
-  bindSession(sessionId: string): void {
-    const size = this.contextWindows.get(sessionId)
-    this.contextWindows.clear()
+  request<Method extends AgentRequestMethod>(method: Method, params: AgentRequestParamsByMethod[Method]) {
+    // SDK 1.4 allocates one sequential numeric ID per outbound request.
+    if (!this.connection.signal.aborted) this.nextRequestId++
+    return this.connection.agent.request(method, params)
+  }
+
+  promptBytes(sessionId: string, prompt: ContentBlock[]): number {
+    return Buffer.byteLength(JSON.stringify({
+      jsonrpc: '2.0', id: this.nextRequestId, method: 'session/prompt', params: { sessionId, prompt },
+    }) + '\n')
+  }
+
+  bindSession(sessionId: string): SessionState {
+    const state = this.sessions.get(sessionId) ?? {}
+    this.sessions.clear()
+    this.sessions.set(sessionId, state)
     this.sessionId = sessionId
-    if (size !== undefined) this.contextWindows.set(sessionId, size)
+    return state
   }
 
-  contextWindow(): number | undefined {
-    return this.sessionId === undefined ? undefined : this.contextWindows.get(this.sessionId)
+  forgetSession(sessionId: string): void {
+    this.sessions.delete(sessionId)
   }
 
-  forgetContextWindow(sessionId: string): void {
-    this.contextWindows.delete(sessionId)
-  }
-
-  async waitForContextWindow(signal: AbortSignal): Promise<void> {
-    if (this.contextWindow() !== undefined) return
-    const wait = AbortSignal.any([signal, this.connection.signal, AbortSignal.timeout(contextUpdateGraceMs)])
+  async waitForUpdate(ready: () => boolean, signal: AbortSignal): Promise<void> {
+    if (ready()) return
+    const wait = AbortSignal.any([signal, this.connection.signal, AbortSignal.timeout(sessionUpdateGraceMs)])
     try {
-      // Some agents publish usage in a separate notification just after the RPC response.
-      await interruptible(() => new Promise<void>(resolve => { this.onContextWindow = resolve }), wait)
+      // An agent can publish state in a separate notification just after the RPC response.
+      await interruptible(() => new Promise<void>(resolve => {
+        this.onSessionUpdate = () => { if (ready()) resolve() }
+      }), wait)
     } catch {
       signal.throwIfAborted()
     } finally {
-      this.onContextWindow = undefined
+      this.onSessionUpdate = undefined
     }
   }
 
@@ -162,15 +194,27 @@ class StdioPeer {
 }
 
 class StdioSession implements BackendSession {
+  private readonly state: SessionState
+  private readonly maxTextCharacters?: number
+
   constructor(
     readonly id: string,
     readonly resumed: boolean,
     private readonly peer: StdioPeer,
     private readonly capabilities: AgentCapabilities,
-    private configOptions: SessionConfigOption[],
+    configOptions: SessionConfigOption[] | null | undefined,
+    private readonly previous: Pick<SessionLocation, 'previousModel' | 'previousEffort'> | undefined,
+    private readonly config: AgentConfig,
     readonly agentName?: string,
   ) {
-    peer.bindSession(id)
+    this.state = peer.bindSession(id)
+    if (configOptions?.length) this.state.configOptions = configOptions
+    this.maxTextCharacters = config.maxPromptTextCharacters
+      ?? (agentName === codexAgentName ? codexMaxPromptTextCharacters : undefined)
+  }
+
+  private get configOptions(): SessionConfigOption[] {
+    return this.state.configOptions ?? []
   }
 
   get image(): boolean {
@@ -178,18 +222,26 @@ class StdioSession implements BackendSession {
   }
 
   contextWindow(): number | undefined {
-    return this.peer.contextWindow()
+    return this.contextUsage()?.size
+  }
+
+  contextUsage() {
+    return this.state.usage
+  }
+
+  private async waitForContextWindow(signal: AbortSignal): Promise<void> {
+    await this.peer.waitForUpdate(() => this.contextWindow() !== undefined, signal)
   }
 
   async inspectModel(model: string, cwd: string, signal: AbortSignal): Promise<number | undefined> {
     const current = this.configOptions.find(modelOption)?.currentValue ?? defaultModel.id
     let previousWindow: number | undefined
     if (model !== current) {
-      await this.peer.waitForContextWindow(signal)
+      await this.waitForContextWindow(signal)
       previousWindow = this.contextWindow()
     }
     await this.select(model, undefined, signal)
-    await this.peer.waitForContextWindow(signal)
+    await this.waitForContextWindow(signal)
     const window = this.contextWindow()
     if (window !== undefined || previousWindow === undefined || this.capabilities.sessionCapabilities?.resume == null) {
       return window
@@ -199,11 +251,11 @@ class StdioSession implements BackendSession {
     // session on the same connection and check which model the sample belongs to.
     const resumeSignal = AbortSignal.any([signal, AbortSignal.timeout(contextResumeTimeoutMs)])
     try {
-      const response = await interruptible(() => this.peer.connection.agent.request('session/resume', {
+      const response = await interruptible(() => this.peer.request('session/resume', {
         sessionId: this.id, cwd, mcpServers: [],
       }), resumeSignal)
-      if (response.configOptions?.find(modelOption)?.currentValue !== model) return undefined
-      await this.peer.waitForContextWindow(signal)
+      if (response?.configOptions?.find(modelOption)?.currentValue !== model) return undefined
+      await this.waitForContextWindow(signal)
       return this.contextWindow()
     } catch {
       signal.throwIfAborted()
@@ -242,13 +294,16 @@ class StdioSession implements BackendSession {
     const selectedModel = this.configOptions.find(modelOption)
     if (selectedModel) {
       await this.selectOption(selectedModel, model, signal)
-    } else if (model !== defaultModel.id) {
+    } else if (model !== (this.previous?.previousModel ?? defaultModel.id)) {
       throw new Error(`底座没有公布模型 ${model}`)
     }
     if (effort !== undefined) {
       const selectedEffort = this.configOptions.find(effortOption)
-      if (!selectedEffort) throw new Error(`模型 ${model} 没有公布推理档位`)
-      await this.selectOption(selectedEffort, effort, signal)
+      if (selectedEffort) {
+        await this.selectOption(selectedEffort, effort, signal)
+      } else if (model !== this.previous?.previousModel || effort !== this.previous.previousEffort) {
+        throw new Error(`模型 ${model} 没有公布推理档位`)
+      }
     }
   }
 
@@ -261,28 +316,72 @@ class StdioSession implements BackendSession {
       throw new Error(`ACP 选项 ${option.id} 不支持 ${value}`)
     }
     if (option.currentValue === value) return
-    if (modelOption(option)) this.peer.forgetContextWindow(this.id)
-    const response = await interruptible(() => this.peer.connection.agent.request('session/set_config_option', {
+    if (modelOption(option)) this.state.usage = undefined
+    const response = await interruptible(() => this.peer.request('session/set_config_option', {
       sessionId: this.id,
       configId: option.id,
       ...(typeof value === 'boolean' ? { type: 'boolean' as const, value } : { value }),
     }), signal)
-    this.configOptions = response.configOptions
+    this.state.configOptions = response.configOptions
     if (this.configOptions.find(entry => entry.id === option.id)?.currentValue !== value) {
       throw new Error(`底座未确认 ACP 选项 ${option.id} 为 ${value}`)
+    }
+  }
+
+  async compact(signal: AbortSignal): Promise<boolean> {
+    signal.throwIfAborted()
+    await this.peer.waitForUpdate(() => this.state.compactAvailable !== undefined, signal)
+    if (!this.state.compactAvailable) return false
+    const previousUsage = this.state.usage
+    this.state.usage = undefined
+    let compacted = false
+    try {
+      // ACP transports advertised slash commands as a separate prompt.
+      const response = await this.prompt([{ type: 'text', text: '/compact' }], {
+        update: () => {},
+        approve: async () => cancelled,
+      }, signal)
+      compacted = response.stopReason === 'end_turn'
+      if (compacted) await this.peer.waitForUpdate(() => this.contextUsage() !== undefined, signal)
+      return compacted
+    } finally {
+      if (!compacted) this.state.usage ??= previousUsage
+    }
+  }
+
+  promptRequestSize(input: ContentBlock[]): PromptRequestSize {
+    let textCharacters = 0
+    for (const block of input) {
+      if (block.type !== 'text') continue
+      for (const _character of block.text) textCharacters++
+    }
+    return {
+      bytes: this.peer.promptBytes(this.id, input),
+      maxBytes: this.config.maxPromptRequestBytes,
+      textCharacters,
+      maxTextCharacters: this.maxTextCharacters,
     }
   }
 
   async prompt(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal) {
     signal.throwIfAborted()
     if (this.peer.callbacks) throw new Error('ACP 会话已在处理输入')
+    if (this.config.maxPromptRequestBytes !== undefined || this.maxTextCharacters !== undefined) {
+      const { bytes, maxBytes, textCharacters, maxTextCharacters } = this.promptRequestSize(input)
+      if (maxBytes !== undefined && bytes > maxBytes) {
+        throw new Error(`ACP 单次请求为 ${bytes} 字节，超过底座上限 ${maxBytes} 字节`)
+      }
+      if (maxTextCharacters !== undefined && textCharacters > maxTextCharacters) {
+        throw new Error(`ACP 单次请求文本为 ${textCharacters} 字符，超过底座上限 ${maxTextCharacters} 字符`)
+      }
+    }
     this.peer.callbacks = callbacks
     const cancel = () => {
       void this.peer.connection.agent.notify('session/cancel', { sessionId: this.id }).catch(() => {})
     }
     signal.addEventListener('abort', cancel, { once: true })
     try {
-      return await interruptible(() => this.peer.connection.agent.request('session/prompt', { sessionId: this.id, prompt: input }), signal)
+      return await interruptible(() => this.peer.request('session/prompt', { sessionId: this.id, prompt: input }), signal)
     } finally {
       signal.removeEventListener('abort', cancel)
       this.peer.callbacks = undefined
@@ -293,7 +392,7 @@ class StdioSession implements BackendSession {
     try {
       if (this.capabilities.sessionCapabilities?.close != null && !this.peer.connection.signal.aborted) {
         await interruptible(
-          () => this.peer.connection.agent.request('session/close', { sessionId: this.id }), AbortSignal.timeout(500),
+          () => this.peer.request('session/close', { sessionId: this.id }), AbortSignal.timeout(500),
         )
       }
     } catch {
@@ -319,8 +418,7 @@ export class StdioBackend implements AgentBackend {
     const peer = new StdioPeer(this.config, location.cwd)
     try {
       const startup = AbortSignal.any([signal, AbortSignal.timeout(this.startupTimeoutMs)])
-      const { agent } = peer.connection
-      const hello = await interruptible(() => agent.request('initialize', {
+      const hello = await interruptible(() => peer.request('initialize', {
         protocolVersion: 1,
         clientInfo: { name: 'dsh-acp', version: '0.1.0' },
         clientCapabilities: { session: { configOptions: { boolean: {} } } },
@@ -331,27 +429,21 @@ export class StdioBackend implements AgentBackend {
       const workspace = { cwd: location.cwd, mcpServers: location.mcpServers ?? [] }
       const sessionId = location.previousSessionId
       if (sessionId) {
-        try {
-          if (capabilities.sessionCapabilities?.resume != null) {
-            const response = await interruptible(() => agent.request('session/resume', { sessionId, ...workspace }), startup)
-            if (response.configOptions?.length) {
-              return new StdioSession(sessionId, true, peer, capabilities, response.configOptions, agentName)
-            }
-            await this.closeIncompleteResume(peer, capabilities, sessionId, startup)
-          } else if (capabilities.loadSession === true) {
-            const response = await interruptible(() => agent.request('session/load', { sessionId, ...workspace }), startup)
-            if (response?.configOptions?.length) {
-              return new StdioSession(sessionId, true, peer, capabilities, response.configOptions, agentName)
-            }
-            await this.closeIncompleteResume(peer, capabilities, sessionId, startup)
+        const methods: ('session/resume' | 'session/load')[] = []
+        if (capabilities.sessionCapabilities?.resume != null) methods.push('session/resume')
+        if (capabilities.loadSession === true) methods.push('session/load')
+        for (const method of methods) {
+          try {
+            const response = await interruptible(() => peer.request(method, { sessionId, ...workspace }), startup)
+            return new StdioSession(sessionId, true, peer, capabilities, response?.configOptions, location, this.config, agentName)
+          } catch (error) {
+            if (!lostSession(error)) throw error
+            peer.forgetSession(sessionId)
           }
-        } catch (error) {
-          if (!lostSession(error)) throw error
         }
-        peer.forgetContextWindow(sessionId)
       }
-      const response = await interruptible(() => agent.request<NewSessionResponse>('session/new', workspace), startup)
-      return new StdioSession(response.sessionId, false, peer, capabilities, response.configOptions ?? [], agentName)
+      const response = await interruptible(() => peer.request('session/new', workspace), startup)
+      return new StdioSession(response.sessionId, false, peer, capabilities, response.configOptions, undefined, this.config, agentName)
     } catch (error) {
       await peer.close()
       if (error instanceof RequestError && error.code === -32000) {
@@ -359,16 +451,6 @@ export class StdioBackend implements AgentBackend {
       }
       throw error
     }
-  }
-
-  private async closeIncompleteResume(
-    peer: StdioPeer,
-    capabilities: AgentCapabilities,
-    sessionId: string,
-    signal: AbortSignal,
-  ): Promise<void> {
-    if (capabilities.sessionCapabilities?.close == null) return
-    await interruptible(() => peer.connection.agent.request('session/close', { sessionId }), signal)
   }
 
   async models(signal?: AbortSignal): Promise<BackendModel[]> {

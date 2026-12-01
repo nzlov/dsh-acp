@@ -7,6 +7,9 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const [backend, state] = process.argv.slice(2)
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+const loadOnly = backend === 'load-only'
+const supportsCompact = backend === 'compact'
+const compactWindow = 2_048
 const model = backend + '-model'
 const initialModel = backend === 'agy' ? 'agy-initial-model' : model
 const resetOnResumeModel = 'agy-reset-on-resume-model'
@@ -22,6 +25,7 @@ let selectedModel = initialModel
 let effort = 'low'
 let fast = false
 let collaborationMode = 'default'
+let compactUsed = 0
 const pending = new Map()
 
 const configOptions = () => [
@@ -43,6 +47,12 @@ const reportContext = (used, contextWindow = catalogWindows[selectedModel], cost
 }
 const chunk = (tag, value) => update({ sessionUpdate: tag, content: { type: 'text', text: value } })
 const record = value => appendFile(join(state, 'requests.jsonl'), JSON.stringify({ backend, ...value }) + '\n')
+const reportCompactState = used => {
+  compactUsed = used
+  update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: 'Compact the session' }] })
+  reportContext(used, compactWindow)
+}
+const saveSession = used => writeFile(join(state, sessionId), JSON.stringify({ backend, model, used }))
 
 async function fixturePermission() {
   const id = 'fixture-approval'
@@ -82,21 +92,29 @@ async function fixtureTool() {
 async function request(method, params) {
   switch (method) {
     case 'initialize':
-      return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } } }
+      return { protocolVersion: 1, agentCapabilities: {
+        loadSession: true, sessionCapabilities: { close: {}, ...(!loadOnly && { resume: {} }) },
+      } }
     case 'session/new':
       sessionId = randomUUID()
       mcpServers = params.mcpServers
-      await writeFile(join(state, sessionId), JSON.stringify({ backend, model }))
-      reportContext(0)
-      return { sessionId, configOptions: configOptions() }
+      await saveSession(0)
+      if (supportsCompact) reportCompactState(0)
+      else reportContext(0)
+      return loadOnly ? { sessionId } : { sessionId, configOptions: configOptions() }
+    case 'session/load':
     case 'session/resume': {
+      if ((method === 'session/load') !== loadOnly) throw new Error('incorrect continuation method for this ACP agent')
       const previous = JSON.parse(await readFile(join(state, params.sessionId), 'utf8'))
       if (previous.backend !== backend) throw new Error('ACP session id crossed providers')
       sessionId = params.sessionId
       mcpServers = params.mcpServers
       if (selectedModel === resetOnResumeModel) selectedModel = initialModel
       await record({ method, sessionId })
-      if (backend === 'agy') {
+      if (loadOnly) return {}
+      if (supportsCompact) {
+        reportCompactState(previous.used)
+      } else if (backend === 'agy') {
         const window = catalogWindows[selectedModel]
         setTimeout(() => reportContext(0, window), 20)
       } else {
@@ -120,6 +138,15 @@ async function request(method, params) {
     case 'session/prompt': {
       const promptText = params.prompt.map(block => block.text).filter(Boolean)
       await record({ method, sessionId, effort, promptText, ...(backend === 'codex' && { fast, collaborationMode }) })
+      if (supportsCompact) {
+        const isCompaction = promptText.length === 1 && promptText[0] === '/compact'
+        if (isCompaction) compactUsed = 64
+        else if (promptText.at(-1) === 'Fill the fixture context.') compactUsed = compactWindow
+        await saveSession(compactUsed)
+        reportContext(compactUsed, compactWindow)
+        chunk('agent_message_chunk', isCompaction ? 'Fixture compacted the session' : 'Compact fixture reply')
+        return { stopReason: 'end_turn' }
+      }
       chunk('agent_thought_chunk', backend + ' thought')
       if (promptText.at(-1) === 'cancel me') {
         chunk('agent_message_chunk', 'pending user cancellation')
@@ -128,7 +155,10 @@ async function request(method, params) {
       if (promptText.at(-1) === 'use the native tool') {
         await fixturePermission()
         const result = await fixtureTool()
-        chunk('agent_message_chunk', backend + ': ' + result)
+        if (result !== 'committed native result') throw new Error('incorrect native tool result')
+        chunk('agent_message_chunk', 'The native inspection completed.')
+      } else if (promptText.at(-1) === 'recover after cancellation') {
+        chunk('agent_message_chunk', 'Inspection finished. The release review is pending.')
       } else {
         chunk('agent_message_chunk', backend + ' reply')
       }

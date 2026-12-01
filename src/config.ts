@@ -8,6 +8,8 @@ export interface AgentConfig {
   cwd?: string
   tools: boolean
   contextWindows: Record<string, number>
+  maxPromptRequestBytes?: number
+  maxPromptTextCharacters?: number
 }
 
 export interface Config {
@@ -23,6 +25,8 @@ const agentConfig = Schema.object({
   env: Schema.dict(Schema.string()).default({}),
   cwd: Schema.string(),
   tools: Schema.boolean().default(true),
+  maxPromptRequestBytes: Schema.number().min(1).step(1),
+  maxPromptTextCharacters: Schema.number().min(1).step(1),
   contextWindows: Schema.dict(Schema.number().min(1).step(1)).default({}),
 })
 
