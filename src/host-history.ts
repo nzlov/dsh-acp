@@ -24,6 +24,7 @@ export class HostHistory {
     const currentInputs = new Set<string>()
     const turnInputs = new Set<string>()
     const confirmedCommandIds = new Set<string>()
+    let recoveryInput: { id: string; interruptedTurn: number } | undefined
     for (const event of this.session.snapshotEvents(SessionLogOffset(openTurnStartSeq), end)) {
       if (event.type === 'assistant/message' && this.session.isOwnSeq(event.seq)) {
         const binding = traceOf(event.data.message)?.binding
@@ -33,6 +34,7 @@ export class HostHistory {
       } else if (event.type === 'user/message' && this.isInput(event.data)) {
         const { id, source } = event.data
         turnInputs.add(id)
+        if (source.kind === 'acp-recovery') recoveryInput = { id, interruptedTurn: source.interruptedTurn }
         if (source.kind === 'acp-command' && saved?.confirmedInputIds?.includes(id)) confirmedCommandIds.add(id)
         if (lastStepStartSeq === null || event.seq >= lastStepStartSeq) currentInputs.add(id)
       }
@@ -43,7 +45,7 @@ export class HostHistory {
     const interruptedTurn = this.interrupted && (!saved || this.interrupted.seq >= saved.nextSeq)
       ? this.interrupted.turn : undefined
     return {
-      currentInputs, turnInputs, confirmedCommandIds,
+      currentInputs, turnInputs, confirmedCommandIds, recoveryInput,
       inputIds: this.inputIds, committed: this.committed, checkpoint, interruptedTurn,
     }
   }

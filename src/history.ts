@@ -147,6 +147,7 @@ export interface Continuation {
   deliveredInputIds?: ReadonlySet<string>
   confirmedInputIds?: ReadonlySet<string>
   interruptedTurn?: number
+  restartInputIds?: ReadonlySet<string>
   originalMessages?: readonly RequestMessage[]
   sessionEvents?: readonly SessionEvent[]
   initialDelegationId?: string
@@ -155,7 +156,7 @@ export interface Continuation {
 }
 
 export const inputSources = new Set<string>([
-  'user', 'user-question-reply', 'acp-command', 'agent-message', 'subagent-settled', 'goal',
+  'user', 'user-question-reply', 'acp-command', 'agent-message', 'subagent-settled', 'goal', 'acp-recovery',
 ])
 
 export function isCompactionCheckpoint(message: RequestMessage): boolean {
@@ -389,13 +390,25 @@ export async function buildContinuationPrompt(
     }
   }
   const contextKind = policy.contextKind ?? policy.kind
-  if (command || !input.length || contextKind === 'resume') return input
+  if (command || !input.length) return input
+  const fits = policy.fits ?? (() => true)
+  if (contextKind === 'resume') {
+    if (!policy.restartInputIds?.size) return input
+    const candidates = request.messages.toReversed().flatMap(message =>
+      message.id && policy.restartInputIds?.has(message.id) ? messageExcerpts(message).quotes ?? [] : [])
+    for (const limit of [1024, 512, 256]) {
+      const quote = excerpts(candidates, limit)
+      if (!quote) break
+      const prompt = [textBlock('上次已尝试提交的任务摘录，请按实际结果确认进度。\n' + quote), ...input]
+      if (fits(prompt)) return prompt
+    }
+    return input
+  }
 
   const system = request.system ?? request.messages.findLast(message => message.role === 'system')?.content
     .flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
   const guide = policy.hasToolBridge ? delegationGuide(request) : undefined
   const prefix = guide ? [textBlock(guide)] : []
-  const fits = policy.fits ?? (() => true)
   if (contextKind === 'initial') {
     const prompt = [...(system ? [textBlock(system)] : []), ...prefix, ...input]
     return fits(prompt) ? prompt : input

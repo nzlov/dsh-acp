@@ -152,8 +152,8 @@ async function request(method, params) {
       return loadOnly ? { sessionId } : { sessionId, configOptions: configOptions() }
     case 'session/load':
     case 'session/resume': {
-      if ((method === 'session/load') !== loadOnly) throw new Error('incorrect continuation method for this ACP agent')
       const previous = JSON.parse(await readFile(join(state, params.sessionId), 'utf8'))
+      if ((method === 'session/load') !== loadOnly) throw new Error('incorrect continuation method for this ACP agent')
       if (previous.backend !== backend) throw new Error('ACP session id crossed providers')
       sessionId = params.sessionId
       mcpServers = params.mcpServers
@@ -222,9 +222,19 @@ async function request(method, params) {
         return { stopReason: 'end_turn' }
       }
       chunk('agent_thought_chunk', backend + ' thought')
-      if (promptText.at(-1) === 'cancel me') {
+      if (promptText.at(-1) === 'cancel me' || promptText.at(-1)?.startsWith('Finish this interrupted fixture:')) {
         chunk('agent_message_chunk', 'pending user cancellation')
         return await new Promise(resolve => { note = resolve })
+      }
+      if (promptText.at(-1) === 'Run the pending native tool across the restart.') {
+        await fixtureTool('started before restart')
+        throw new Error('the host should stop before the native tool finishes')
+      }
+      if (usageMode === 'restart-fixture' && promptText.at(-1)?.startsWith('DSH 重启后自动继续')) {
+        const hold = await readFile(join(state, 'hold-recovery'), 'utf8').catch(error => {
+          if (error.code !== 'ENOENT') throw error
+        })
+        if (hold) return await new Promise(resolve => { note = resolve })
       }
       if (backend === 'late-usage' && promptText.at(-1) === 'report live usage during a native tool') {
         const [, result] = await Promise.all([reportWhileToolRuns(), fixtureTool('hold for live usage')])
@@ -274,6 +284,7 @@ reader.on('line', line => {
   void request(message.method, message.params).then(result => {
     if (message.id !== undefined) send({ id: message.id, result })
   }, error => {
-    if (message.id !== undefined) send({ id: message.id, error: { code: -32603, message: error.message } })
+    const lost = error.code === 'ENOENT' && ['session/resume', 'session/load'].includes(message.method)
+    if (message.id !== undefined) send({ id: message.id, error: { code: lost ? -32002 : -32603, message: error.message } })
   })
 })
