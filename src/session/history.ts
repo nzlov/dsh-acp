@@ -224,11 +224,33 @@ interface Excerpt {
   priority: boolean
 }
 
+const emphasis = new RegExp(userConstraint.source + '|' + unresolved.source, 'giu')
+const leadingConstraint = /^(?:不要|不得|禁止|不允许|不能|不可|必须|只能|请勿|do not|don't|never|must)$/iu
+
+function priorityFragments(part: string): string[] {
+  const ranges: { start: number; end: number }[] = []
+  for (const match of part.matchAll(emphasis)) {
+    const index = match.index
+    const nearby = part.slice(Math.max(0, index - 96), index)
+    const boundary = Math.max(nearby.lastIndexOf('，'), nearby.lastIndexOf(','), nearby.lastIndexOf('：'),
+      nearby.lastIndexOf(':'), nearby.lastIndexOf('；'), nearby.lastIndexOf(';'))
+    const start = boundary >= 0 ? index - nearby.length + boundary + 1
+      : leadingConstraint.test(match[0]) ? index : index - nearby.length
+    const end = Math.min(part.length, index + 360)
+    const previous = ranges.at(-1)
+    if (previous && start <= previous.end && end - previous.start <= 768) previous.end = end
+    else ranges.push({ start, end })
+  }
+  return ranges.map(({ start, end }) => part.slice(start, end).trim())
+}
+
 function archiveExcerpts(lines: string[], keep: (text: string) => boolean, priority: (text: string) => boolean): Excerpt[] {
   return lines.flatMap(block => {
-    // Keep ordinary messages intact. Read long messages in smaller exact excerpts.
-    const parts = block.length <= 768 ? [block] : block.split(/\n+|(?<=[。！？!?])\s*|(?<=\.)[ \t]+/u)
-    return parts.filter(part => part.trim() && keep(part)).map(text => ({ text, priority: priority(text) }))
+    const parts = block.length <= 768 ? [block] : block.split(/\n+|(?<=[。！？!?；;])\s*|(?<=\.)[ \t]+/u)
+    return parts.flatMap(part => {
+      const pieces = part.length > 768 && priority(part) ? priorityFragments(part) : [part]
+      return pieces.filter(text => text.trim() && keep(text)).map(text => ({ text, priority: priority(text) }))
+    })
   })
 }
 
@@ -307,6 +329,7 @@ function handoff(request: GenerateOptions, current: readonly RequestMessage[], p
   // Keep later inputs for their own batch, even when this batch needs a handoff.
   for (const message of continuationInputs(request, policy)) seen.add(message.id)
   if (policy.initialDelegationId) seen.add(policy.initialDelegationId)
+  for (const id of policy.restartInputIds ?? []) seen.add(id)
   const receipts = delegationReceipts(policy.sessionEvents)
   const originals = new Map(policy.originalMessages?.map(message => [message.id, message]))
   const quotes: Excerpt[] = []
@@ -351,15 +374,55 @@ function handoff(request: GenerateOptions, current: readonly RequestMessage[], p
   }
 }
 
-function excerpts(candidates: readonly Excerpt[], limit: number): string {
-  const selected = new Set<Excerpt>()
-  const ordered = [...candidates.filter(entry => entry.priority), ...candidates.filter(entry => !entry.priority)]
-  for (const entry of ordered) {
-    if (entry.text.length + 1 > limit) continue
-    selected.add(entry)
-    limit -= entry.text.length + 1
+type ExcerptSection = [label: string, entries: readonly Excerpt[], keepSourceOrder?: true]
+
+function renderExcerpts(sections: readonly ExcerptSection[], limit: number): string {
+  const selected = sections.map(() => new Set<Excerpt>())
+  for (const priority of [true, false]) {
+    for (const [index, [label, entries]] of sections.entries()) {
+      const chosen = selected[index]
+      for (const entry of entries) {
+        if (entry.priority !== priority) continue
+        const size = entry.text.length + (chosen.size === 0 ? label.length + 3 : 1)
+        if (size > limit) continue
+        chosen.add(entry)
+        limit -= size
+      }
+    }
   }
-  return candidates.filter(entry => selected.has(entry)).toReversed().map(entry => entry.text).join('\n')
+  return sections.map(([label, entries, keepSourceOrder], index) => {
+    const chosen = selected[index]
+    if (!chosen.size) return ''
+    const retained = entries.filter(entry => chosen.has(entry))
+    const ordered = keepSourceOrder ? retained : retained.reverse()
+    return '\n\n' + label + '\n' + ordered.map(entry => entry.text).join('\n')
+  }).join('')
+}
+
+function restartEvidence(request: GenerateOptions, ids: ReadonlySet<string> | undefined, withContent: boolean): string {
+  if (!ids?.size) return ''
+  const messages = new Map<string | undefined, RequestMessage>(request.messages.map(message => [message.id, message]))
+  let remaining = 2_048
+  const evidence = [...ids].map(id => {
+    const message = messages.get(id)
+    if (!message || !withContent) return id
+    const lines = message.content.flatMap(block => {
+      if (block.type === 'text') return [block.text]
+      if (block.type === 'file' || block.type === 'image') {
+        const { name, attachmentId } = block.attachment
+        return ['附件 ' + name + ' (' + attachmentId + ')']
+      }
+      return []
+    })
+    const heading = id + ' (' + (message.source?.kind ?? 'user') + ')'
+    const selected = lines.filter(line => {
+      if (line.length > remaining) return false
+      remaining -= line.length
+      return true
+    })
+    return [heading, ...selected].join('\n')
+  })
+  return 'DSH 会话 ' + request.sessionId + ' 的以下消息投递结果未知。请按消息 ID 核对原文、附件和操作结果。\n' + evidence.join('\n')
 }
 
 /** Build a native continuation or a bounded handoff using the DSH message projection. */
@@ -394,15 +457,11 @@ export async function buildContinuationPrompt(
   const contextKind = policy.contextKind ?? policy.kind
   if (command || !input.length) return input
   const fits = policy.fits ?? (() => true)
+  const evidence = restartEvidence(request, policy.restartInputIds, true)
+  const evidenceRef = restartEvidence(request, policy.restartInputIds, false)
   if (contextKind === 'resume') {
-    if (!policy.restartInputIds?.size) return input
-    const candidates = request.messages.toReversed().flatMap(message =>
-      message.id && policy.restartInputIds?.has(message.id) ? messageExcerpts(message).quotes ?? [] : [])
-    for (const limit of [1024, 512, 256]) {
-      const quote = excerpts(candidates, limit)
-      if (!quote) break
-      const prompt = [textBlock('上次已尝试提交的任务摘录，请按实际结果确认进度。\n' + quote), ...input]
-      if (fits(prompt)) return prompt
+    for (const context of [evidence, evidenceRef]) {
+      if (context && fits([textBlock(context), ...input])) return [textBlock(context), ...input]
     }
     return input
   }
@@ -417,21 +476,23 @@ export async function buildContinuationPrompt(
   }
 
   const { base, quotes, checkpoints, progress, validations, instructions } = handoff(request, current, policy)
-  for (let limit = handoffLimit; limit >= 128; limit = Math.floor(limit / 2)) {
-    const reserve = (share: number) => Math.floor(limit * share)
-    const sections = [
-      ['用户原话（含要求、未决事项及否定的方案）', excerpts(quotes, reserve(checkpoints.length ? 0.45 : 0.65))],
-      ['DSH 压缩摘要', excerpts(checkpoints, reserve(0.2))],
-      ['此前报告的进度和未决事项', excerpts(progress, reserve(validations.length ? 0.18 : 0.25))],
-      ['验证输出与产物', excerpts(validations, reserve(0.07))],
-      ['当前 DSH 指引', excerpts(archiveExcerpts(instructions, () => true, () => false), reserve(0.1))],
-    ]
-    const summary = sections.reduce((text, [label, value]) => value ? text + '\n\n' + label + '\n' + value : text, base)
-    const prompt = [...prefix, textBlock(summary), ...input]
-    if (fits(prompt)) return prompt
+  const sections: ExcerptSection[] = [
+    ['用户原话（含要求、未决事项及否定的方案）', quotes],
+    ['DSH 压缩摘要', checkpoints],
+    ['此前报告的进度和未决事项', progress],
+    ['验证输出与产物', validations],
+    ['当前 DSH 指引', archiveExcerpts(instructions, () => true, () => false), true],
+  ]
+  for (const context of new Set([evidence, evidenceRef, ''])) {
+    const intro = context ? base + '\n\n' + context : base
+    for (let limit = handoffLimit; limit >= 128; limit = Math.floor(limit / 2)) {
+      const summary = intro + renderExcerpts(sections, limit)
+      const prompt = [...prefix, textBlock(summary), ...input]
+      if (fits(prompt)) return prompt
+    }
+    const referenceOnly = [textBlock(intro), ...input]
+    if (fits(referenceOnly)) return referenceOnly
   }
-  const referenceOnly = [textBlock(base), ...input]
-  if (fits(referenceOnly)) return referenceOnly
   // A tight budget may only fit the current input. Keep it intact.
   return input
 }

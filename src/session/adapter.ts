@@ -12,7 +12,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { StdioBackend } from '../acp/stdio.js'
 import type { installAcpCommands } from '../dsh/commands.js'
-import type { AgentBackend, BackendSession } from '../acp/backend.js'
+import type { AgentBackend, BackendPromptResponse, BackendSession } from '../acp/backend.js'
 import type { Config, AgentConfig } from '../config.js'
 import type { ContinuationCheckpoint, ContinuationState, ContinuationStore } from './continuation-store.js'
 import { buildContinuationPrompt, continuationInputs, isCompactionCheckpoint, latestContextUsage, nextPromptInputs, HistoryPrefix, prefixHash, resumeFrom, toAcpImage, traceOf, type AcpTrace, type Continuation, type ReadImage } from './history.js'
@@ -24,9 +24,11 @@ import { openToolActivityLog } from '../tools/tool-activity-log.js'
 import { ActiveTurn, SessionRouter } from './turn.js'
 import type { OptionStore } from '../options/option-store.js'
 import { appendUsage } from '../usage/live-usage.js'
+import { openRequestUsageLog, reconciledRequests } from '../usage/request-usage.js'
 import { matchesRoute, type Route as ModelRoute } from '../options/options.js'
 import type { HostPermissions } from '../acp/permissions.js'
-import type { RestartRecord, RestartRecovery } from './restart-recovery.js'
+import { restartInputs, unknownRestartInputs, type RestartRecord, type RestartRecovery } from './restart-recovery.js'
+import type { ChildSessionStore } from './child-sessions.js'
 
 interface Route {
   config: AgentConfig
@@ -37,6 +39,7 @@ interface Route {
 interface HostStep {
   agent: Agent
   turn: number
+  step?: number
   currentInputs: Set<string>
   turnInputs: Set<string>
   confirmedCommandIds: Set<string>
@@ -45,6 +48,8 @@ interface HostStep {
   checkpoint?: ContinuationCheckpoint
   restart?: RestartRecord
   restartMessageId?: string
+  recoveredInputs?: ReadonlyMap<string, RequestMessage>
+  restartConfirmedIds?: Set<string>
   rejectedInputs: Set<string>
   rejectedByRoute: ContinuationState['rejectedByRoute']
   rejectionScope: string
@@ -89,6 +94,7 @@ function initialDelegationId(agent: Agent): string | undefined {
 }
 
 export class AcpAdapter extends LlmAdapter {
+  childSessionStore?: ChildSessionStore
   readonly routes = new Map<string, Route>()
   readonly router = new SessionRouter()
   optionStore?: OptionStore
@@ -231,15 +237,17 @@ export class AcpAdapter extends LlmAdapter {
       && matchesRoute(agent.session.requestContext(), active) && matchesRoute(agent.model.current(), active)
   }
 
-  private observeUsage(route: Route, host: HostStep, active: ActiveTurn, newSession: boolean) {
+  private observeUsage(route: Route, host: HostStep, active: ActiveTurn, remote: BackendSession, newSession: boolean, warm = false) {
     const { provider, model } = active
     const { session } = host.agent
     let lastContext: ReturnType<typeof contextUsage>
     let lastCost: ReportedCost | undefined
 
     const publish = (context: ReturnType<typeof contextUsage>, { contextReset = false, resetSession = false } = {}) => {
-      if (!this.matchesActiveRoute(host, active)) return
-      const cost = active.session?.reportedSessionCost()
+      const running = this.router.get(host.agent.id)
+      if ((running && running !== active) || !matchesRoute(session.requestContext(), active)
+        || !matchesRoute(host.agent.model.current(), active)) return
+      const cost = remote.reportedSessionCost()
       const contextChanged = context && (lastContext?.used !== context.used || lastContext.size !== context.size)
       const costChanged = cost && (lastCost?.amount !== cost.amount || lastCost.currency !== cost.currency)
       if (!contextChanged && !costChanged && !contextReset && !resetSession) return
@@ -258,14 +266,23 @@ export class AcpAdapter extends LlmAdapter {
       if (costChanged) lastCost = cost
     }
 
-    const initial = active.session?.contextUsage()
+    const initial = remote.contextUsage()
     // A resume handshake can report a startup sample before the retained context is active.
-    const continuing = !newSession && active.previousUsage !== undefined && !active.compacted
+    const continuing = !warm && !newSession && active.previousUsage !== undefined && !active.compacted
     if (initial && continuing && this.matchesActiveRoute(host, active)) {
       this.publishContextWindow(route, active, initial.size, session)
     }
     publish(continuing ? undefined : initial, { resetSession: newSession })
-    return (contextReset?: boolean) => publish(active.session?.contextUsage(), { contextReset })
+    remote.observeUsage?.(context => {
+      try {
+        publish(context)
+      } catch (error) {
+        this.ctx.logger.warn('dsh-acp: 无法刷新 ACP 会话用量', error)
+      }
+    })
+    return (contextReset?: boolean) => {
+      if (!remote.observeUsage || contextReset) publish(remote.contextUsage(), { contextReset })
+    }
   }
 
   private hostStep(request: GenerateOptions): HostStep | undefined {
@@ -275,6 +292,8 @@ export class AcpAdapter extends LlmAdapter {
     const { session } = agent
     const { lastTurn, openTurnStartSeq, lastStepStartSeq } = this.ctx.agents.turnBoundaryOf(session)
     if (openTurnStartSeq === null) return undefined
+    const stepStart = lastStepStartSeq === null ? undefined
+      : session.snapshotEvents(SessionLogOffset(lastStepStartSeq), SessionLogOffset(lastStepStartSeq + 1))[0]
     let history = this.hostHistory.get(session)
     if (!history) {
       history = new HostHistory(session, this.routes)
@@ -290,19 +309,29 @@ export class AcpAdapter extends LlmAdapter {
     const rejectedInputs = new Set(rejectedByRoute[rejectionScope])
     const { recoveryInput, ...step } = history.read(openTurnStartSeq, lastStepStartSeq, saved?.checkpoint)
     const record = recoveryInput && this.restartRecovery?.read(agent.id, recoveryInput.interruptedTurn)
+    const restart = record?.wakeId === recoveryInput?.id ? record : undefined
+    const recoveredInputs = restart && restartInputs(session.snapshotEvents(), restart.firstTurn ?? restart.turn, lastTurn - 1,
+      event => session.isOwnSeq(event.seq))
+    const checkpoint = saved?.checkpoint
+    const restartConfirmedIds = restart && new Set([
+      ...(restart.confirmedInputIds ?? []),
+      ...(checkpoint?.provider === restart.provider && checkpoint.backend === restart.backend
+        && checkpoint.remoteSessionId === restart.remoteSessionId ? checkpoint.confirmedInputIds ?? [] : []),
+    ])
     return {
-      agent, turn: lastTurn, rejectedInputs, rejectedByRoute, rejectionScope, ...step,
-      restart: record?.wakeId === recoveryInput?.id ? record : undefined,
-      restartMessageId: recoveryInput?.id,
+      agent, turn: lastTurn, step: stepStart?.type === 'step/start' ? stepStart.data.step : undefined,
+      rejectedInputs, rejectedByRoute, rejectionScope, ...step,
+      restart, restartMessageId: recoveryInput?.id, recoveredInputs, restartConfirmedIds,
     }
   }
 
   private async compactIfNeeded(
     host: HostStep | undefined, run: ActiveTurn, capacity: number | undefined, used: number, tokens: number,
+    onResponse: (response: BackendPromptResponse) => void,
   ): Promise<boolean> {
     if (capacity === undefined || used + tokens <= capacity) return true
     const session = run.session
-    if (used <= 0 || tokens > capacity || !session || !await session.compact(run.signal)) return false
+    if (used <= 0 || tokens > capacity || !session || !await session.compact(run.signal, onResponse)) return false
     run.compacted = true
     const updated = session.contextUsage()
     for (let index = run.updates.length - 1; index >= 0; index--) {
@@ -393,22 +422,92 @@ export class AcpAdapter extends LlmAdapter {
     })
   }
 
-  private async recordRestart(
-    host: HostStep | undefined, run: ActiveTurn, remoteSessionId?: string, inputs: readonly RequestMessage[] = [],
-  ) {
+  private async recordRestart(host: HostStep | undefined, run: ActiveTurn, remoteSessionId?: string) {
     if (!host || !run.binding || !this.restartRecovery) return
     const { provider, model, effort } = run
     const { backend, cwd } = run.binding
-    const inputIds = new Set(host.turnInputs)
+    const inputIds = new Set([...host.turnInputs, ...(host.recoveredInputs?.keys() ?? [])])
     if (host.restartMessageId) inputIds.delete(host.restartMessageId)
-    await this.restartRecovery.note(host.agent, host.turn, { provider, model, effort, backend, cwd, remoteSessionId },
-      inputIds, inputs.flatMap(input => input.id && input.id !== host.restartMessageId ? [input.id] : []), run.signal, host.restart)
+    const recovery = this.restartRecovery
+    await recovery.note(host.agent, host.turn, { provider, model, effort, backend, cwd, remoteSessionId },
+      inputIds, run.signal, host.restart)
+    if (host.restartConfirmedIds?.size) {
+      await recovery.delivery(host.agent.id, host.turn, [...host.restartConfirmedIds].filter(id => inputIds.has(id)), 'confirmed')
+    }
+  }
+
+  private async sendPrompt(
+    host: HostStep | undefined, run: ActiveTurn, request: GenerateOptions,
+    { inputs, prompt }: Awaited<ReturnType<AcpAdapter['preparePrompt']>>,
+  ) {
+    const recovery = this.restartRecovery
+    await this.recordRestart(host, run, run.session?.id)
+    run.signal.throwIfAborted()
+    const ids = inputs.flatMap(input => input.id && input.source?.kind !== 'acp-recovery' ? [input.id] : [])
+    if (host && recovery) {
+      // Persist before transport: a crash up to the ACP response leaves delivery unknown.
+      await recovery.delivery(host.agent.id, host.turn, ids, 'unknown')
+      if (run.signal.aborted) await recovery.delivery(host.agent.id, host.turn, ids, 'pending')
+    }
+    run.prompt(request, inputs, prompt, permission => this.approve(host, permission, run.signal), async () => {
+      if (host && recovery) await recovery.delivery(host.agent.id, host.turn, ids, 'confirmed')
+    })
+  }
+
+  private async openSession(
+    route: Route, host: HostStep | undefined, run: ActiveTurn, request: GenerateOptions,
+    cwd: string, previous?: { id: string; model?: string; effort?: string }, existing?: BackendSession,
+  ) {
+    const session = existing ?? await route.backend.open({
+      cwd, collectRequestUsage: host !== undefined, mcpServers: run.bridge ? [run.bridge.serverSpec] : [],
+      permissions: this.permissions(host?.agent
+        ?? (request.sessionId ? this.ctx.agents.get(request.sessionId) : undefined)),
+      ...(previous && { previousSessionId: previous.id, previousModel: previous.model, previousEffort: previous.effort }),
+    }, run.signal)
+    run.session = session
+    run.signal.throwIfAborted()
+    if (host && this.childSessionStore) {
+      const owner = { provider: request.provider, backend: route.backend.fingerprint, parentId: session.id, cwd }
+      session.observeChildSessions?.(this.childSessionStore.track(host.agent.id, owner))
+    }
+    await this.configureSession(session, host?.agent.id, request, run.signal)
+    if (host && this.updateCommands) {
+      await session.observeCommands(commands => {
+        if (!run.signal.aborted && run.session === session && this.matchesActiveRoute(host, run)) {
+          this.updateCommands?.(host.agent, run, commands)
+        }
+      }, run.signal)
+    }
+    return session
+  }
+
+  private async prepareFreshPrompt(
+    host: HostStep | undefined, run: ActiveTurn, session: BackendSession, request: GenerateOptions,
+    currentInputIds: ReadonlySet<string>, deliveredInputIds: ReadonlySet<string> | undefined,
+    capacity: number | undefined, hasHistory: boolean,
+  ) {
+    const prepared = await this.preparePrompt(host, run, session, request, {
+      kind: hasHistory ? 'handoff' : 'initial', after: 0, currentInputIds, deliveredInputIds,
+    }, capacity)
+    if (capacity !== undefined && estimatedInputTokens(prepared.prompt) > capacity) {
+      throw new LlmError('ACP 当前输入超过目标模型的上下文预算', 'CONTEXT_WINDOW_EXCEEDED')
+    }
+    return prepared
   }
 
   private async preparePrompt(
     host: HostStep | undefined, run: ActiveTurn, session: BackendSession, request: GenerateOptions,
     policy: Continuation, capacity: number | undefined,
   ) {
+    const originals = host?.recoveredInputs
+    if (host && originals?.size) {
+      const messages = request.messages.map(message => message.id ? originals.get(message.id) ?? message : message)
+      const present = new Set(messages.map(message => message.id))
+      const omitted = [...originals.values()].filter(message => !present.has(message.id))
+      const index = messages.findIndex(message => message.id && host.currentInputs.has(message.id))
+      const after = index < 0 ? messages.length : index
+      request = { ...request, messages: [...messages.slice(0, after), ...omitted, ...messages.slice(after)] }
+    }
     const pending = continuationInputs(request, policy)
     const inputs = nextPromptInputs(pending)
     const source = inputs[0]?.source
@@ -427,13 +526,9 @@ export class AcpAdapter extends LlmAdapter {
     }
     const restart = host?.restart
     let restartInputIds: Set<string> | undefined
-    if (restart && host && inputs.some(input => input.id === restart.wakeId)) {
-      const saved = this.continuations.get(host.agent.session) ?? this.continuationStore?.read(host.agent.id)
-      const checkpoint = saved?.checkpoint
-      const confirmed = checkpoint?.provider === restart.provider && checkpoint.backend === restart.backend
-        && checkpoint.remoteSessionId === restart.remoteSessionId ? checkpoint.confirmedInputIds : undefined
-      restartInputIds = new Set(restart.attemptedInputIds)
-      for (const id of confirmed ?? []) restartInputIds.delete(id)
+    if (restart && inputs.some(input => input.id === restart.wakeId)) {
+      restartInputIds = unknownRestartInputs(restart)
+      for (const id of host.restartConfirmedIds ?? []) restartInputIds.delete(id)
     }
     const fits = (blocks: ContentBlock[]) => !requestLimit(session, blocks)
       && (capacity === undefined || estimatedInputTokens(blocks) <= capacity)
@@ -505,11 +600,38 @@ export class AcpAdapter extends LlmAdapter {
     let paused = false
     let stepUsage: TokenUsage | undefined
     let stepResponseModel: string | undefined
+    let pendingUsage: TokenUsage | undefined
     const blocks = new TextBlocks()
+    const takeUsage = () => {
+      const usage = pendingUsage
+      pendingUsage = undefined
+      return usage && { type: 'usage' as const, usage }
+    }
     try {
       signal.throwIfAborted()
       this.validateControls(request)
       const route = this.route(request.provider)
+      const logUsage = host?.step !== undefined
+        ? await openRequestUsageLog(this.ctx, host.agent.session, request, host.turn, host.step) : undefined
+      const accounted = new Set<string>()
+      const accountUsage = (response: BackendPromptResponse, purpose: 'prompt' | 'compaction') => {
+        const usage = turnUsage(response.usage)
+        if (!usage || (response.requestId && accounted.has(response.requestId))) return
+        if (response.requestId) accounted.add(response.requestId)
+        const requests = reconciledRequests(response, usage)
+        if (requests) {
+          for (const { request, usage } of requests) {
+            logUsage?.({ ...request, stopReason: response.stopReason }, usage, purpose, request.granularity)
+          }
+        } else {
+          logUsage?.(response, usage, purpose)
+        }
+        const { responseModel } = response
+        stepResponseModel = !stepUsage || responseModel === stepResponseModel ? responseModel : undefined
+        // DSH keeps the final usage sample for the native step.
+        stepUsage = pendingUsage = combinePromptUsage(stepUsage, usage)
+      }
+      const accountCompaction = (response: BackendPromptResponse) => accountUsage(response, 'compaction')
       run = this.router.get(id)
       if (run && (run.number !== host?.turn || run.provider !== request.provider
         || run.model !== request.model || run.effort !== request.reasoningEffort)) {
@@ -570,36 +692,20 @@ export class AcpAdapter extends LlmAdapter {
         }
         active.signal.throwIfAborted()
 
-        const location = { cwd, mcpServers: active.bridge ? [active.bridge.serverSpec] : [], permissions }
-        const open = async (resume: boolean, existing?: BackendSession) => {
-          const session = existing ?? await route.backend.open({
-            ...location,
-            ...(resume && { previousSessionId: previous?.id, previousModel, previousEffort }),
-          }, active.signal)
-          active.session = session
-          active.signal.throwIfAborted()
-          await this.configureSession(session, id, request, active.signal)
-          if (host && this.updateCommands) {
-            await session.observeCommands(commands => {
-              if (!active.signal.aborted && active.session === session && this.matchesActiveRoute(host, active)) {
-                this.updateCommands?.(host.agent, active, commands)
-              }
-            }, active.signal)
-          }
-          return session
-        }
         // Carry command receipts across ACP sessions opened during the same DSH turn.
         for (const id of host?.confirmedCommandIds ?? []) active.deliveredInputs.add(id)
-        let session = await open(Boolean(previous), cached?.session)
+        let session = await this.openSession(route, host, active, request, cwd,
+          previous && { id: previous.id, model: previousModel, effort: previousEffort }, cached?.session)
         let resumed = cached !== undefined || session.resumed
         const configuredWindow = host?.agent.session.requestContext()?.contextWindow
           ?? route.observedWindows.get(request.model)?.size ?? route.backend.cachedContextWindow(request.model)
           ?? route.config.contextWindows[request.model]
-        const recoveryInputs = restart && new Set([...restart.inputIds, ...host.turnInputs])
+        const recoveryInputs = restart && new Set([...restart.inputIds, ...(host.recoveredInputs?.keys() ?? []), ...host.turnInputs])
+        const restartExcluded = restart && new Set([...unknownRestartInputs(restart), ...(host.restartConfirmedIds ?? [])])
         const pending = {
           kind: 'resume' as const, after: previous?.after ?? 0,
           currentInputIds: host?.currentInputs ?? new Set<string>(), inputIds: recoveryInputs ?? host?.inputIds,
-          deliveredInputIds: host && new Set([...active.deliveredInputs, ...host.rejectedInputs, ...(restart?.attemptedInputIds ?? [])]),
+          deliveredInputIds: host && new Set([...active.deliveredInputs, ...host.rejectedInputs, ...(restartExcluded ?? [])]),
           confirmedInputIds: saved?.confirmedInputIds && new Set(saved.confirmedInputIds),
         }
         let prepared
@@ -611,14 +717,18 @@ export class AcpAdapter extends LlmAdapter {
             : undefined
           const sample = session.contextUsage() ?? active.previousUsage
           if (!prepared.explicitCompact && !await this.compactIfNeeded(host, active, sample?.size ?? configuredWindow,
-            sample?.used ?? 0, estimatedInputTokens(prepared.prompt))) {
+            sample?.used ?? 0, estimatedInputTokens(prepared.prompt), accountCompaction)) {
             await session.close()
-            session = await open(false)
+            session = await this.openSession(route, host, active, request, cwd)
             resumed = false
             active.previousUsage = undefined
             active.compacted = false
             active.updates.length = 0
           }
+        }
+        for (const id of host?.restartConfirmedIds ?? []) {
+          active.deliveredInputs.add(id)
+          if (host?.recoveredInputs?.get(id)?.source?.kind === 'acp-command') active.confirmedCommandIds.add(id)
         }
         if (resumed) {
           if (saved?.confirmedInputIds) {
@@ -633,18 +743,14 @@ export class AcpAdapter extends LlmAdapter {
           const currentInputIds = recoveryInputs ?? host?.turnInputs ?? new Set<string>()
           const hasHistory = restart !== undefined || request.messages.some(message => message.role === 'assistant' || isCompactionCheckpoint(message)
             || (message.role === 'user' && message.id && host?.inputIds.has(message.id) && !currentInputIds.has(message.id)))
-          prepared = await this.preparePrompt(host, active, session, request, {
-            kind: hasHistory ? 'handoff' : 'initial', after: 0, currentInputIds, deliveredInputIds: pending.deliveredInputIds,
-          }, capacity)
-          if (capacity !== undefined && estimatedInputTokens(prepared.prompt) > capacity) {
-            throw new LlmError('ACP 当前输入超过目标模型的上下文预算', 'CONTEXT_WINDOW_EXCEEDED')
-          }
+          prepared = await this.prepareFreshPrompt(host, active, session, request,
+            currentInputIds, pending.deliveredInputIds, capacity, hasHistory)
         }
         if (!prepared?.prompt.length) throw new LlmError('ACP 请求没有尚未送达的输入', 'INVALID_REQUEST')
-        await this.recordRestart(host, active, session.id, prepared.inputs)
-        active.signal.throwIfAborted()
-        if (host) active.observeUsage = this.observeUsage(route, host, active, !resumed)
-        active.prompt(request, prepared.inputs, prepared.prompt, permission => this.approve(host, permission, active.signal))
+        if (host) active.observeUsage = this.observeUsage(route, host, active, session, !resumed, cached?.session === session)
+        const compactedUsage = takeUsage()
+        if (compactedUsage) yield compactedUsage
+        await this.sendPrompt(host, active, request, prepared)
       } else {
         const pending = run.waiting
         if (!pending) throw new Error('ACP 回合尚未交付原生工具续步')
@@ -695,17 +801,11 @@ export class AcpAdapter extends LlmAdapter {
         }
 
         run.toolActivity?.finishPrompt()
+        accountUsage(event.response, 'prompt')
         if (host && run.submitted) await this.checkpoint(host, run)
         yield* blocks.end()
-        const usage = turnUsage(event.response.usage)
-        if (usage) {
-          const { responseModel } = event.response
-          stepResponseModel = !stepUsage || responseModel === stepResponseModel ? responseModel : undefined
-          // DSH keeps the last usage sample of a stream. A follow-up prompt in
-          // the same step must include the usage already reported in that step.
-          stepUsage = combinePromptUsage(stepUsage, usage)
-          yield { type: 'usage', usage: stepUsage }
-        }
+        const promptUsage = takeUsage()
+        if (promptUsage) yield promptUsage
         // Keep the original ACP prompt alive while a native tool is returning.
         // Once it completes, deliver messages that DSH admitted during the pause.
         if (event.response.stopReason === 'end_turn' && host && run.session) {
@@ -714,17 +814,32 @@ export class AcpAdapter extends LlmAdapter {
           const sample = session.contextUsage() ?? (!run.compacted ? run.previousUsage : undefined)
           const capacity = sample?.size ?? session.contextWindow() ?? host.agent.session.requestContext()?.contextWindow
             ?? route.config.contextWindows[request.model]
-          const { inputs, prompt, explicitCompact } = await this.preparePrompt(host, run, session, request, {
-            kind: 'resume', after: 0, currentInputIds: host.turnInputs, inputIds: run.remainingInputIds,
-            deliveredInputIds: new Set([...run.deliveredInputs, ...host.rejectedInputs]),
+          const delivered = new Set([...run.deliveredInputs, ...host.rejectedInputs])
+          const currentInputIds = new Set([...host.turnInputs, ...run.remainingInputIds])
+          let prepared = await this.preparePrompt(host, run, session, request, {
+            kind: 'resume', after: 0, currentInputIds, deliveredInputIds: delivered,
+            inputIds: run.remainingInputIds,
           }, capacity)
-          if (prompt.length) {
-            if (!explicitCompact && !await this.compactIfNeeded(host, run, capacity, sample?.used ?? 0, estimatedInputTokens(prompt))) {
-              throw new LlmError('ACP 当前输入超过目标模型的上下文预算', 'CONTEXT_WINDOW_EXCEEDED')
+          if (prepared.prompt.length) {
+            if (!prepared.explicitCompact && !await this.compactIfNeeded(
+              host, run, capacity, sample?.used ?? 0, estimatedInputTokens(prepared.prompt), accountCompaction,
+            )) {
+              await session.close()
+              const cwd = active.binding?.cwd ?? host.agent.session.header.cwd ?? route.config.cwd ?? process.cwd()
+              const fresh = await this.openSession(route, host, active, request, cwd)
+              active.submitted = undefined
+              active.previousUsage = undefined
+              active.compacted = false
+              for (let index = active.updates.length - 1; index >= 0; index--) {
+                if (active.updates[index].sessionUpdate === 'usage_update') active.updates.splice(index, 1)
+              }
+              prepared = await this.prepareFreshPrompt(host, active, fresh, request, currentInputIds, delivered,
+                fresh.contextWindow() ?? capacity, true)
+              active.observeUsage = this.observeUsage(route, host, active, fresh, true)
             }
-            await this.recordRestart(host, active, session.id, inputs)
-            active.signal.throwIfAborted()
-            active.prompt(request, inputs, prompt, permission => this.approve(host, permission, active.signal))
+            const compactedUsage = takeUsage()
+            if (compactedUsage) yield compactedUsage
+            await this.sendPrompt(host, active, request, prepared)
             continue
           }
         }
@@ -753,6 +868,8 @@ export class AcpAdapter extends LlmAdapter {
       run?.toolActivity?.finishPrompt()
       signal.throwIfAborted()
       yield* blocks.end()
+      const usage = takeUsage()
+      if (usage) yield usage
       const failure = error instanceof LlmError
         ? error.failure
         : new LlmError(error instanceof Error ? error.message : String(error), 'UNKNOWN').failure

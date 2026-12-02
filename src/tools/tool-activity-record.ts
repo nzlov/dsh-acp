@@ -6,4 +6,5 @@ export interface DshToolActivityRecord {
   id: string
   turn: number
   activity: BackendToolActivity
+  mirrored?: true
 }

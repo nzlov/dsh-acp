@@ -11,7 +11,7 @@ declare module 'react-dom' {
 }
 
 declare module '@deepseek-ai/dsh-client-ui-primitives' {
-  import type { ComponentPropsWithRef, ComponentType, ReactElement, RefObject } from 'react'
+  import type { ButtonHTMLAttributes, ComponentPropsWithRef, ComponentType, ReactElement, ReactNode, RefObject } from 'react'
 
   export interface IconProps {
     size?: number
@@ -19,6 +19,18 @@ declare module '@deepseek-ai/dsh-client-ui-primitives' {
     'aria-hidden'?: boolean
   }
 
+  export const Button: ComponentType<ButtonHTMLAttributes<HTMLButtonElement> & {
+    variant?: 'primary' | 'ghost' | 'outline' | 'toolbar'
+    size?: 'md' | 'sm'
+    icon?: ReactNode
+  }>
+  export function SegmentedTabs<Value extends string>(props: {
+    items: readonly [{ value: Value; label: ReactNode; id: string; panelId: string }, ...{ value: Value; label: ReactNode; id: string; panelId: string }[]]
+    value: Value
+    onChange(value: Value): void
+    label: string
+    size?: 'md' | 'sm'
+  }): ReactNode
   export const MenuSurface: ComponentType<ComponentPropsWithRef<'div'>>
   export const IconChevronDownOutlineRegular: ComponentType<IconProps>
   export const IconGaugeOutlineRegular: ComponentType<IconProps>

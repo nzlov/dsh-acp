@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { basename } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
@@ -8,10 +9,18 @@ import {
   type ClientConnection, type ContentBlock, type SessionConfigOption, type SessionModeState,
 } from '@agentclientprotocol/sdk'
 import type {
-  AgentBackend, BackendModel, BackendQuota, BackendSession, ModelInspection, PromptRequestSize, SessionLocation, TurnCallbacks,
+  AgentBackend, BackendModel, BackendPromptResponse, BackendQuota, BackendSession,
+  ChildSessionObserver, ModelInspection, PromptRequestSize, SessionLocation, TurnCallbacks,
 } from './backend.js'
+import { readAgyChildHistory } from './agy-child-history.js'
+import { agyPlanOption } from './agy-options.js'
+import { agyHeadlessArgs, openAgyHeadless, promptAgyHeadless } from './agy-prompt.js'
+import type { AgyHeadlessCursor } from './agy-headless.js'
 import { AgyQuotaCache } from './agy-quota.js'
 import { readCodexContextWindows } from './codex-catalog.js'
+import { readCodexChildHistory, type CodexChildHistoryOptions } from './codex-child-history.js'
+import type { BackendChildSessionReference } from './child-session.js'
+import { createCodexRequestUsage, type CodexRequestUsageCollector, type CodexTracedChildSession } from './codex-request-usage.js'
 import { codexResponseModel } from './codex-usage.js'
 import type { AgentConfig } from '../config.js'
 import { acceptsOptionValue, type AcpOption, type OptionValue } from '../options/options.js'
@@ -21,6 +30,7 @@ import {
 } from './permissions.js'
 import { contextUsage, reportedCost, type ReportedCost } from '../usage/tokens.js'
 import { acpToolCompatibility, createAcpToolActivityNormalizer } from './tool-compat.js'
+import type { BackendToolActivity } from '../tools/tool-activity.js'
 
 type SelectOption = Extract<SessionConfigOption, { type: 'select' }>
 
@@ -29,6 +39,14 @@ const cancelled = { outcome: { outcome: 'cancelled' as const } }
 const sessionUpdateGraceMs = 150
 const contextResumeTimeoutMs = 1_000
 const codexMaxPromptTextCharacters = 1_048_576
+
+function codexHistoryOptions(config: AgentConfig, cwd: string, args: readonly string[]): CodexChildHistoryOptions {
+  const env = { ...process.env, ...config.env }
+  const launch = env.CODEX_PATH
+    ? { command: env.CODEX_PATH, args: [] }
+    : { command: config.command, args: [...args, 'cli'] }
+  return { ...launch, cwd, env }
+}
 
 interface SessionState {
   usage?: ReturnType<typeof contextUsage>
@@ -46,47 +64,15 @@ function optionValues(option: SelectOption): BackendModel[] {
 }
 
 function modelOption(option: SessionConfigOption): option is SelectOption {
-  return option.type === 'select' && (option.category === 'model' || option.id === 'model')
+  return option.type === 'select' && (option.category === 'model' || (option.category == null && option.id === 'model'))
 }
 
 function effortOption(option: SessionConfigOption): option is SelectOption {
   return option.type === 'select' && (option.category === 'thought_level'
-    || /^(effort|reasoning[_-]?effort|thinking([_-]?level)?|thought[_-]?level)$/i.test(option.id))
+    || (option.category == null && /^(effort|reasoning[_-]?effort|thinking([_-]?level)?|thought[_-]?level)$/i.test(option.id)))
 }
 
-function planModeOption(option: SessionConfigOption): SelectOption | undefined {
-  if (option.type !== 'select') return undefined
-  if (option.category !== 'mode' && option.id !== 'mode') return undefined
-  return optionValues(option).some(value => value.id === 'plan') ? option : undefined
-}
-
-function hasPermissionChoicesInPlanMode(option: SelectOption): boolean {
-  return optionValues(option).some(value => value.id !== 'default' && value.id !== 'plan')
-}
-
-function extensionOption(option: SessionConfigOption): AcpOption | undefined {
-  if ([modelOption, effortOption].some(matches => matches(option))) return undefined
-  const planMode = planModeOption(option)
-  if (planMode) {
-    const values = optionValues(planMode)
-    const baseline = values.find(value => value.id === 'default')
-    const plan = values.find(value => value.id === 'plan')!
-    return {
-      id: planMode.id,
-      name: planMode.name,
-      ...(planMode.description && { description: planMode.description }),
-      type: 'select',
-      currentValue: planMode.currentValue === 'plan' ? 'plan' : 'default',
-      values: [
-        { id: 'default', name: baseline?.name ?? 'Default', ...(baseline?.description && { description: baseline.description }) },
-        plan,
-      ],
-    }
-  }
-  const category = option.category
-  if (category !== 'model_config' && category !== 'speed' && category !== 'collaboration_mode') {
-    return undefined
-  }
+function extensionOption(option: SessionConfigOption): AcpOption {
   const label = { id: option.id, name: option.name, ...(option.description && { description: option.description }) }
   return option.type === 'boolean'
     ? { ...label, type: 'boolean', currentValue: option.currentValue }
@@ -115,23 +101,32 @@ class StdioPeer {
   readonly connection: ClientConnection
   callbacks?: TurnCallbacks
   commandsChanged?: (commands: readonly AvailableCommand[]) => void
+  usageChanged?: (context: SessionState['usage']) => void
   private sessionId?: string
   private readonly sessions = new Map<string, SessionState>()
   private onSessionUpdate?: () => void
+  private readonly requestNamespace = randomUUID()
   private nextRequestId = 0
   readonly child: ReturnType<typeof spawn>
   readonly exited: Promise<void>
+  beforeTraceClose?: () => Promise<void>
 
-  constructor(config: AgentConfig, cwd: string, args: string[]) {
+  constructor(
+    config: AgentConfig, cwd: string, args: string[],
+    readonly requestUsage?: CodexRequestUsageCollector,
+  ) {
     const child = spawn(config.command, args, {
       cwd,
-      env: { ...process.env, ...config.env },
+      env: requestUsage?.env ?? { ...process.env, ...config.env },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     })
     this.child = child
     this.exited = new Promise(resolve => {
-      child.once('close', () => resolve())
+      child.once('close', () => {
+        void Promise.resolve(this.beforeTraceClose?.()).catch(() => {})
+          .finally(() => this.requestUsage?.close()).finally(resolve).catch(() => {})
+      })
     })
     child.stderr.resume()
     const protocol = client({ name: 'dsh-acp' })
@@ -154,6 +149,7 @@ class StdioPeer {
         if (this.sessionId === sessionId) {
           this.onSessionUpdate?.()
           if (update.sessionUpdate === 'available_commands_update') this.commandsChanged?.(update.availableCommands)
+          if (update.sessionUpdate === 'usage_update') this.usageChanged?.(contextUsage(update))
           this.callbacks?.update(update)
         }
       })
@@ -175,6 +171,10 @@ class StdioPeer {
     // SDK 1.4 allocates one sequential numeric ID per outbound request.
     if (!this.connection.signal.aborted) this.nextRequestId++
     return this.connection.agent.request(method, params)
+  }
+
+  promptRequestId(): string {
+    return `${this.requestNamespace}:${this.nextRequestId}`
   }
 
   promptBytes(sessionId: string, prompt: ContentBlock[]): number {
@@ -235,6 +235,12 @@ class StdioSession implements BackendSession {
   private readonly state: SessionState
   private readonly maxTextCharacters?: number
   private commandsBeforeSelection?: readonly AvailableCommand[]
+  private acpClosed = false
+  private hasPrompted = false
+  private headlessCursor?: AgyHeadlessCursor
+  private headlessAbort?: AbortController
+  private childObserver?: ChildSessionObserver
+  private readonly childReferences = new Map<string, BackendChildSessionReference>()
 
   constructor(
     readonly id: string,
@@ -247,11 +253,94 @@ class StdioSession implements BackendSession {
     readonly agentName?: string,
     private readonly permissions?: HostPermissions,
     private readonly modes?: SessionModeState | null,
+    private readonly resolveDefaultEffort?: (model: string, signal: AbortSignal) => Promise<string | undefined>,
+    private readonly headless?: { cwd: string; args: string[]; startupTimeoutMs: number },
+    private readonly codexHistory?: CodexChildHistoryOptions,
   ) {
     this.state = peer.bindSession(id)
     if (configOptions?.length) this.state.configOptions = configOptions
     this.maxTextCharacters = config.maxPromptTextCharacters
       ?? (agentName === codexAgentName ? codexMaxPromptTextCharacters : undefined)
+  }
+
+  observeChildSessions(observer: ChildSessionObserver): void {
+    if (!this.headless && !this.codexHistory) return
+    this.childObserver = observer
+    for (const reference of observer.known()) {
+      if (!this.childReferences.has(reference.sessionId)) this.childReferences.set(reference.sessionId, reference)
+    }
+    if (this.peer.requestUsage) this.peer.beforeTraceClose = async () => {
+      await this.collectCodexChildren(AbortSignal.timeout(1_000))
+    }
+  }
+
+  async readChildSession(reference: BackendChildSessionReference, signal: AbortSignal) {
+    if (this.codexHistory) return this.peer.requestUsage?.readChild(this.id, reference.sessionId, signal)
+  }
+
+  private childActivity(activity: BackendToolActivity): BackendToolActivity {
+    if (!this.childObserver || !activity.content?.some(item => item.type === 'session')) return activity
+    return { ...activity, content: activity.content.map(item => {
+      if (item.type !== 'session' || item.sessionId === this.id) return item
+      const { type, historyKey: _historyKey, ...partial } = item
+      const reference = { ...this.childReferences.get(item.sessionId), ...partial }
+      this.childReferences.set(item.sessionId, reference)
+      const historyKey = this.childObserver?.observe(reference)
+      return historyKey ? { type, ...reference, historyKey } : item
+    }) }
+  }
+
+  private async collectCodexChildren(signal: AbortSignal): Promise<readonly CodexTracedChildSession[]> {
+    const observer = this.childObserver
+    const history = this.codexHistory
+    if (!observer || !history) return []
+    const data = await this.peer.requestUsage?.readChildren(this.id, signal).catch(() => undefined) ?? []
+    const traced = new Map(data.map(child => [child.sessionId, child]))
+    const references = new Map(this.childReferences)
+    for (const { sessionId } of traced.values()) {
+      if (!references.has(sessionId)) references.set(sessionId, { sessionId })
+    }
+    await Promise.allSettled([...references.values()].map(async reference => {
+      const trace = traced.get(reference.sessionId)
+      const saved = await readCodexChildHistory(history, this.id, reference.sessionId, signal)
+      if (saved) await observer.collect(reference, { ...saved, usages: trace?.usages ?? saved.usages })
+      else if (trace) await observer.collect(reference, trace)
+    }))
+    return data
+  }
+
+  private publishCodexDelegations(
+    children: readonly CodexTracedChildSession[], activities: ReadonlyMap<string, BackendToolActivity>,
+    publish: (activity: BackendToolActivity) => void,
+  ): void {
+    const byChild = new Map<string, BackendToolActivity>()
+    for (const activity of activities.values()) {
+      for (const block of activity.content ?? []) {
+        if (block.type === 'session' && !byChild.has(block.sessionId)) byChild.set(block.sessionId, activity)
+      }
+    }
+    const patches = new Map<string, BackendToolActivity>()
+    for (const { sessionId, delegation } of children) {
+      if (this.childReferences.has(sessionId)) continue
+      const { toolId, rootChildId, status } = delegation
+      const observed = activities.get(toolId) ?? byChild.get(rootChildId)
+      if (!observed && this.childReferences.has(rootChildId)) continue
+      const id = observed?.id ?? toolId
+      const previous = patches.get(id) ?? observed
+      const activity = previous ?? { id, name: 'spawn_agent', kind: 'other', status: status ?? 'completed' }
+      patches.set(id, { ...activity, content: [...(previous?.content ?? []), { type: 'session', sessionId }] })
+    }
+    for (const patch of patches.values()) publish(this.childActivity(patch))
+  }
+
+  private async collectAgyChildren(signal: AbortSignal): Promise<void> {
+    const observer = this.childObserver
+    if (!observer) return
+    const env = { ...process.env, ...this.config.env }
+    await Promise.allSettled([...this.childReferences.values()].map(async reference => {
+      const child = await readAgyChildHistory(reference, env, signal)
+      if (child) await observer.collect(reference, child)
+    }))
   }
 
   private get configOptions(): SessionConfigOption[] {
@@ -305,6 +394,10 @@ class StdioSession implements BackendSession {
     return this.state.cost
   }
 
+  observeUsage(listener: NonNullable<StdioPeer['usageChanged']>): void {
+    this.peer.usageChanged = listener
+  }
+
   private async waitForContextWindow(signal: AbortSignal): Promise<void> {
     await this.peer.waitForUpdate(() => this.contextWindow() !== undefined, signal)
   }
@@ -316,7 +409,7 @@ class StdioSession implements BackendSession {
       await this.waitForContextWindow(signal)
       previousWindow = this.contextWindow()
     }
-    await this.select(model, undefined, signal)
+    await this.selectModel(model, signal)
     await this.waitForContextWindow(signal)
     const window = this.contextWindow()
     if (window !== undefined || previousWindow === undefined || this.capabilities.sessionCapabilities?.resume == null) {
@@ -357,16 +450,11 @@ class StdioSession implements BackendSession {
   }
 
   private extension(option: SessionConfigOption): AcpOption | undefined {
+    if (modelOption(option) || effortOption(option)) return undefined
+    if (this.agentName === codexAgentName && option.id === 'mode') return undefined
     if (Object.values(this.config.permissionOptions ?? {}).some(values => Object.hasOwn(values, option.id))) return undefined
-    return extensionOption(option)
-  }
-
-  private baselinePlanMode(option: SelectOption): string | undefined {
-    const available = optionValues(option).map(entry => entry.id)
-    if (this.permissions && (isAgy(this.config) || hasPermissionChoicesInPlanMode(option))) {
-      return agyPermissionMode(this.permissions, available)
-    }
-    return available.includes('default') ? 'default' : available.find(id => id !== 'plan')
+    const extension = extensionOption(option)
+    return isAgy(this.config) ? (agyPlanOption(option.category, extension) ?? extension) : extension
   }
 
   async applyOptions(values: ReadonlyMap<string, OptionValue>, signal: AbortSignal): Promise<void> {
@@ -376,9 +464,10 @@ class StdioSession implements BackendSession {
       const option = this.configOptions.find(candidate => candidate.id === id)
       const extension = option && this.extension(option)
       if (!option || !extension || !acceptsOptionValue(extension, value)) continue
-      const planMode = planModeOption(option)
-      const target = planMode && value === 'default'
-        ? (this.baselinePlanMode(planMode) ?? value)
+      const plan = isAgy(this.config) && agyPlanOption(option.category, extensionOption(option))
+      const available = plan && option.type === 'select' ? optionValues(option).map(entry => entry.id) : undefined
+      const target = available && value === 'default'
+        ? (agyPermissionMode(this.permissions, available) ?? value)
         : value
       await this.selectOption(option, target, signal)
     }
@@ -391,15 +480,14 @@ class StdioSession implements BackendSession {
     const values = this.config.permissionOptions?.[key]
       ?? (this.agentName === codexAgentName ? { mode: codexPermissionMode(permissions) } : undefined)
     if (!values || Object.keys(values).length === 0) {
-      const planMode = this.configOptions.map(planModeOption).find(Boolean)
-      if (planMode && permissions.sandbox !== 'read-only' && (isAgy(this.config) || hasPermissionChoicesInPlanMode(planMode))) {
-        if (planMode.currentValue !== 'plan') {
+      if (isAgy(this.config) && permissions.sandbox !== 'read-only') {
+        const planMode = this.configOptions.find(option => agyPlanOption(option.category, extensionOption(option)))
+        if (planMode?.type === 'select' && planMode.currentValue !== 'plan') {
           const target = agyPermissionMode(permissions, optionValues(planMode).map(entry => entry.id))
           if (target !== undefined) await this.selectOption(planMode, target, signal)
         }
         return
       }
-      if (isAgy(this.config) && permissions.sandbox !== 'read-only') return
       if (!values && key === 'danger-full-access:never') return
       throw new Error(`ACP 底座 ${this.config.id} 缺少 DSH 权限 ${key} 对应的 permissionOptions 配置`)
     }
@@ -421,18 +509,35 @@ class StdioSession implements BackendSession {
     }
   }
 
-  async select(model: string, effort: string | undefined, signal: AbortSignal): Promise<void> {
+  private async selectModel(model: string, signal: AbortSignal): Promise<void> {
     const selectedModel = this.configOptions.find(modelOption)
     if (selectedModel) {
       await this.selectOption(selectedModel, model, signal)
     } else if (model !== (this.previous?.previousModel ?? defaultModel.id)) {
       throw new Error(`底座没有公布模型 ${model}`)
     }
-    if (effort !== undefined) {
-      const selectedEffort = this.configOptions.find(effortOption)
-      if (selectedEffort) {
-        await this.selectOption(selectedEffort, effort, signal)
-      } else if (model !== this.previous?.previousModel || effort !== this.previous.previousEffort) {
+  }
+
+  async initialEffort(model: string, signal: AbortSignal): Promise<string | undefined> {
+    await this.selectModel(model, signal)
+    await this.peer.waitForUpdate(() => this.configOptions.some(effortOption), signal)
+    return this.configOptions.find(effortOption)?.currentValue
+  }
+
+  async select(model: string, effort: string | undefined, signal: AbortSignal): Promise<void> {
+    await this.selectModel(model, signal)
+    if (effort !== undefined || (this.resumed && this.previous?.previousEffort !== undefined)) {
+      await this.peer.waitForUpdate(() => this.configOptions.some(effortOption), signal)
+    }
+    const selected = this.configOptions.find(effortOption)
+    if (effort === undefined && selected && this.resolveDefaultEffort) {
+      const initial = await this.resolveDefaultEffort(model, signal)
+      if (initial === undefined) throw new Error(`ACP 底座未公布模型 ${model} 的默认推理档位`)
+      // Updates received during discovery can change the resumed option.
+      await this.selectOption(this.configOptions.find(effortOption) ?? selected, initial, signal)
+    } else if (effort !== undefined) {
+      if (selected) await this.selectOption(selected, effort, signal)
+      else if (model !== this.previous?.previousModel || effort !== this.previous.previousEffort) {
         throw new Error(`模型 ${model} 没有公布推理档位`)
       }
     }
@@ -460,7 +565,7 @@ class StdioSession implements BackendSession {
     }
   }
 
-  async compact(signal: AbortSignal): Promise<boolean> {
+  async compact(signal: AbortSignal, onResponse?: (response: BackendPromptResponse) => void): Promise<boolean> {
     signal.throwIfAborted()
     const commands = await this.waitForCommands(signal)
     if (!commands?.some(command => command.name === 'compact' && command.input == null)) return false
@@ -473,6 +578,7 @@ class StdioSession implements BackendSession {
         update: () => {},
         approve: async () => cancelled,
       }, signal)
+      onResponse?.(response)
       compacted = response.stopReason === 'end_turn'
       if (compacted) await this.peer.waitForUpdate(() => this.contextUsage() !== undefined, signal)
       return compacted
@@ -495,9 +601,9 @@ class StdioSession implements BackendSession {
     }
   }
 
-  async prompt(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal) {
+  async prompt(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal): Promise<BackendPromptResponse> {
     signal.throwIfAborted()
-    if (this.peer.callbacks) throw new Error('ACP 会话已在处理输入')
+    if (this.peer.callbacks || this.headlessAbort) throw new Error('ACP 会话已在处理输入')
     if (this.config.maxPromptRequestBytes !== undefined || this.maxTextCharacters !== undefined) {
       const { bytes, maxBytes, textCharacters, maxTextCharacters } = this.promptRequestSize(input)
       if (maxBytes !== undefined && bytes > maxBytes) {
@@ -507,13 +613,31 @@ class StdioSession implements BackendSession {
         throw new Error(`ACP 单次请求文本为 ${textCharacters} 字符，超过底座上限 ${maxTextCharacters} 字符`)
       }
     }
+    if (this.headless) {
+      const response = await this.promptHeadless(input, callbacks, signal)
+      if (response) return response
+    }
+    signal.throwIfAborted()
+    if (this.acpClosed) await this.resumeAgySession(signal)
+    this.hasPrompted = true
+    this.headlessCursor = undefined
     const observeTool = callbacks.toolActivity
-    const normalizeTool = observeTool && createAcpToolActivityNormalizer()
+    const normalizeTool = createAcpToolActivityNormalizer(this.agentName === codexAgentName ? this.id : undefined)
+    const tools = new Map<string, NonNullable<BackendPromptResponse['tools']>[number]>()
+    const codexActivities = new Map<string, BackendToolActivity>()
     this.peer.callbacks = {
       approve: callbacks.approve,
       update: update => {
-        const activity = normalizeTool?.(update)
-        if (activity) observeTool?.(activity)
+        const activity = normalizeTool(update)
+        if (activity) {
+          const { id, name, kind } = activity
+          tools.set(id, {
+            ...tools.get(id), id, ...(name !== undefined && { name }), ...(kind !== undefined && { kind }),
+          })
+          const enriched = this.childActivity(activity)
+          if (this.codexHistory && observeTool) codexActivities.set(id, { ...codexActivities.get(id), ...enriched })
+          observeTool?.(enriched)
+        }
         callbacks.update(update)
       },
     }
@@ -522,19 +646,107 @@ class StdioSession implements BackendSession {
     }
     signal.addEventListener('abort', cancel, { once: true })
     try {
+      const requestId = this.peer.promptRequestId()
+      const trace = this.agentName === codexAgentName ? await this.peer.requestUsage?.begin(this.id, signal) : undefined
       const response = await interruptible(() => this.peer.request('session/prompt', { sessionId: this.id, prompt: input }), signal)
       const responseModel = this.agentName === codexAgentName && response.usage && codexResponseModel(response._meta)
-      return responseModel ? { ...response, responseModel } : response
+      const observedTools = tools.size > 0 ? [...tools.values()] : undefined
+      const requests = response.usage && response.stopReason !== 'cancelled' ? await trace?.read(observedTools, signal) : undefined
+      if (this.agentName === codexAgentName) {
+        const children = await this.collectCodexChildren(AbortSignal.any([signal, AbortSignal.timeout(2_000)]))
+        if (observeTool && !signal.aborted) this.publishCodexDelegations(children, codexActivities, observeTool)
+      }
+      return {
+        ...response, requestId, ...(responseModel && { responseModel }),
+        ...(observedTools && { tools: observedTools }),
+        ...(requests?.length && { requests }),
+      }
     } finally {
       signal.removeEventListener('abort', cancel)
       this.peer.callbacks = undefined
     }
   }
 
-  async close(): Promise<void> {
-    this.peer.commandsChanged = undefined
+  private async promptHeadless(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal): Promise<BackendPromptResponse | undefined> {
+    const headless = this.headless
+    if (!headless || !input.length || !input.every(block => block.type === 'text')) return
+    const text = input.map(block => block.text)
+    if (text.some(block => block.trimStart().startsWith('/'))) return
+    const model = this.configOptions.find(modelOption)?.currentValue
+    const effort = this.configOptions.find(effortOption)?.currentValue
+    const planOption = this.configOptions.find(option => agyPlanOption(option.category, extensionOption(option)))
+    if (this.configOptions.some(option => option !== planOption && !modelOption(option) && !effortOption(option))) return
+    const args = agyHeadlessArgs(headless.args, this.id, model, effort, planOption?.currentValue)
+    if (!args) return
+    const control = this.headlessAbort = new AbortController()
+    const running = AbortSignal.any([signal, control.signal])
+    const startup = AbortSignal.any([running, AbortSignal.timeout(headless.startupTimeoutMs)])
     try {
-      if (this.capabilities.sessionCapabilities?.close != null && !this.peer.connection.signal.aborted) {
+      if (!this.acpClosed) {
+        await interruptible(() => this.peer.request('session/close', { sessionId: this.id }), startup)
+        this.acpClosed = true
+      }
+      const transport = await openAgyHeadless(this.config, headless.cwd, args, this.id, startup)
+      if (!transport) {
+        running.throwIfAborted()
+        return
+      }
+      try {
+        const { response, cursor } = await promptAgyHeadless(
+          transport, text.join('\n\n'), {
+            ...callbacks, toolActivity: activity => callbacks.toolActivity?.(this.childActivity(activity)),
+          }, running, !this.resumed && !this.hasPrompted, this.headlessCursor,
+        )
+        this.headlessCursor = cursor
+        return response
+      } finally {
+        this.hasPrompted = true
+        await transport.close()
+        await this.collectAgyChildren(AbortSignal.timeout(1_000))
+        if (!running.aborted) await this.refreshAgyContext(callbacks, running)
+      }
+    } finally {
+      this.headlessAbort = undefined
+    }
+  }
+
+  private async resumeAgySession(signal: AbortSignal): Promise<void> {
+    const headless = this.headless
+    if (!headless || !this.acpClosed) return
+    const previous = this.configOptions
+    const response = await interruptible(() => this.peer.request('session/resume', {
+      sessionId: this.id, cwd: headless.cwd, mcpServers: [],
+    }), signal)
+    this.acpClosed = false
+    if (response?.configOptions?.length) this.state.configOptions = response.configOptions
+    for (const option of previous) {
+      const current = this.configOptions.find(item => item.id === option.id)
+      if (current) await this.selectOption(current, option.currentValue, signal)
+    }
+  }
+
+  private async refreshAgyContext(callbacks: TurnCallbacks, signal: AbortSignal): Promise<void> {
+    const refresh = AbortSignal.any([signal, AbortSignal.timeout(contextResumeTimeoutMs)])
+    const previous = this.state.usage
+    this.peer.callbacks = { ...callbacks, update: update => {
+      if (update.sessionUpdate === 'usage_update') callbacks.update(update)
+    } }
+    try {
+      await this.resumeAgySession(refresh)
+      await this.peer.waitForUpdate(() => this.state.usage !== previous, refresh)
+    } catch {
+      // A completed Headless prompt remains complete if the ACP context refresh fails.
+    } finally {
+      this.peer.callbacks = undefined
+    }
+  }
+
+  async close(): Promise<void> {
+    this.headlessAbort?.abort()
+    this.peer.commandsChanged = undefined
+    this.peer.usageChanged = undefined
+    try {
+      if (!this.acpClosed && this.capabilities.sessionCapabilities?.close != null && !this.peer.connection.signal.aborted) {
         await interruptible(
           () => this.peer.request('session/close', { sessionId: this.id }), AbortSignal.timeout(500),
         )
@@ -582,9 +794,45 @@ export class StdioBackend implements AgentBackend {
     return this.cachedContextWindow(model)
   }
 
+  private readonly defaultEfforts = new Map<string, { value: string; expires: number }>()
+
+  private async defaultEffort(
+    { cwd, permissions }: SessionLocation, model: string, signal: AbortSignal,
+  ): Promise<string | undefined> {
+    const key = JSON.stringify([cwd, model, permissions])
+    const cached = this.defaultEfforts.get(key)
+    if (cached && cached.expires > Date.now()) return cached.value
+    // ACP publishes the current value, which may have been restored by resume/load.
+    // A fresh session gives the initial value for the same model and launch configuration.
+    const startup = AbortSignal.any([signal, AbortSignal.timeout(this.startupTimeoutMs)])
+    const session = await this.open({ cwd, permissions }, startup)
+    try {
+      const value = await session.initialEffort(model, startup)
+      if (value !== undefined) this.defaultEfforts.set(key, { value, expires: Date.now() + 300_000 })
+      return value
+    } finally {
+      await session.close()
+    }
+  }
+
   async open(location: SessionLocation, signal: AbortSignal): Promise<StdioSession> {
     signal.throwIfAborted()
-    const peer = new StdioPeer(this.config, location.cwd, launchArgs(this.config, location.permissions))
+    const args = launchArgs(this.config, location.permissions)
+    const requestUsage = location.collectRequestUsage && this.isCodexLauncher(args)
+      ? await createCodexRequestUsage({
+        env: { ...process.env, ...this.config.env }, cwd: location.cwd, adapter: { command: this.config.command, args },
+      }) : undefined
+    if (signal.aborted) {
+      await requestUsage?.close()
+      signal.throwIfAborted()
+    }
+    let peer: StdioPeer
+    try {
+      peer = new StdioPeer(this.config, location.cwd, args, requestUsage)
+    } catch (error) {
+      await requestUsage?.close()
+      throw error
+    }
     try {
       const startup = AbortSignal.any([signal, AbortSignal.timeout(this.startupTimeoutMs)])
       const hello = await interruptible(() => peer.request('initialize', {
@@ -595,6 +843,17 @@ export class StdioBackend implements AgentBackend {
       if (hello.protocolVersion !== 1) throw new Error(`底座协议版本 ${hello.protocolVersion} 不受支持`)
       const capabilities = hello.agentCapabilities ?? {}
       const agentName = hello.agentInfo?.name
+      const codexHistory = location.collectRequestUsage && agentName === codexAgentName && this.isCodexLauncher(args)
+        ? codexHistoryOptions(this.config, location.cwd, args) : undefined
+      const permission = location.permissions
+      const headless = location.collectRequestUsage && isAgy(this.config) && agentName === 'Antigravity ACP Server'
+        && !location.mcpServers?.length && capabilities.sessionCapabilities?.close != null
+        && capabilities.sessionCapabilities.resume != null
+        && (!permission || !this.config.permissionOptions?.[permissionKey(permission)])
+        && (permission
+          ? permission.sandbox === 'danger-full-access' && permission.approval === 'never' && !permission.autoReview
+          : args.includes('--dangerously-skip-permissions') || args.includes('--dangerously-skip-permissions=true'))
+        ? { cwd: location.cwd, args, startupTimeoutMs: this.startupTimeoutMs } : undefined
       const workspace = {
         cwd: location.cwd, mcpServers: location.mcpServers ?? [],
         ...(location.permissions && capabilities.sessionCapabilities?.additionalDirectories != null && {
@@ -605,7 +864,8 @@ export class StdioBackend implements AgentBackend {
       const prepare = (
         id: string, resumed: boolean, response?: { configOptions?: SessionConfigOption[] | null; modes?: SessionModeState | null } | void,
       ) => new StdioSession(id, resumed, peer, capabilities, response?.configOptions,
-        resumed ? location : undefined, this.config, agentName, location.permissions, response?.modes)
+        resumed ? location : undefined, this.config, agentName, location.permissions, response?.modes,
+        resumed ? (model, signal) => this.defaultEffort(location, model, signal) : undefined, headless, codexHistory)
       const sessionId = location.previousSessionId
       if (sessionId) {
         const methods: ('session/resume' | 'session/load')[] = []
@@ -632,6 +892,18 @@ export class StdioBackend implements AgentBackend {
       }
       throw error
     }
+  }
+
+  private isCodexLauncher(args: readonly string[]): boolean {
+    const command = basename(this.config.command).toLowerCase()
+    return /^codex-acp(?:\.(?:exe|cmd|js|mjs))?$/.test(command)
+      || /^npx(?:\.cmd)?$/.test(command) && args.some(arg => /^@agentclientprotocol\/codex-acp(?:@[^\s]+)?$/.test(arg))
+  }
+
+  readChildSession(parentId: string, reference: BackendChildSessionReference, cwd: string, signal: AbortSignal) {
+    if (isAgy(this.config)) return readAgyChildHistory(reference, { ...process.env, ...this.config.env }, signal)
+    if (!this.isCodexLauncher(this.config.args)) return Promise.resolve(undefined)
+    return readCodexChildHistory(codexHistoryOptions(this.config, cwd, this.config.args), parentId, reference.sessionId, signal)
   }
 
   async models(signal?: AbortSignal): Promise<BackendModel[]> {

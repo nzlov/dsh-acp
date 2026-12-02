@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -23,6 +23,8 @@ for (const [id, setter] of [
 ]) {
   test(`stock DSH syncs Codex permissions via ${setter} before prompting the same resumed session`, testOptions, async t => {
     const fixture = await boot(t, id)
+    const options = await fixture.options.list(fixture.agent, new AbortController().signal)
+    assert.deepEqual(options?.options, [])
     await assertPermissionTurns(fixture, setter, codexModes)
   })
 }
@@ -181,10 +183,22 @@ async function boot(t, id, permissionOptions) {
   ctx.provide('sessionController', {})
   ctx.provide('permissionPresets', { current: () => autoReview ? 'auto' : 'default' })
 
+  let command = process.execPath
+  let args = ['--input-type=module', '--eval', `await (${mockAcp.toString()})()`, '--', id, wirePath]
+  if (id === 'agy-mode') {
+    command = join(directory, 'agy')
+    await writeFile(command, `#!/usr/bin/env node
+(${mockAcp.toString()})().catch(error => {
+  console.error(error)
+  process.exitCode = 1
+})
+`, { mode: 0o700 })
+    args = ['acp', id, wirePath]
+  }
   await ctx.plugin(ACP, { startupTimeoutMs: 5_000, agents: [{
     id,
-    command: process.execPath,
-    args: ['--input-type=module', '--eval', `await (${mockAcp.toString()})()`, '--', id, wirePath],
+    command,
+    args,
     cwd: directory,
     tools: false,
     ...(permissionOptions && { permissionOptions }),
@@ -225,7 +239,8 @@ async function mockAcp() {
   const { randomUUID } = await import('node:crypto')
   const { appendFileSync, readFileSync } = await import('node:fs')
   const { createInterface } = await import('node:readline')
-  const [variant, wirePath] = process.argv.slice(1)
+  const acpIndex = process.argv[2] === 'acp' ? 3 : 1
+  const [variant, wirePath] = process.argv.slice(acpIndex)
   const legacy = variant === 'permissions-legacy'
   const codex = legacy || variant === 'permissions-v1'
   const agyMode = variant === 'agy-mode'

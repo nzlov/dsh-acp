@@ -139,7 +139,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     const options = first.get('acpOptions')
     const initial = await options.list(handle.agent, signal)
     assert.deepEqual(initial.options.map(option => [option.id, option.currentValue]), [
-      ['fast-mode', false], ['collaboration_mode', 'default'],
+      ['fast-mode', false], ['collaboration_mode', 'default'], ['mode', 'ask'],
     ])
     const route = { provider: codex.provider, model: codex.model }
     await assert.rejects(options.select(handle.agent, { ...route, id: 'fast-mode', value: 'invalid' }, signal),
@@ -262,7 +262,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assertContext(restarted, restoredLateSession, 160_000, 40_000)
     assert.deepEqual(reportedCost(restarted, restoredLateSession), { cost: finalCost })
     restoredLate.agent.model.select(native)
-    assert.equal(restarted.sessionProjections.snapshot(restoredLateSession, ['contextPressure']).values.contextPressure.pressureTokens, undefined)
+    assert.deepEqual(restarted.sessionProjections.snapshot(restoredLateSession, ['contextPressure']).values.contextPressure, {})
     assert.equal(reportedCost(restarted, restoredLateSession).cost, undefined)
     await run(restoredLate.agent, 'switch to a native provider')
     const { contextPressure } = restarted.sessionProjections.snapshot(restoredLateSession, ['contextPressure']).values
@@ -274,7 +274,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assert.equal(restored.agent.session.id, sessionId)
     assert.equal(restored.agent.session.snapshotEvents().filter(event => event.type === 'tool/result').length, 1)
     const restoredOptions = await restarted.get('acpOptions').list(restored.agent, signal)
-    assert.deepEqual(restoredOptions.options.map(option => option.currentValue), [true, 'plan'])
+    assert.deepEqual(restoredOptions.options.map(option => option.currentValue), [true, 'plan', 'ask'])
     await run(restored.agent, 'continue after restart')
     assertContext(restarted, restored.agent.session, 500_000, 157_000)
     const wire = await readRequests()
@@ -708,6 +708,7 @@ async function createCompactFixture(t, { persist = false, usageOnlyOnFill = fals
   const { createUserMessage } = await stock('dsh-llm')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-compact-'))
   const ctx = new Context()
+  ctx.provide('profileContext', { installAnchor: hostLocation })
   t.after(async () => {
     await ctx.fiber.dispose()
     await rm(directory, { force: true, recursive: true })
@@ -766,6 +767,10 @@ test('stock DSH compacts ACP context before sending the next input and enforces 
   const replies = events.filter(event => event.type === 'assistant/message').map(event => event.data.message)
   assert.equal(replies.length, 3)
   assert.ok(replies.every(message => message.content.some(block => block.text === 'Compact fixture reply')))
+  const billed = events.filter(event => event.type === 'assistant/message' && event.data.usage).map(event => event.data.usage)
+  assert.deepEqual(billed, [{ inputTokens: 7, outputTokens: 3, totalTokens: 10 }])
+  const compactions = events.filter(event => event.type === 'plugin:dsh-acp/request-usage' && event.data.purpose === 'compaction')
+  assert.deepEqual(compactions.map(event => event.data.usage), billed)
   const prompts = await readPrompts()
   assert.equal(prompts[0].promptText.at(-1), fill)
   assert.equal(new Set(prompts.map(event => event.sessionId)).size, 1)
@@ -935,6 +940,7 @@ test('stock DSH reuses a load-only ACP tool bridge and cold-loads after the ACP 
   const { defineTool } = await stock('dsh-tools')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-load-only-'))
   const ctx = new Context()
+  ctx.provide('profileContext', { installAnchor: hostLocation })
   t.after(async () => {
     await ctx.fiber.dispose()
     await rm(directory, { force: true, recursive: true })
@@ -950,6 +956,8 @@ test('stock DSH reuses a load-only ACP tool bridge and cold-loads after the ACP 
   await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
   await install('dsh-storage-json', { root: join(directory, 'storages') })
   await install('dsh-storage-domain', { backend: 'json' })
+  const meter = await import('../../lib/token-meter.js')
+  await ctx.plugin(meter, { hostPackage: hostLocation }).await()
   await ctx.plugin(ACP, { agents: [
     { id: 'load-only', command: process.execPath, args: [fixture, 'load-only', directory], cwd: directory },
   ] }).await()
@@ -1036,6 +1044,20 @@ test('stock DSH reuses a load-only ACP tool bridge and cold-loads after the ACP 
   ])
   assert.notEqual(reopened[0].pid, recovered[0].pid)
   assert.equal(reopened[1].pid, reopened[0].pid)
+  const readUsage = () => ctx.sessionProjections.snapshot(
+    restored.agent.session, ['contextPressure', 'acpReportedCost'],
+  ).values
+  await run(restored.agent, message('Report usage after the DSH turn.'))
+  assert.equal(restored.agent.status, 'idle')
+  assert.equal(readUsage().contextPressure.pressureTokens, 10)
+  assert.deepEqual(readUsage().acpReportedCost.cost, { amount: 0.01, currency: 'credits' })
+  await writeFile(join(directory, 'report-late-usage'), '')
+  await t.waitFor(() => {
+    const { contextPressure, acpReportedCost } = readUsage()
+    assert.equal(contextPressure.contextWindow, 110_000)
+    assert.equal(contextPressure.pressureTokens, 992)
+    assert.deepEqual(acpReportedCost.cost, { amount: 0.09, currency: 'credits' })
+  }, { timeout: 5_000 })
   await restored.dispose()
   unregister()
 })

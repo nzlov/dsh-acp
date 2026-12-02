@@ -4,9 +4,12 @@ import { installAcpCommands } from './dsh/commands.js'
 import { AcpOptionsController } from './dsh/options-controller.js'
 import { optionRemote } from './dsh/options-remote.js'
 import { AcpQuotaController } from './dsh/quota-controller.js'
+import { AcpChildSessionController } from './dsh/child-session-controller.js'
+import { childSessionRemote } from './dsh/child-session-remote.js'
 import { openOptionStore } from './options/option-store.js'
 import { installReasoningMemory } from './options/reasoning-memory.js'
 import { AcpAdapter } from './session/adapter.js'
+import { openChildSessionStore } from './session/child-sessions.js'
 import { openContinuationStore } from './session/continuation-store.js'
 import { openRestartRecovery, type RestartRecovery } from './session/restart-recovery.js'
 import { acpCostProjection } from './usage/live-usage.js'
@@ -73,8 +76,26 @@ export function apply(ctx: Context, config: Config): void {
       })
     })
   })
+  ctx.inject(['storageDomain'], async scope => {
+    const store = await openChildSessionStore(scope)
+    scope.effect(() => {
+      adapter.childSessionStore = store
+      return () => { adapter.childSessionStore = undefined }
+    }, 'dsh-acp: persist ACP child sessions')
+    scope.inject(['typert', 'sessionController'], remoteScope => {
+      remoteScope.plugin(AcpChildSessionController, {
+        store, backendFor: provider => adapter.routes.get(provider)?.backend,
+        activeSession: (hostId, provider, sessionId) => adapter.router.backendSession(hostId, provider, sessionId),
+      })
+    })
+  })
   ctx.inject(['typert', 'sessionController'], remoteScope => {
-    remoteScope.typert.remotes.register(optionRemote)
+    const manifest = {
+      package: 'dsh-acp', face: 'host' as const, schemas: [], model: { services: [], events: [], objects: [] },
+      invocations: [...optionRemote.descriptors, ...childSessionRemote.descriptors],
+    }
+    const registry = remoteScope.typert as typeof remoteScope.typert & { register(contribution: typeof manifest): void }
+    registry.register(manifest)
     remoteScope.plugin(AcpQuotaController, {
       quotaFor: provider => adapter.routes.get(provider)?.backend.quota,
     })

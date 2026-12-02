@@ -1,19 +1,40 @@
 import assert from 'node:assert/strict'
-import { join, resolve, sep } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve, sep } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
-test('a NodeNext consumer can use the published client declaration', () => {
+test('a NodeNext consumer can use the packed client declaration with declared dependencies', t => {
   const packageDirectory = fileURLToPath(new URL('../../', import.meta.url))
-  const declarations = join(packageDirectory, 'lib')
-  const sourceDirectory = join(packageDirectory, 'src')
-  const consumer = fileURLToPath(new URL('./client-consumer.mts', import.meta.url))
-  const consumerSource = `
+  const sandbox = mkdtempSync(join(tmpdir(), 'dsh-acp-client-consumer-'))
+  t.after(() => rmSync(sandbox, { force: true, recursive: true }))
+  execFileSync('npm', [
+    'pack', '--offline', '--ignore-scripts', '--silent', '--pack-destination', sandbox,
+  ], { cwd: packageDirectory })
+  const archive = readdirSync(sandbox).find(file => file.endsWith('.tgz'))
+  assert.ok(archive)
+  execFileSync('tar', ['-xzf', join(sandbox, archive), '-C', sandbox])
+  const modules = join(sandbox, 'node_modules')
+  mkdirSync(modules)
+  const installed = join(modules, 'dsh-acp')
+  renameSync(join(sandbox, 'package'), installed)
+  const manifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'))
+  for (const name of Object.keys({ ...manifest.dependencies, ...manifest.peerDependencies })) {
+    const link = join(modules, name)
+    mkdirSync(dirname(link), { recursive: true })
+    symlinkSync(join(packageDirectory, 'node_modules', name), link, 'junction')
+  }
+
+  const consumer = join(sandbox, 'consumer.mts')
+  writeFileSync(consumer, `
+    import type { Context } from '@deepseek-ai/cordis'
     import { apply } from 'dsh-acp/client'
-    declare const ctx: Parameters<typeof apply>[0]
+    declare const ctx: Context
     const ready: Promise<void> = apply(ctx)
-  `
+  `)
   const options = {
     module: ts.ModuleKind.NodeNext,
     moduleResolution: ts.ModuleResolutionKind.NodeNext,
@@ -23,18 +44,14 @@ test('a NodeNext consumer can use the published client declaration', () => {
     types: [],
   }
   const host = ts.createCompilerHost(options)
-  const { readFile } = host
-  // The virtual consumer is the program's only root. Package exports resolve from the worktree.
-  host.readFile = fileName => resolve(fileName) === consumer ? consumerSource : readFile(fileName)
   const program = ts.createProgram([consumer], options, host)
-
   // Installed peers can have their own declaration errors.
   const diagnostics = ts.getPreEmitDiagnostics(program).filter(({ file }) => {
     if (!file) return true
     const fileName = resolve(file.fileName)
-    return fileName === consumer || fileName.startsWith(declarations + sep)
+    return fileName === consumer || fileName.startsWith(installed + sep)
   })
   assert.equal(ts.formatDiagnostics(diagnostics, host), '')
-  assert.ok(program.getSourceFile(join(declarations, 'client.d.ts'))?.isDeclarationFile)
-  assert.ok(program.getSourceFiles().every(file => !resolve(file.fileName).startsWith(sourceDirectory + sep)))
+  assert.ok(program.getSourceFile(join(installed, 'lib/client.d.ts'))?.isDeclarationFile)
+  assert.ok(program.getSourceFiles().every(file => !resolve(file.fileName).startsWith(join(packageDirectory, 'src') + sep)))
 })

@@ -9,7 +9,9 @@ import { useCallback, useEffect, useId, useRef, useState, type ComponentType } f
 import { createPortal } from 'react-dom'
 import type { ReportedCost } from '../usage/tokens.js'
 import type { AcpOption, OptionChange, OptionValue, OptionView } from '../options/options.js'
+import { childSessionRemote } from '../dsh/child-session-remote.js'
 import { optionRemote } from '../dsh/options-remote.js'
+import { registerChildSessions } from './child-sessions.js'
 import { liveToolActivityDefinition, replayToolActivityDefinition, replayToolEvidenceDefinition } from './tool-activity-client.js'
 import type { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {
@@ -141,8 +143,11 @@ interface ClientContext extends Context {
 
 export const inject = ['slots', 'locale', 'remote']
 
-export async function apply(ctx: ClientContext): Promise<void> {
-  const dispose = await ctx.remote.$mount(optionRemote)
+export async function apply(context: Context): Promise<void> {
+  const ctx = context as ClientContext
+  const dispose = await ctx.remote.$mount({
+    package: optionRemote.package, descriptors: [...optionRemote.descriptors, ...childSessionRemote.descriptors],
+  })
   ctx.effect(() => dispose, 'dsh-acp: browser remote')
   ctx.effect(() => ctx.locale.register(namespace, { en, zh }), 'dsh-acp: options labels')
   ctx.effect(() => {
@@ -159,6 +164,7 @@ export async function apply(ctx: ClientContext): Promise<void> {
   })
   ctx.inject(['remote.acpOptions'], scope => registerOptions(scope as ClientContext))
   ctx.inject(['remote.acpQuota'], scope => registerQuota(scope as ClientContext))
+  ctx.inject(['sidebarRight', 'sidebarRightTabs', 'remote.acpChildSession'], registerChildSessions)
   ctx.slots.inject(costSlot, () => ctx.slots.register({
     name: costSlot, id: 'dsh-acp-reported-cost', locale: namespace, order: 10,
   }, ReportedCostSlot))
@@ -225,7 +231,11 @@ function QuotaSlot({ sessionId, useProjection, useAccess, useSession, t, get }: 
 
 export function choiceName(optionId: string, { id, name }: { id: string; name: string }, t: Translator): string {
   if (optionId === 'fast-mode' && (id === 'on' || id === 'off')) return t(id === 'on' ? 'fast' : 'normal')
-  return (optionId === 'collaboration_mode' || optionId === 'mode') && (id === 'default' || id === 'plan') ? t(id) : name
+  if (optionId === 'collaboration_mode' || optionId === 'mode') {
+    if (id === 'default' && name === 'Default') return t('default')
+    if (id === 'plan' && name === 'Plan') return t('plan')
+  }
+  return name
 }
 
 export function currentOptionName(option: AcpOption, t: Translator): string {

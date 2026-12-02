@@ -276,6 +276,21 @@ async function request(method, params) {
         await saveSession(compactUsed)
         if (!usageOnlyOnFill || fillsContext) reportContext(compactUsed, compactWindow)
         chunk('agent_message_chunk', isCompaction ? 'Fixture compacted the session' : 'Compact fixture reply')
+        return {
+          stopReason: 'end_turn',
+          ...(isCompaction && { usage: { inputTokens: 7, outputTokens: 3, totalTokens: 10 } }),
+        }
+      }
+      if (loadOnly && promptText.at(-1) === 'Report usage after the DSH turn.') {
+        reportContext(10, 100_000, { amount: 0.01, currency: 'credits' })
+        void (async () => {
+          for await (const event of watch(state, { signal: AbortSignal.timeout(5_000) })) {
+            if (event.filename !== 'report-late-usage') continue
+            reportContext(992, 110_000, { amount: 0.09, currency: 'credits' })
+            return
+          }
+        })().catch(() => {})
+        chunk('agent_message_chunk', 'The ACP connection remains open.')
         return { stopReason: 'end_turn' }
       }
       const tool = loadOnly && /^Use native tool (fixture_\w+) to echo (.+)$/.exec(promptText.at(-1))

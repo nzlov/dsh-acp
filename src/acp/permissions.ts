@@ -48,8 +48,8 @@ export function codexPermissionMode({ sandbox, approval, autoReview }: HostPermi
   return 'workspace-write'
 }
 
-export function agyPermissionMode({ autoReview }: HostPermissions, available: readonly string[]): string | undefined {
-  if (autoReview && available.includes('auto')) return 'auto'
+export function agyPermissionMode(permissions: HostPermissions | undefined, available: readonly string[]): string | undefined {
+  if (permissions?.autoReview && available.includes('auto')) return 'auto'
   if (available.includes('default')) return 'default'
   return available.find(value => value !== 'plan')
 }

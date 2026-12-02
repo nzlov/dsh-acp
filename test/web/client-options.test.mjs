@@ -79,7 +79,7 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
       },
     },
     effect(fn) { fn() },
-    inject(_deps, callback) { callback(ctx) },
+    inject(deps, callback) { if (!deps.includes('sidebarRight')) callback(ctx) },
   }
   await client.apply(ctx)
   const zh = key => dictionaries.zh[key]
@@ -102,6 +102,7 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
   assert.equal(client.choiceName('mode', { id: 'default', name: 'Default' }, zh), '默认')
   assert.equal(client.choiceName('mode', { id: 'plan', name: 'Plan' }, zh), '计划')
   assert.equal(client.choiceName('mode', { id: 'custom', name: 'Custom' }, zh), 'Custom')
+  assert.equal(client.choiceName('mode', { id: 'plan', name: 'Plan the work' }, zh), 'Plan the work')
 
   const codexMode = {
     id: 'collaboration_mode',

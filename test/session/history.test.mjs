@@ -202,6 +202,40 @@ test('handoff keeps older constraints and open work through longer, newer histor
   assert.deepEqual(input, current.content)
 })
 
+test('handoff quotes exact restrictions embedded in an unbroken long user paragraph', async () => {
+  const restriction = '禁止发布到生产，审批仍然未决。'
+  const declined = 'Do not switch storage backends.'
+  const input = user('current', 'Continue the offline checks.\nKeep the current output format.')
+  const request = {
+    sessionId: 'session-fixture', provider: 'acp-agy', model: 'model',
+    messages: [user('old', '旧工作记录'.repeat(800) + restriction + 'More details '.repeat(410) + declined), input],
+  }
+  const [handoff, ...current] = await buildContinuationPrompt(request, {
+    kind: 'handoff', after: 0, currentInputIds: new Set([input.id]),
+    fits: prompt => prompt.reduce((length, block) => length + block.text.length, 0) < 1_000,
+  }, false, () => assert.fail('no image expected'), AbortSignal.timeout(100))
+  assert.ok(handoff.text.includes(restriction))
+  assert.ok(handoff.text.includes(declined))
+  assert.ok(handoff.text.includes(request.sessionId))
+  assert.deepEqual(current, input.content)
+})
+
+test('an unknown restart delivery keeps long input and attachment references without replaying their messages', async () => {
+  const original = user('original-message', '原任务很长'.repeat(1_024))
+  const notice = { ...user('notice-message', 'The child verified the change.'), source: { kind: 'subagent-settled' } }
+  notice.content.push({ type: 'file', attachment: { name: 'report.txt', attachmentId: 'attachment-report' } })
+  const wake = user('wake', 'DSH restart recovery', 'acp-recovery')
+  const request = { sessionId: 'restarted-session', provider: 'acp-agy', model: 'model', messages: [original, notice, wake] }
+  const [references, ...input] = await buildContinuationPrompt(request, {
+    kind: 'resume', after: 0, currentInputIds: new Set([wake.id]), inputIds: new Set([wake.id]),
+    restartInputIds: new Set([original.id, notice.id]),
+  }, false, () => assert.fail('no image expected'), AbortSignal.timeout(100))
+  assert.match(references.text, /restarted-session[\s\S]*original-message[\s\S]*notice-message[\s\S]*attachment-report/u)
+  assert.ok(references.text.includes(notice.content[0].text))
+  assert.ok(!references.text.includes(original.content[0].text))
+  assert.deepEqual(input, wake.content)
+})
+
 test('handoff uses the native and PTC delegation receipts and original tool attachments', async () => {
   const tool = (callId, value, isError = false) => ({
     id: `result-${callId}`, role: 'tool', toolCallId: callId, source: { kind: 'tool', callId }, content: text(value), isError,
@@ -240,6 +274,23 @@ test('handoff uses the native and PTC delegation receipts and original tool atta
   assert.ok(handoff.text.includes(`产物 ${report.name} (${report.attachmentId})`))
   assert.doesNotMatch(handoff.text, /shadowed|failed-child|failed-ptc-child|started subagent|private delegation body|raw program output|verbatim read-only copy/)
   assert.deepEqual(input, childResult.content)
+})
+
+test('handoff keeps the order of tool SDK declarations in the current DSH guide', async () => {
+  const sdk = [
+    'interface DshTools {',
+    ...Array.from({ length: 24 }, (_, index) => `  fixture${index}(request: FixtureRequest): Promise<FixtureResult>`),
+    '  subagent(request: DelegationRequest): Promise<DelegationResult>',
+    '}',
+  ].join('\n')
+  const input = user('current', 'Check the delegated result.')
+  const [handoff, ...blocks] = await buildContinuationPrompt({
+    sessionId: 'session-fixture', provider: 'acp-codex', model: 'model', system: sdk, messages: [input],
+  }, {
+    kind: 'handoff', after: 0, currentInputIds: new Set([input.id]),
+  }, false, () => assert.fail('no image expected'), AbortSignal.timeout(100))
+  assert.ok(handoff.text.endsWith('当前 DSH 指引\n' + sdk))
+  assert.deepEqual(blocks, input.content)
 })
 
 test('native continuation sends each unconfirmed input once, including current attachments', async () => {

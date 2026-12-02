@@ -7,6 +7,7 @@ import type { HostPermissions } from './permissions.js'
 import type { QuotaView } from '../usage/quota.js'
 import type { ReportedCost } from '../usage/tokens.js'
 import type { BackendToolActivity, BackendToolCompatibility } from '../tools/tool-activity.js'
+import type { BackendChildSessionData, BackendChildSessionReference } from './child-session.js'
 
 export interface BackendModel {
   id: string
@@ -30,6 +31,7 @@ export interface SessionLocation {
   previousEffort?: string
   mcpServers?: McpServer[]
   permissions?: HostPermissions
+  collectRequestUsage?: boolean
 }
 
 export interface PromptRequestSize {
@@ -45,8 +47,27 @@ export interface TurnCallbacks {
   approve(request: RequestPermissionRequest): Promise<RequestPermissionResponse>
 }
 
-export interface BackendPromptResponse extends PromptResponse {
+export interface ChildSessionObserver {
+  observe(reference: BackendChildSessionReference): string | undefined
+  collect(reference: BackendChildSessionReference, data: BackendChildSessionData): Promise<void>
+  known(): readonly BackendChildSessionReference[]
+}
+
+type UsageTools = ReadonlyArray<Pick<BackendToolActivity, 'id' | 'name' | 'kind'>>
+
+export interface BackendRequestUsage {
+  requestId: string
+  usage: NonNullable<PromptResponse['usage']>
+  granularity: 'request' | 'step'
   responseModel?: string
+  tools?: UsageTools
+}
+
+export interface BackendPromptResponse extends PromptResponse {
+  requestId?: string
+  responseModel?: string
+  tools?: UsageTools
+  requests?: readonly BackendRequestUsage[]
 }
 
 export interface BackendSession {
@@ -62,12 +83,15 @@ export interface BackendSession {
   contextWindow(): number | undefined
   contextUsage(): { used: number; size: number } | undefined
   reportedSessionCost(): ReportedCost | undefined
+  observeUsage?(listener: (context: ReturnType<BackendSession['contextUsage']>) => void): void
+  observeChildSessions?(observer: ChildSessionObserver): void
+  readChildSession?(reference: BackendChildSessionReference, signal: AbortSignal): Promise<BackendChildSessionData | undefined>
   select(model: string, effort: string | undefined, signal: AbortSignal): Promise<void>
   efforts(): BackendModel[]
   options(): AcpOption[]
   applyOptions(values: ReadonlyMap<string, OptionValue>, signal: AbortSignal): Promise<void>
   syncPermissions(signal: AbortSignal): Promise<void>
-  compact(signal: AbortSignal): Promise<boolean>
+  compact(signal: AbortSignal, onResponse?: (response: BackendPromptResponse) => void): Promise<boolean>
   promptRequestSize(input: ContentBlock[]): PromptRequestSize
   prompt(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal): Promise<BackendPromptResponse>
   close(): Promise<void>
@@ -81,6 +105,7 @@ export interface AgentBackend {
   models(signal?: AbortSignal): Promise<BackendModel[]>
   inspect(model: string, signal?: AbortSignal, cwd?: string): Promise<ModelInspection>
   open(location: SessionLocation, signal: AbortSignal): Promise<BackendSession>
+  readChildSession?(parentId: string, reference: BackendChildSessionReference, cwd: string, signal: AbortSignal): Promise<BackendChildSessionData | undefined>
 }
 
 export interface BackendQuota {

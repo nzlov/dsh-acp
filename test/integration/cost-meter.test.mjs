@@ -126,6 +126,14 @@ test('DSH cost details account for each reported ACP turn once', {
     const reviewReply = reviewEvents.find(event => event.type === 'assistant/message')
     assert.equal(reviewReply?.data.message.source.replayState.response.responseModel, 'resolved-codex-model')
     assert.equal(reviewReply?.data.usage.totalTokens, 270)
+    const requests = reviewEvents.filter(event => event.type === 'plugin:dsh-acp/request-usage').map(event => event.data)
+    assert.equal(new Set(requests.map(({ requestId }) => requestId)).size, 2)
+    assert.deepEqual(requests.map(({ granularity }) => granularity), ['prompt', 'prompt'])
+    assert.deepEqual(requests.map(({ usage, responseModel, tools }) => [usage.totalTokens, responseModel, tools]), [
+      [160, 'resolved-codex-model', [{ id: 'review-operation', kind: 'read' }]],
+      [110, 'resolved-codex-model', [{ id: 'review-operation', kind: 'edit' }]],
+    ])
+    assert.equal(requests.reduce((total, request) => total + request.usage.totalTokens, 0), reviewReply.data.usage.totalTokens)
     const reviewBilling = await meter.getSessionBilling({ sessionId: reviewSession.id, displayCurrency: 'USD' })
     assert.equal(reviewBilling.totalCalls, 1)
     assert.equal(reviewBilling.calls[0].model, 'resolved-codex-model')
@@ -133,12 +141,18 @@ test('DSH cost details account for each reported ACP turn once', {
       input: 40, output: 70, cacheRead: 150, cacheWrite: 10, reasoning: 10,
     })
     assert.ok(Math.abs(reviewBilling.cost - 0.00052) < 1e-10, `Unexpected cost: ${reviewBilling.cost}`)
+    const trajectory = await meter.getSessionTrajectory({ sessionId: reviewSession.id, displayCurrency: 'USD' })
+    assert.deepEqual(trajectory.steps.map(({ operationKey, tools, calls }) => [operationKey, tools, calls]), [
+      ['model', [], 1],
+    ])
+    await ctx.sessions.flush(reviewSession)
     await batched.dispose()
 
     const other = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: noUsage })
     await prompt(other.agent, 'context usage and cumulative cost only')
     assert.equal((await meter.getSessionBilling({ sessionId: other.agent.session.id })).totalCalls, 0)
     const events = other.agent.session.snapshotEvents()
+    assert.ok(!events.some(event => event.type === 'plugin:dsh-acp/request-usage'))
     const initialUsage = events.find(event => event.type === 'request/context' && event.data.acpUsage?.newSession)
     const firstReply = events.find(event => event.type === 'assistant/message')
     assert.ok(initialUsage && firstReply && initialUsage.seq < firstReply.seq)
@@ -158,6 +172,10 @@ test('DSH cost details account for each reported ACP turn once', {
     const restored = await ctx.agents.resume({ resumeSessionId: sessionId })
     await assertDetails(restarted, 2)
     await restored.dispose()
+    const restoredReview = await ctx.agents.resume({ resumeSessionId: reviewSession.id })
+    assert.deepEqual(restoredReview.agent.session.snapshotEvents()
+      .filter(event => event.type === 'plugin:dsh-acp/request-usage').map(event => event.data), requests)
+    await restoredReview.dispose()
   } finally {
     try {
       if (ctx) await ctx.fiber.dispose()

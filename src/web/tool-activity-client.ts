@@ -3,12 +3,14 @@ import type {
   ConversationViewNode, SessionEventLike, ToolCallBlock,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
+import { childHistoryKeySchema } from '../acp/child-session.js'
 import { acpToolCompatibility, collectAcpToolActivities } from '../acp/tool-compat.js'
 import { toolActivityRecord } from '../tools/tool-activity-record.js'
 import type { BackendToolActivity } from '../tools/tool-activity.js'
 
 const unresolved = { kind: 'unresolved' } as const
 const replayEvidenceKind = 'dsh-acp-tool-replay-evidence'
+export const childSessionToolName = 'dsh-acp-child-session'
 
 interface EventStamp {
   seq: number
@@ -20,10 +22,28 @@ interface LiveActivity {
   turn: number
   first: EventStamp
   latest: EventStamp
+  mirrored: boolean
 }
 
 type TextBlock = { type: 'text'; text: string }
 type DiffBlock = Extract<NonNullable<BackendToolActivity['content']>[number], { type: 'diff' }>
+
+export interface ChildSessionLink {
+  key: string
+  label: string
+}
+
+function childSessionLinks(activity: BackendToolActivity): ChildSessionLink[] {
+  const links = new Map<string, ChildSessionLink>()
+  for (const block of activity.content ?? []) {
+    if (block.type !== 'session' || !text(block.sessionId)) continue
+    const key = childHistoryKeySchema.safeParse(block.historyKey).data
+    if (!key) continue
+    const label = [text(block.name) ?? block.sessionId, text(block.role)].filter(Boolean).join(' · ')
+    links.set(key, { key, label })
+  }
+  return [...links.values()]
+}
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
@@ -43,7 +63,7 @@ function recordedActivity(event: SessionEventLike) {
   const turn = data?.turn
   const activity = object(data?.activity)
   if (!id || typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn < 0 || !activity || !text(activity.id)) return
-  return { id, turn, activity: activity as Record<string, unknown> & BackendToolActivity }
+  return { id, turn, activity: activity as Record<string, unknown> & BackendToolActivity, mirrored: data?.mirrored === true }
 }
 
 function replayUpdates(event: SessionEventLike): readonly unknown[] | undefined {
@@ -82,7 +102,15 @@ function exitMarker(details: BackendToolActivity['outputDetails']): string | und
 }
 
 function outputOf(activity: BackendToolActivity, diffs: readonly DiffBlock[], interrupted: boolean, command: boolean): string {
-  const parts = new Set(activity.content?.flatMap(block => block.type === 'text' ? [block.text] : []))
+  const parts = new Set(activity.content?.flatMap(block => {
+    if (block.type === 'text') return [block.text]
+    if (block.type === 'session') {
+      const label = [block.name, block.role, block.sessionId, block.status].map(text).filter(Boolean).join(' · ')
+      const locations = Array.isArray(block.workspaceUris) ? block.workspaceUris : []
+      return [label, ...[block.logUri, ...locations].flatMap(location => text(location) ?? [])]
+    }
+    return []
+  }))
   if (activity.locations?.length) {
     parts.add(activity.locations.map(({ path, line }) => line === undefined ? path : `${path}:${line}`).join('\n'))
   }
@@ -118,7 +146,7 @@ function toolName(activity: BackendToolActivity, terminalCard: boolean, diffs: r
 
 function projectActivity(
   activity: BackendToolActivity, callId: string, turn: number, step: number,
-  first: EventStamp, latest: EventStamp, boundary?: EventStamp,
+  first: EventStamp, latest: EventStamp, boundary?: EventStamp, links: readonly ChildSessionLink[] = [],
 ): ToolCallBlock {
   const done = activity.status === 'completed' || activity.status === 'failed'
   const interrupted = !done && boundary !== undefined
@@ -129,7 +157,8 @@ function projectActivity(
   const location = activity.locations?.[0]
   const path = location?.path ?? diffs[0]?.path ?? activity.inputDetails?.filePath
   const outputMarker = command && done ? exitMarker(activity.outputDetails) : undefined
-  const name = toolName(activity, command !== undefined && !interrupted && (!done || outputMarker !== undefined), diffs)
+  const nativeName = toolName(activity, command !== undefined && !interrupted && (!done || outputMarker !== undefined), diffs)
+  const name = (done || interrupted) && links.length ? childSessionToolName : nativeName
   const workdir = command === undefined ? undefined : activity.inputDetails?.workingDirectory
   const argsObject = {
     ...(label === undefined ? {} : { description: label }),
@@ -157,6 +186,7 @@ function projectActivity(
     content, isError: activity.status === 'failed' || interrupted,
     ...(interrupted ? { error: { name: 'Interrupted', code: 'interrupted' } } : {}),
     meta: {
+      ...(links.length ? { childSessions: links } : {}),
       ...(path === undefined ? {} : { path }),
       ...(diffs.length ? { diffs: diffs.map(({ path, oldText, newText }) => ({ path, oldText: oldText ?? null, newText })) } : {}),
     },
@@ -182,7 +212,7 @@ export const liveToolActivityDefinition: ConversationNodeDefinitionInput<LiveAct
     const record = recordedActivity(match.event)
     if (!record) return undefined
     const first = stamp(match)
-    return { activity: record.activity, turn: record.turn, first, latest: first }
+    return { activity: record.activity, turn: record.turn, first, latest: first, mirrored: record.mirrored }
   },
   update({ state }, match) {
     const record = recordedActivity(match.event)
@@ -191,15 +221,21 @@ export const liveToolActivityDefinition: ConversationNodeDefinitionInput<LiveAct
     return {
       turn: record.turn, first: state?.first ?? latest, latest,
       activity: { ...state?.activity, ...record.activity },
+      mirrored: record.mirrored || state?.mirrored === true,
     }
   },
   buildViewNode(context) {
     const state = context.state
     if (!state) return null
+    if (state.mirrored) {
+      const previous = context.current.get('chat')
+      return previous ? { ...previous, visibility: 'hidden' } : null
+    }
     const location = locationOf(context)
     const root = projectActivity(
       state.activity, `dsh-acp:${context.id}`, state.turn,
       location.kind === 'step' ? location.step.step : 0, state.first, state.latest, closedAt(location),
+      childSessionLinks(state.activity),
     )
     return toolNode(context, state.first.seq, root)
   },

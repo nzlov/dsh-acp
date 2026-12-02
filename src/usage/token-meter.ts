@@ -52,10 +52,15 @@ function clearSample(state: PressureState): PressureState {
   return rest
 }
 
+function clearRouteUsage(state: PressureState): PressureState {
+  const { contextWindow: _window, ...rest } = clearSample(state)
+  return rest
+}
+
 function withAcpUsage(definition: PressureDefinition): PressureDefinition {
   return {
     ...definition,
-    stateVersion: definition.stateVersion + 5,
+    stateVersion: definition.stateVersion + 6,
     stateSchema: definition.stateSchema.extend({ route: routeSchema.optional(), selected: routeSchema.optional() }),
     apply(state, event) {
       if (state.selected && event.type === 'request/context' && !matchesRoute(state.selected, event.data)) return state
@@ -68,7 +73,7 @@ function withAcpUsage(definition: PressureDefinition): PressureDefinition {
           return state.selected ? rest : next
         }
         if (!acp && !state.selected && !provider.startsWith('acp-')) return next
-        return { ...clearSample(next), selected: { provider, model } }
+        return { ...clearRouteUsage(next), selected: { provider, model } }
       }
       if (event.type === 'request/context') {
         const { provider, model } = event.data
@@ -79,7 +84,7 @@ function withAcpUsage(definition: PressureDefinition): PressureDefinition {
         }
       }
       // A previous request can settle while the next model is already selected.
-      if (next.selected) return clearSample(next)
+      if (next.selected) return clearRouteUsage(next)
       if (!next.route?.provider.startsWith('acp-')) return next
 
       const usage = readUsage(event)

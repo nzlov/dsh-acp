@@ -1,7 +1,10 @@
+import type { BackendChildSessionReference } from '../acp/child-session.js'
+
 export type ToolActivityContent =
   | { type: 'text'; text: string }
   | { type: 'diff'; path: string; oldText?: string | null; newText: string }
   | { type: 'terminal'; terminalId: string }
+  | ({ type: 'session'; historyKey?: string } & BackendChildSessionReference)
 
 /** An activity patch. An omitted field keeps the last reported value. */
 export interface BackendToolActivity {
@@ -33,9 +36,9 @@ type NativeCall = { name: string; args: Record<string, unknown> }
 
 export function trackToolActivity(
   compatibility: BackendToolCompatibility, bridge: string | undefined,
-  publish: (activity: BackendToolActivity) => void,
+  publish: (activity: BackendToolActivity, mirrored?: true) => void,
 ): ToolActivityObserver {
-  const candidates = new Map<string, BackendToolActivity>()
+  const activities = new Map<string, BackendToolActivity>()
   const published = new Set<string>()
   const mirrored = new Set<string>()
   const nativeCalls: NativeCall[] = []
@@ -45,8 +48,9 @@ export function trackToolActivity(
     const index = nativeCalls.findIndex(({ name, args }) => compatibility.matchesMcpToolCall(activity, bridge, name, args))
     if (index < 0) return false
     nativeCalls.splice(index, 1)
-    candidates.delete(activity.id)
+    activities.delete(activity.id)
     mirrored.add(activity.id)
+    if (published.delete(activity.id)) publish({ id: activity.id }, true)
     return true
   }
 
@@ -57,27 +61,32 @@ export function trackToolActivity(
 
   return {
     update(activity) {
-      if (mirrored.has(activity.id)) return
-      const candidate = candidates.get(activity.id)
-      if (!candidate && (!bridge || published.has(activity.id) || !compatibility.isMcpToolActivity(activity, bridge))) {
-        emit(activity)
+      if (!bridge) {
+        publish(activity)
         return
       }
-      // Only possible MCP echoes wait for evidence of an actual native call.
-      const merged = { ...candidate, ...activity }
-      candidates.set(activity.id, merged)
-      match(merged)
+      if (mirrored.has(activity.id)) return
+      const merged = { ...activities.get(activity.id), ...activity }
+      activities.set(activity.id, merged)
+      if (compatibility.isMcpToolActivity(merged, bridge)) {
+        if (match(merged)) return
+        // Keep a known bridge echo pending until its native call can be verified.
+        if (!published.has(activity.id)) return
+      }
+      emit(activity)
     },
     nativeCall(name, args) {
       if (!bridge) return
       nativeCalls.push({ name, args })
-      for (const activity of candidates.values()) {
+      for (const activity of activities.values()) {
         if (match(activity)) break
       }
     },
     finishPrompt() {
-      for (const activity of candidates.values()) emit(activity)
-      candidates.clear()
+      for (const activity of activities.values()) {
+        if (!published.has(activity.id)) publish(activity)
+      }
+      activities.clear()
       published.clear()
       mirrored.clear()
       nativeCalls.length = 0

@@ -97,7 +97,11 @@ export class ActiveTurn {
     })
   }
 
-  prompt(request: GenerateOptions, messages: readonly RequestMessage[], input: ContentBlock[], approve: TurnCallbacks['approve']): void {
+  prompt(
+    request: GenerateOptions, messages: readonly RequestMessage[], input: ContentBlock[],
+    approve: TurnCallbacks['approve'], confirm: () => Promise<void>,
+  ): void {
+    this.signal.throwIfAborted()
     if (!this.session) throw new Error('ACP 会话未建立')
     void this.session.prompt(input, {
       approve,
@@ -114,7 +118,7 @@ export class ActiveTurn {
           this.events.send({ type: 'error', error })
         }
       },
-    }, this.signal).then(response => {
+    }, this.signal).then(async response => {
       if (response.stopReason !== 'cancelled') {
         this.submitted = request
         for (const message of messages) {
@@ -122,9 +126,10 @@ export class ActiveTurn {
           this.deliveredInputs.add(message.id)
           if (message.source?.kind === 'acp-command') this.confirmedCommandIds.add(message.id)
         }
+        await confirm()
       }
       this.events.send({ type: 'done', response })
-    }, error => this.events.send({ type: 'error', error }))
+    }).catch(error => this.events.send({ type: 'error', error }))
   }
 
   next(): Promise<TurnEvent> {
@@ -148,6 +153,7 @@ export class ActiveTurn {
 
 type IdleConnection = {
   session: BackendSession
+  provider: string
   bridge?: ToolBridge
   key: string
   turn: number | undefined
@@ -186,7 +192,7 @@ export class SessionRouter {
     run.bridge = undefined
     const timer = setTimeout(() => void this.discardIdle(id, turn), idleTimeoutMs)
     timer.unref()
-    this.idle.set(id, { session, bridge, key, turn, timer })
+    this.idle.set(id, { session, provider: run.provider, bridge, key, turn, timer })
     if (this.idle.size > idleConnectionLimit) {
       const oldest = this.idle.keys().next().value
       if (oldest !== undefined) void this.discardIdle(oldest)
@@ -207,6 +213,13 @@ export class SessionRouter {
 
   get(sessionId: string | undefined): ActiveTurn | undefined {
     return sessionId === undefined ? undefined : this.active.get(sessionId)
+  }
+
+  backendSession(hostId: string, provider: string, sessionId: string): BackendSession | undefined {
+    const active = this.active.get(hostId)
+    if (active?.provider === provider && active.session?.id === sessionId) return active.session
+    const idle = this.idle.get(hostId)
+    if (idle?.provider === provider && idle.session.id === sessionId) return idle.session
   }
 
   set(sessionId: string | undefined, run: ActiveTurn): void {

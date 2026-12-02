@@ -1,0 +1,80 @@
+import { copyFile, mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+
+const args = process.argv.slice(2)
+if (args[0] === 'cli' && args[1] === 'debug') {
+  await copyFile(join(args[3], 'trace.jsonl'), args[5])
+} else {
+  const parent = 'codex-parent'
+  const child = 'codex-editor'
+  const version = '2.12.0'
+  const commands = [{ id: 'child-command', type: 'commandExecution', command: 'printf probe', aggregatedOutput: 'probe', exitCode: 0 }]
+  const turnRecord = { id: 'child-turn', status: 'completed', items: [...commands, { id: 'reply', type: 'agentMessage', text: 'Child task done.' }] }
+  const write = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line)
+    if (id === undefined) continue
+    let result = {}
+    if (args[0] === 'cli') {
+      if (method === 'initialize') result = { userAgent: 'fixture' }
+      else if (method === 'thread/read') {
+        const isChild = params.threadId === child
+        result = { thread: {
+          id: params.threadId, parentThreadId: isChild ? parent : null,
+          turns: isChild && params.includeTurns ? [turnRecord] : [],
+        } }
+      } else {
+        write({ id, error: { code: -32601, message: 'unsupported' } })
+        continue
+      }
+    } else if (method === 'initialize') {
+      result = { protocolVersion: 1, agentInfo: { name: '@agentclientprotocol/codex-acp', version } }
+    } else if (method === 'session/new') result = { sessionId: parent }
+    else if (method === 'session/prompt') {
+      const meta = { schema_version: 3, root_thread_id: parent, trace_id: 'test' }
+      const completed = { status: 'completed' }
+      const tool = (id, thread, turn, type, extra = {}) => ({
+        tool_call_id: id, thread_id: thread, started_by_codex_turn_id: turn, kind: { type }, ...extra,
+      })
+      const inference = (inference_call_id, thread_id, codex_turn_id, input_tokens, output_tokens, toolIds) => ({
+        inference_call_id, thread_id, codex_turn_id, model: 'gpt-5.4', execution: { started_seq: 1, ...completed },
+        tool_call_ids_started_by_response: toolIds,
+        usage: { input_tokens, output_tokens, cached_input_tokens: 0, cache_write_input_tokens: 0, reasoning_output_tokens: 0 },
+      })
+      const trace = { ...meta,
+        codex_turns: {
+          'parent-turn': { codex_turn_id: 'parent-turn', thread_id: parent, execution: completed },
+          'child-turn': { codex_turn_id: 'child-turn', thread_id: child, execution: completed },
+        },
+        threads: {
+          [parent]: { thread_id: parent, origin: { type: 'root' } },
+          [child]: { thread_id: child, origin: { type: 'spawned', parent_thread_id: parent, spawn_edge_id: 'spawn-edge' } },
+        },
+        interaction_edges: { 'spawn-edge': { edge_id: 'spawn-edge', kind: 'spawn_agent',
+          source: { type: 'tool_call', tool_call_id: 'spawn' }, target: { type: 'thread', thread_id: child } } },
+        conversation_items: {},
+        tool_calls: {
+          spawn: tool('spawn', parent, 'parent-turn', 'spawn_agent'),
+          'runtime-exec': tool('runtime-exec', child, 'child-turn', 'exec_command', { model_visible_call_id: 'child-command' }),
+        },
+        inference_calls: {
+          parent: inference('parent', parent, 'parent-turn', 93, 17, ['spawn']),
+          child: inference('child', child, 'child-turn', 43, 27, ['runtime-exec']),
+        },
+      }
+      const bundle = join(process.env.CODEX_ROLLOUT_TRACE_ROOT, 'trace-test-' + parent)
+      await mkdir(bundle, { recursive: true })
+      await writeFile(join(bundle, 'manifest.json'), JSON.stringify(meta))
+      await writeFile(join(bundle, 'trace.jsonl'), JSON.stringify(trace))
+      const update = update => write({ method: 'session/update', params: { sessionId: parent, update } })
+      if (!process.env.ACP_TEST_TRACE_ONLY) {
+        update({ sessionUpdate: 'tool_call', toolCallId: 'spawn', title: 'Start subagent Editor', kind: 'other',
+          status: 'completed', rawInput: { agentThreadId: child, agentPath: '/root/editor', activityKind: 'started' } })
+      }
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Parent task done.' } })
+      result = { stopReason: 'end_turn', usage: { inputTokens: 93, outputTokens: 17, totalTokens: 110 } }
+    }
+    write({ id, result })
+  }
+}

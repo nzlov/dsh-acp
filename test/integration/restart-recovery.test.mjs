@@ -12,6 +12,9 @@ import { useDshHost } from '../fixtures/dsh-host.mjs'
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const fixture = fileURLToPath(new URL('../fixtures/mock-acp.mjs', import.meta.url))
 const cases = {
+  before: ['codex', 'codex-model', 'Original input accepted before the adapter: ' + '原始请求'.repeat(900)],
+  'before-send': ['codex', 'codex-model', 'Never truncate this unsent input: ' + '完整原文'.repeat(900)],
+  between: ['codex', 'codex-model', 'Confirm this request before the next step.'],
   native: ['codex', 'codex-model', 'Finish this interrupted fixture: native.'],
   load: ['load-only', 'default', 'Finish this interrupted fixture: load.'],
   missing: ['agy', 'agy-model', 'Finish this interrupted fixture: missing.'],
@@ -19,6 +22,8 @@ const cases = {
   cancelled: ['codex', 'codex-model', 'Finish this interrupted fixture: cancelled.'],
   completed: ['codex', 'codex-model', 'Complete this fixture before shutdown.'],
 }
+const admittedNotice = 'Subagent result accepted into the interrupted turn: inspection is complete.'
+const laterInput = 'This input remains in the inbox until recovery.'
 const queuedPrompt = 'Keep the queued review pending until the operation is checked.'
 const sessionId = name => 'restart-' + name
 const text = value => ({ type: 'text', text: value })
@@ -66,6 +71,41 @@ async function runHost(directory, mode, names) {
       },
     }))
   } }).await()
+  let stoppedBeforePrompt = false
+  if (mode === 'seed' && names.some(name => ['before', 'before-send', 'between'].includes(name))) {
+    const { AcpAdapter } = await import('../../lib/session/adapter.js')
+    const original = AcpAdapter.prototype.stream
+    AcpAdapter.prototype.stream = async function* (request) {
+      if (request.sessionId === sessionId('before-send')) {
+        const recovery = this.restartRecovery
+        const persist = recovery.delivery
+        recovery.delivery = async (id, turn, inputs, status) => {
+          await persist(id, turn, inputs, status)
+          if (status === 'unknown') {
+            ctx.agents.get(id).cancel({ kind: 'disposed' }, { keepInbox: true })
+          } else if (status === 'pending') {
+            stoppedBeforePrompt = true
+          }
+        }
+      }
+      const target = request.sessionId === sessionId('before') ? cases.before[2]
+        : request.sessionId === sessionId('between') ? admittedNotice : undefined
+      if (target && request.messages.some(message => message.content.some(block => block.type === 'text' && block.text === target))) {
+        await ctx.sessions.flush(ctx.agents.get(request.sessionId).session)
+        stoppedBeforePrompt = true
+        await new Promise(() => {})
+      }
+      yield* original.call(this, request)
+    }
+    let steered = false
+    ctx.on('agent/turn-stopping', ({ agent }) => {
+      if (agent.id !== sessionId('between') || steered) return
+      steered = true
+      agent.steer(createUserMessage({ source: {
+        kind: 'subagent-settled', form: 'notice', summary: admittedNotice, stopReason: 'completed', senderSessionId: 'fixture-child',
+      }, content: [text(admittedNotice)] }))
+    })
+  }
   const plugin = await import('../../lib/index.js')
   await ctx.plugin(plugin, { agents: [...new Set(names.map(name => cases[name][0]))].map(id => ({
     id, command: process.execPath, args: [fixture, id, directory, 'restart-fixture'], cwd: directory,
@@ -90,12 +130,17 @@ async function runHost(directory, mode, names) {
       } else if (command === 'queue') {
         const agent = ctx.agents.get(sessionId('tool'))
         agent.followup(createUserMessage({ source: { kind: 'user' }, content: [text(queuedPrompt)] }))
+      } else if (command === 'queue-between') {
+        const agent = ctx.agents.get(sessionId('between'))
+        agent.followup(createUserMessage({ source: { kind: 'user' }, content: [text(laterInput)] }))
+        await ctx.sessions.flush(agent.session)
       } else if (command === 'state') {
-        data = { opened, sessions: names.flatMap(name => {
+        data = { opened, stoppedBeforePrompt, sessions: names.flatMap(name => {
           const agent = ctx.agents.get(sessionId(name))
           if (!agent) return []
           const events = agent.session.snapshotEvents()
           return [{ name, status: agent.status, reasons: events.flatMap(event => event.type === 'turn/end' ? [event.data.reason] : []),
+            accepted: events.flatMap(event => event.type === 'user/message' ? event.data.content.map(block => block.text) : []),
             recoveries: events.flatMap(event => event.type === 'user/message' && event.data.source.kind === 'acp-recovery' ? [event.data.id] : []),
             tools: events.flatMap(event => event.type === 'tool/result' ? [event.data.error?.name] : []) }]
         }) }
@@ -195,7 +240,7 @@ if (process.argv[2] === '--host') {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-restart-'))
     let first, restarted
     try {
-      const names = Object.keys(cases)
+      const names = ['native', 'load', 'missing', 'tool', 'cancelled', 'completed']
       first = await startHost(t, directory, 'seed', names)
       const initial = await until(async () => {
         const log = await requests(directory)
@@ -249,6 +294,58 @@ if (process.argv[2] === '--host') {
       await rm(directory, { recursive: true, force: true })
     }
   })
+
+  for (const name of ['before', 'before-send', 'between']) {
+    test('recovers persisted input at an ACP dispatch boundary: ' + name, options, async t => {
+      const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-admitted-restart-'))
+      const hosts = []
+      try {
+        const first = await startHost(t, directory, 'seed', [name])
+        hosts.push(first)
+        const initial = await until(async () => {
+          const state = await first.call('state')
+          return state.stoppedBeforePrompt && (name !== 'before-send' || state.sessions[0]?.status === 'idle') && state
+        })
+        const target = name === 'between' ? admittedNotice : cases[name][2]
+        assert.ok(initial.sessions[0].accepted.includes(target))
+        if (name === 'between') await first.call('queue-between')
+        const seeded = await first.call('state')
+        assert.ok(!seeded.sessions[0].accepted.includes(laterInput))
+        const prior = (await requests(directory)).filter(item => item.method === 'session/prompt')
+        assert.equal(prior.length, name === 'between' ? 1 : 0)
+        await first.call('flush')
+        await first.kill()
+
+        const second = await startHost(t, directory, 'resume', [name])
+        hosts.push(second)
+        const restored = await until(async () => {
+          const state = await second.call('state')
+          const row = state.sessions[0]
+          return row?.status === 'idle' && row.reasons.at(-1)?.kind === 'completed' && state
+        }, async () => JSON.stringify(await second.call('state')))
+        assert.deepEqual(restored.opened, [sessionId(name)])
+        assert.deepEqual(restored.sessions[0].reasons.map(reason => reason.kind),
+          [name === 'before-send' ? 'aborted' : 'interrupted', 'completed'])
+        const log = await requests(directory)
+        const prompts = log.filter(item => item.method === 'session/prompt')
+        const delivered = prompts.flatMap(item => item.promptText)
+        assert.equal(delivered.filter(part => part === target).length, 1)
+        if (name === 'before-send') {
+          assert.ok(log.some(item => item.method === 'session/resume' && item.sessionId === prompts[0].sessionId))
+        }
+        if (name === 'between') {
+          assert.equal(delivered.filter(part => part === laterInput).length, 1)
+          assert.equal(delivered.filter(part => part.includes(cases.between[2])).length, 1)
+          assert.ok(log.some(item => item.method === 'session/resume' && item.sessionId === prior[0].sessionId))
+        }
+        await second.call('stop')
+        await second.exited()
+      } finally {
+        for (const host of hosts) await host.cleanup()
+        await rm(directory, { recursive: true, force: true })
+      }
+    })
+  }
 
   test('continues after graceful shutdown and a second crash, then leaves the finished session closed on boot', options, async t => {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-repeat-restart-'))

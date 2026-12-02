@@ -62,6 +62,9 @@ function normalizeContent(value: unknown): ToolActivityContent[] | undefined {
     if (block?.type === 'terminal' && typeof block.terminalId === 'string') {
       return [{ type: 'terminal', terminalId: block.terminalId }]
     }
+    if (block?.type === 'session' && typeof block.sessionId === 'string' && block.sessionId.trim()) {
+      return [{ type: 'session', sessionId: block.sessionId }]
+    }
     if (block?.type !== 'content') return []
     const content = record(block.content)
     if (content?.type === 'text' && typeof content.text === 'string') return [{ type: 'text', text: content.text }]
@@ -72,6 +75,36 @@ function normalizeContent(value: unknown): ToolActivityContent[] | undefined {
       if (typeof text === 'string') return [{ type: 'text', text }]
     }
     return []
+  })
+}
+
+const codexDelegationTools = new Set(['spawnAgent', 'sendInput', 'resumeAgent', 'followupTask', 'wait', 'closeAgent'])
+const codexActivityTitles = new Map([
+  ['started', 'Start subagent '],
+  ['interacted', 'Interact with subagent '],
+  ['interrupted', 'Interrupt subagent '],
+  ['completed', 'Complete subagent '],
+])
+
+function codexSessionReferences(
+  sessionId: string, activity: BackendToolActivity, titles: Set<string>,
+): ToolActivityContent[] | undefined {
+  if (activity.title && codexDelegationTools.has(activity.title)) titles.add(activity.id)
+  const args = record(activity.input)
+  const remote = string(args?.agentThreadId)
+  const status = string(args?.activityKind)
+  const prefix = status && codexActivityTitles.get(status)
+  if (remote && remote !== sessionId && prefix && activity.title?.startsWith(prefix)) {
+    const name = string(args?.agentPath)?.split('/').filter(Boolean).at(-1)
+    return [{ type: 'session', sessionId: remote, ...(name && { name }), status }]
+  }
+  if (!titles.has(activity.id) || args?.senderThreadId !== sessionId || !Array.isArray(args.receiverThreadIds)) return
+  const states = record(args.agentsStates)
+  return [...new Set(args.receiverThreadIds)].flatMap(value => {
+    const id = string(value)
+    if (!id || id === sessionId) return []
+    const status = string(record(states?.[id])?.status)
+    return [{ type: 'session', sessionId: id, ...(status && { status }) }]
   })
 }
 
@@ -114,9 +147,18 @@ function normalizeToolActivity(update: unknown, agyCommands: Set<string>): Backe
 }
 
 /** A subsequent ACP update may report only output for a command whose input arrived earlier. */
-export function createAcpToolActivityNormalizer(): (update: unknown) => BackendToolActivity | undefined {
+export function createAcpToolActivityNormalizer(codexSessionId?: string): (update: unknown) => BackendToolActivity | undefined {
   const agyCommands = new Set<string>()
-  return update => normalizeToolActivity(update, agyCommands)
+  const codexDelegations = new Set<string>()
+  return update => {
+    const activity = normalizeToolActivity(update, agyCommands)
+    if (!codexSessionId || !activity) return activity
+    const references = codexSessionReferences(codexSessionId, activity, codexDelegations)
+    if (references?.length && !activity.content?.some(block => block.type === 'session')) {
+      activity.content = [...activity.content ?? [], ...references]
+    }
+    return activity
+  }
 }
 
 export function collectAcpToolActivities(updates: readonly unknown[]): BackendToolActivity[] {

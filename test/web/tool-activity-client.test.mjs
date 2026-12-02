@@ -84,6 +84,51 @@ test('updates a native shell card in place using journal order and event time', 
   assert.equal(final.data.root.args.text('cwd'), '/raw')
 })
 
+test('hides the existing ACP card when late identity proves it mirrors a native call', () => {
+  const start = record(10, 'bridge', { title: 'Inspect', status: 'in_progress' })
+  const mirror = record(12, 'bridge', {})
+  mirror.data.mirrored = true
+  const visible = project(liveToolActivityDefinition, [start])
+  assert.equal(visible.visibility, 'visible')
+  const hidden = project(liveToolActivityDefinition, [start, mirror], open, undefined, new Map([['chat', visible]]))
+  assert.equal(hidden.key, visible.key)
+  assert.equal(hidden.visibility, 'hidden')
+  assert.equal(project(liveToolActivityDefinition, [start, mirror]), null)
+  assert.equal(project(liveToolActivityDefinition, [mirror]), null)
+})
+
+test('shows backend-owned session references inside the existing delegation card', () => {
+  const start = record(10, 'delegation', { name: 'invoke_subagent', status: 'in_progress' })
+  const done = record(11, 'delegation', {
+    status: 'completed', content: [{ type: 'session', sessionId: 'remote-child', name: 'reader', role: 'reviewer' }],
+  })
+  const projectedStart = project(liveToolActivityDefinition, [start])
+  const projectedDone = project(liveToolActivityDefinition, [start, done])
+  assert.equal(projectedDone.data.root.callId, projectedStart.data.root.callId)
+  assert.deepEqual(projectedDone.data.root.content, [{ type: 'text', text: 'reader · reviewer · remote-child' }])
+})
+
+test('dispatches one keyed tool view for persisted child references only', () => {
+  const key = 'a'.repeat(64)
+  const start = record(10, 'parent-tool', { name: 'invoke_subagent', status: 'in_progress' })
+  const done = record(11, 'parent-tool', {
+    status: 'completed', content: [
+      { type: 'session', sessionId: 'real-child', historyKey: key, name: 'Reader', role: 'Reviewer' },
+      { type: 'session', sessionId: 'real-child', historyKey: key, name: 'Reader', role: 'Reviewer' },
+      { type: 'session', sessionId: 'legacy-child' },
+      { type: 'session', sessionId: 'invalid-child', historyKey: 'invalid' },
+    ],
+  })
+  const before = project(liveToolActivityDefinition, [start])
+  const after = project(liveToolActivityDefinition, [start, done])
+  assert.equal(after.key, before.key)
+  assert.equal(after.data.root.callId, before.data.root.callId)
+  assert.equal(after.data.root.name, 'dsh-acp-child-session')
+  assert.equal(after.data.root.call.name, 'dsh-acp-child-session')
+  assert.deepEqual(after.data.root.meta.childSessions, [{ key, label: 'Reader · Reviewer' }])
+  assert.deepEqual(after.data.root.content, [{ type: 'text', text: 'Reader · Reviewer · real-child\nlegacy-child\ninvalid-child' }])
+})
+
 test('projects a live ACP fetch as web_fetch throughout the call', () => {
   const url = 'https://example.com/docs'
   const start = record(10, 'fetch', {
