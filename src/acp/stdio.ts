@@ -12,13 +12,14 @@ import type {
 } from './backend.js'
 import { AgyQuotaCache } from './agy-quota.js'
 import { readCodexContextWindows } from './codex-catalog.js'
+import { codexResponseModel } from './codex-usage.js'
 import type { AgentConfig } from '../config.js'
 import { acceptsOptionValue, type AcpOption, type OptionValue } from '../options/options.js'
 import {
   agyPermissionMode, codexAgentName, codexPermissionMode, isAgy, isAgyPermissionFlag, launchArgs, permissionKey,
   type HostPermissions,
 } from './permissions.js'
-import { contextUsage } from '../usage/tokens.js'
+import { contextUsage, reportedCost, type ReportedCost } from '../usage/tokens.js'
 import { acpToolCompatibility, createAcpToolActivityNormalizer } from './tool-compat.js'
 
 type SelectOption = Extract<SessionConfigOption, { type: 'select' }>
@@ -31,6 +32,7 @@ const codexMaxPromptTextCharacters = 1_048_576
 
 interface SessionState {
   usage?: ReturnType<typeof contextUsage>
+  cost?: ReportedCost
   configOptions?: SessionConfigOption[]
   commands?: readonly AvailableCommand[]
 }
@@ -137,9 +139,9 @@ class StdioPeer {
         const { sessionId, update } = params
         if (this.sessionId !== undefined && this.sessionId !== sessionId) return
         const state = this.sessions.get(sessionId) ?? {}
-        const usage = contextUsage(update)
-        if (usage) {
-          state.usage = usage
+        if (update.sessionUpdate === 'usage_update') {
+          state.usage = contextUsage(update) ?? state.usage
+          state.cost = reportedCost(update.cost) ?? state.cost
         } else if (update.sessionUpdate === 'available_commands_update') {
           state.commands = update.availableCommands
         } else if (update.sessionUpdate === 'config_option_update') {
@@ -297,6 +299,10 @@ class StdioSession implements BackendSession {
 
   contextUsage() {
     return this.state.usage
+  }
+
+  reportedSessionCost() {
+    return this.state.cost
   }
 
   private async waitForContextWindow(signal: AbortSignal): Promise<void> {
@@ -516,7 +522,9 @@ class StdioSession implements BackendSession {
     }
     signal.addEventListener('abort', cancel, { once: true })
     try {
-      return await interruptible(() => this.peer.request('session/prompt', { sessionId: this.id, prompt: input }), signal)
+      const response = await interruptible(() => this.peer.request('session/prompt', { sessionId: this.id, prompt: input }), signal)
+      const responseModel = this.agentName === codexAgentName && response.usage && codexResponseModel(response._meta)
+      return responseModel ? { ...response, responseModel } : response
     } finally {
       signal.removeEventListener('abort', cancel)
       this.peer.callbacks = undefined

@@ -3,9 +3,9 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { matchesRoute, routeSchema, type Route } from '../options/options.js'
+import { reportedCostSchema as costSchema, type ReportedCost } from './tokens.js'
 
 const usageRecord = 'plugin:dsh-acp/usage'
-const costSchema = z.object({ amount: z.number().nonnegative(), currency: z.string().min(1) })
 const contextSchema = z.object({ used: z.int().nonnegative(), size: z.int().positive() })
 const usageSchema = z.object({
   context: contextSchema.optional(),
@@ -15,7 +15,6 @@ const usageSchema = z.object({
 })
 type Usage = z.infer<typeof usageSchema>
 type UsageRecord = Route & Usage
-export type ReportedCost = z.infer<typeof costSchema>
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface RequestContext {
@@ -50,10 +49,6 @@ export function readUsage(event: SessionEvent): UsageRecord | undefined {
     return routeSchema.extend(usageSchema.shape).safeParse(event.data).data
   }
   return undefined
-}
-
-export function reportedCost(value: unknown): ReportedCost | undefined {
-  return costSchema.safeParse(value).data
 }
 
 export const acpCostProjection = {

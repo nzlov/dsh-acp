@@ -7,6 +7,7 @@ const turn = { turn: 2, status: 'open' }
 const step = { step: 1, status: 'open' }
 const open = { kind: 'step', turn, step }
 const closed = { kind: 'step', turn, step: { ...step, status: 'closed', end: { seq: 30, time: 300 } } }
+const closedTurn = { ...closed, turn: { ...turn, status: 'closed', end: { seq: 40, time: 400 } } }
 
 function record(seq, id, activity) {
   return {
@@ -83,6 +84,22 @@ test('updates a native shell card in place using journal order and event time', 
   assert.equal(final.data.root.args.text('cwd'), '/raw')
 })
 
+test('projects a live ACP fetch as web_fetch throughout the call', () => {
+  const url = 'https://example.com/docs'
+  const start = record(10, 'fetch', {
+    kind: 'fetch', status: 'in_progress', title: 'Fetch documentation', input: { url },
+  })
+  const done = record(11, 'fetch', { status: 'completed', output: 'Page contents' })
+  const running = project(liveToolActivityDefinition, [start]).data.root
+  assert.equal(running.name, 'web_fetch')
+  assert.equal(running.args.text('url'), url)
+
+  const result = project(liveToolActivityDefinition, [start, done]).data.root
+  assert.equal(result.name, 'web_fetch')
+  assert.equal(result.call.name, 'web_fetch')
+  assert.deepEqual(result.content, [{ type: 'text', text: 'Page contents' }])
+})
+
 test('keeps an unknown command exit status unknown while retaining its output', () => {
   const event = record(11, 'command-output', {
     kind: 'execute', status: 'completed', input: { command: ['sh', '-lc', 'ls'] },
@@ -125,21 +142,22 @@ test('a result at the start of a page is rendered and refolds when older events 
   assert.deepEqual(full.data.root.content, [{ type: 'text', text: '/workspace/file:2' }])
 })
 
-test('a closed step marks an unfinished native card interrupted and preserves completed or failed calls', () => {
+test('a tool from a closed step stays active until its ACP update or the end of the DSH turn', () => {
   const pending = record(10, 'unfinished', { status: 'in_progress', title: 'Still working' })
   const live = project(liveToolActivityDefinition, [pending])
   assert.equal(live.data.root.phase, 'start')
 
-  const stopped = project(liveToolActivityDefinition, [pending], closed)
+  assert.equal(project(liveToolActivityDefinition, [pending], closed).data.root.phase, 'start')
+  const stopped = project(liveToolActivityDefinition, [pending], closedTurn)
   assert.equal(stopped.data.root.error.code, 'interrupted')
-  assert.equal(stopped.data.root.time, closed.step.end.time)
+  assert.equal(stopped.data.root.time, closedTurn.turn.end.time)
   assert.equal(stopped.data.root.callTime, pending.time)
   assert.equal(stopped.anchorSeq, pending.seq)
 
-  const completed = record(11, 'unfinished', { status: 'completed' })
-  assert.equal(project(liveToolActivityDefinition, [pending, completed], closed).data.root.isError, false)
+  const completed = record(31, 'unfinished', { status: 'completed' })
+  assert.equal(project(liveToolActivityDefinition, [pending, completed], closedTurn).data.root.isError, false)
   const failed = record(12, 'unfinished', { status: 'failed', output: '<script>error</script>' })
-  const { root } = project(liveToolActivityDefinition, [pending, failed], closed).data
+  const { root } = project(liveToolActivityDefinition, [pending, failed], closedTurn).data
   assert.equal(root.isError, true)
   assert.equal(root.error, undefined)
   assert.deepEqual(root.content, [{ type: 'text', text: '<script>error</script>' }])

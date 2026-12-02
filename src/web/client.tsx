@@ -7,7 +7,7 @@ import {
 import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { useCallback, useEffect, useId, useRef, useState, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
-import type { ReportedCost } from '../usage/live-usage.js'
+import type { ReportedCost } from '../usage/tokens.js'
 import type { AcpOption, OptionChange, OptionValue, OptionView } from '../options/options.js'
 import { optionRemote } from '../dsh/options-remote.js'
 import { liveToolActivityDefinition, replayToolActivityDefinition, replayToolEvidenceDefinition } from './tool-activity-client.js'

@@ -173,7 +173,9 @@ async function reportWhileToolRuns() {
 async function request(method, params) {
   switch (method) {
     case 'initialize':
-      return { protocolVersion: 1, agentCapabilities: {
+      return { protocolVersion: 1,
+        ...(usageMode === 'billing' && backend === 'codex' && { agentInfo: { name: '@agentclientprotocol/codex-acp', version: 'fixture' } }),
+        agentCapabilities: {
         loadSession: true, sessionCapabilities: { close: {}, ...(!loadOnly && { resume: {} }) },
         ...(backend === 'slash-b' && { promptCapabilities: { image: true } }),
       } }
@@ -187,7 +189,9 @@ async function request(method, params) {
         if (backend === 'slash-b') setTimeout(reportSlashCommands, 20)
         else reportSlashCommands()
       }
+      if (usageMode === 'billing') reportSlashCommands()
       if (supportsCompact) reportCompactState(0)
+      else if (usageMode === 'billing' && backend === 'late-usage') reportContext(9_000, 160_000, { amount: 0.01, currency: 'credits' })
       else reportContext(0)
       return loadOnly ? { sessionId } : { sessionId, configOptions: configOptions() }
     case 'session/load':
@@ -244,6 +248,26 @@ async function request(method, params) {
         return { stopReason: 'end_turn' }
       }
       await record({ method, sessionId, effort, promptText, ...(backend === 'codex' && { fast, collaborationMode }) })
+      if (usageMode === 'billing' && promptText.some(text => text === '/review' || text === 'review billed output')) {
+        const command = promptText.includes('/review')
+        reportContext(1_000, catalogWindows[model], { amount: 0.02, currency: 'credits' })
+        chunk('agent_thought_chunk', 'Review reasoning')
+        update({ sessionUpdate: 'tool_call', toolCallId: 'review-operation', title: command ? 'Read review' : 'Edit review',
+          kind: command ? 'read' : 'edit', status: 'in_progress' })
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'review-operation', status: 'completed' })
+        chunk('agent_message_chunk', command ? 'Review finished' : 'Review saved')
+        const usage = command
+          ? { inputTokens: 20, cachedReadTokens: 100, outputTokens: 40, thoughtTokens: 10, totalTokens: 160 }
+          : { inputTokens: 20, cachedReadTokens: 50, cachedWriteTokens: 10, outputTokens: 30, totalTokens: 110 }
+        const token_count = {
+          totalTokens: usage.totalTokens, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+          cachedInputTokens: usage.cachedReadTokens, cacheWriteInputTokens: usage.cachedWriteTokens ?? 0,
+          reasoningOutputTokens: usage.thoughtTokens ?? 0,
+        }
+        return { stopReason: 'end_turn', usage, _meta: {
+          quota: { token_count, model_usage: [{ model: 'resolved-codex-model', token_count }] },
+        } }
+      }
       if (supportsCompact) {
         const isCompaction = promptText.length === 1 && promptText[0] === '/compact'
         const fillsContext = promptText.at(-1) === 'Fill the fixture context.'

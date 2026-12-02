@@ -78,6 +78,8 @@ export function trackToolActivity(
     finishPrompt() {
       for (const activity of candidates.values()) emit(activity)
       candidates.clear()
+      published.clear()
+      mirrored.clear()
       nativeCalls.length = 0
     },
   }

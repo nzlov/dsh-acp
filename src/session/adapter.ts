@@ -3,12 +3,12 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-attachment'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-user-approval'
-import type { AvailableCommand, ContentBlock, RequestPermissionRequest, RequestPermissionResponse, SessionUpdate } from '@agentclientprotocol/sdk'
+import type { AvailableCommand, ContentBlock, RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import {
   LlmAdapter, LlmError, ReasoningEffortId, ToolCallId, fileHandleText, textOnlyImageText,
   type GenerateOptions, type LlmModelInfo, type LlmResolvedModelInfo, type StreamChunk,
-  type RequestMessage, type ToolResultMessage,
+  type RequestMessage, type TokenUsage, type ToolResultMessage,
 } from '@deepseek-ai/dsh-llm'
 import { StdioBackend } from '../acp/stdio.js'
 import type { installAcpCommands } from '../dsh/commands.js'
@@ -18,12 +18,12 @@ import type { ContinuationCheckpoint, ContinuationState, ContinuationStore } fro
 import { buildContinuationPrompt, continuationInputs, isCompactionCheckpoint, latestContextUsage, nextPromptInputs, HistoryPrefix, prefixHash, resumeFrom, toAcpImage, traceOf, type AcpTrace, type Continuation, type ReadImage } from './history.js'
 import { HostHistory } from './host-history.js'
 import { finishReason, persistentUpdates, TextBlocks } from './stream.js'
-import { contextUsage, turnUsage } from '../usage/tokens.js'
+import { combinePromptUsage, contextUsage, turnUsage, type ReportedCost } from '../usage/tokens.js'
 import { ToolBridge } from '../tools/mcp-bridge.js'
 import { openToolActivityLog } from '../tools/tool-activity-log.js'
 import { ActiveTurn, SessionRouter } from './turn.js'
 import type { OptionStore } from '../options/option-store.js'
-import { appendUsage, reportedCost } from '../usage/live-usage.js'
+import { appendUsage } from '../usage/live-usage.js'
 import { matchesRoute, type Route as ModelRoute } from '../options/options.js'
 import type { HostPermissions } from '../acp/permissions.js'
 import type { RestartRecord, RestartRecovery } from './restart-recovery.js'
@@ -215,9 +215,9 @@ export class AcpAdapter extends LlmAdapter {
     }
   }
 
-  private publishContextWindow(route: Route, request: Pick<GenerateOptions, 'provider' | 'model'>, size: number, session: Agent['session']): void {
+  private publishContextWindow(route: Route, request: ModelRoute, size: number, session: Agent['session']): void {
     const context = session.requestContext()
-    if (context?.provider !== request.provider || context.model !== request.model) return
+    if (!context || !matchesRoute(context, request)) return
     this.rememberContextWindow(route, request.model, size, Date.now())
     if (context.contextWindow !== size) {
       const { acpUsage: _usage, ...metadata } = context
@@ -234,28 +234,38 @@ export class AcpAdapter extends LlmAdapter {
   private observeUsage(route: Route, host: HostStep, active: ActiveTurn, newSession: boolean) {
     const { provider, model } = active
     const { session } = host.agent
-    if (newSession && this.matchesActiveRoute(host, active)) appendUsage(session, { provider, model, newSession: true })
-
     let lastContext: ReturnType<typeof contextUsage>
-    let lastCost: ReturnType<typeof reportedCost>
-    return (update: SessionUpdate) => {
-      if (update.sessionUpdate !== 'usage_update' || !this.matchesActiveRoute(host, active)) return
-      const context = contextUsage(update)
-      const cost = reportedCost(update.cost)
+    let lastCost: ReportedCost | undefined
+
+    const publish = (context: ReturnType<typeof contextUsage>, { contextReset = false, resetSession = false } = {}) => {
+      if (!this.matchesActiveRoute(host, active)) return
+      const cost = active.session?.reportedSessionCost()
       const contextChanged = context && (lastContext?.used !== context.used || lastContext.size !== context.size)
       const costChanged = cost && (lastCost?.amount !== cost.amount || lastCost.currency !== cost.currency)
-      if (!contextChanged && !costChanged) return
+      if (!contextChanged && !costChanged && !contextReset && !resetSession) return
       appendUsage(session, {
         provider, model,
         ...(contextChanged && { context }),
         ...(costChanged && { cost }),
+        ...(contextReset && { contextReset: true }),
+        ...(resetSession && { newSession: true }),
       })
       if (contextChanged) {
         lastContext = context
         this.rememberContextWindow(route, model, context.size, Date.now())
       }
+      if (contextReset) lastContext = undefined
       if (costChanged) lastCost = cost
     }
+
+    const initial = active.session?.contextUsage()
+    // A resume handshake can report a startup sample before the retained context is active.
+    const continuing = !newSession && active.previousUsage !== undefined && !active.compacted
+    if (initial && continuing && this.matchesActiveRoute(host, active)) {
+      this.publishContextWindow(route, active, initial.size, session)
+    }
+    publish(continuing ? undefined : initial, { resetSession: newSession })
+    return (contextReset?: boolean) => publish(active.session?.contextUsage(), { contextReset })
   }
 
   private hostStep(request: GenerateOptions): HostStep | undefined {
@@ -299,7 +309,9 @@ export class AcpAdapter extends LlmAdapter {
       if (run.updates[index].sessionUpdate === 'usage_update') run.updates.splice(index, 1)
     }
     if (updated) run.updates.push({ sessionUpdate: 'usage_update', ...updated })
-    if (host && this.matchesActiveRoute(host, run)) {
+    if (run.observeUsage) {
+      run.observeUsage(updated === undefined)
+    } else if (host && this.matchesActiveRoute(host, run)) {
       const { provider, model } = run
       appendUsage(host.agent.session, {
         provider, model, ...(updated ? { context: updated } : { contextReset: true }),
@@ -491,6 +503,8 @@ export class AcpAdapter extends LlmAdapter {
     const id = host?.agent.id
     let run: ActiveTurn | undefined
     let paused = false
+    let stepUsage: TokenUsage | undefined
+    let stepResponseModel: string | undefined
     const blocks = new TextBlocks()
     try {
       signal.throwIfAborted()
@@ -627,12 +641,10 @@ export class AcpAdapter extends LlmAdapter {
           }
         }
         if (!prepared?.prompt.length) throw new LlmError('ACP 请求没有尚未送达的输入', 'INVALID_REQUEST')
-        const initialWindow = session.contextWindow()
-        if (host && initialWindow !== undefined) this.publishContextWindow(route, request, initialWindow, host.agent.session)
         await this.recordRestart(host, active, session.id, prepared.inputs)
         active.signal.throwIfAborted()
-        active.prompt(request, prepared.inputs, prepared.prompt, permission => this.approve(host, permission, active.signal),
-          host && this.observeUsage(route, host, active, !resumed))
+        if (host) active.observeUsage = this.observeUsage(route, host, active, !resumed)
+        active.prompt(request, prepared.inputs, prepared.prompt, permission => this.approve(host, permission, active.signal))
       } else {
         const pending = run.waiting
         if (!pending) throw new Error('ACP 回合尚未交付原生工具续步')
@@ -655,7 +667,10 @@ export class AcpAdapter extends LlmAdapter {
             arguments: JSON.stringify(event.call.args),
           })
           paused = true
-          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          yield {
+            type: 'finish', reason: { kind: 'tool-calls' },
+            ...(stepResponseModel && { replayState: { response: { responseModel: stepResponseModel } } }),
+          }
           return
         }
         if (event.type === 'update') {
@@ -683,7 +698,14 @@ export class AcpAdapter extends LlmAdapter {
         if (host && run.submitted) await this.checkpoint(host, run)
         yield* blocks.end()
         const usage = turnUsage(event.response.usage)
-        if (usage) yield { type: 'usage', usage }
+        if (usage) {
+          const { responseModel } = event.response
+          stepResponseModel = !stepUsage || responseModel === stepResponseModel ? responseModel : undefined
+          // DSH keeps the last usage sample of a stream. A follow-up prompt in
+          // the same step must include the usage already reported in that step.
+          stepUsage = combinePromptUsage(stepUsage, usage)
+          yield { type: 'usage', usage: stepUsage }
+        }
         // Keep the original ACP prompt alive while a native tool is returning.
         // Once it completes, deliver messages that DSH admitted during the pause.
         if (event.response.stopReason === 'end_turn' && host && run.session) {
@@ -702,8 +724,7 @@ export class AcpAdapter extends LlmAdapter {
             }
             await this.recordRestart(host, active, session.id, inputs)
             active.signal.throwIfAborted()
-            active.prompt(request, inputs, prompt, permission => this.approve(host, permission, active.signal),
-              this.observeUsage(route, host, active, false))
+            active.prompt(request, inputs, prompt, permission => this.approve(host, permission, active.signal))
             continue
           }
         }
@@ -713,6 +734,7 @@ export class AcpAdapter extends LlmAdapter {
           updates: run.updates,
           ...(run.toolActivity?.complete && { activitiesRecorded: true }),
           ...(event.response.usage != null && { usage: event.response.usage }),
+          ...(stepResponseModel && { responseModel: stepResponseModel }),
           ...(event.response._meta != null && { responseMeta: event.response._meta }),
           ...(run.binding && run.session && run.submitted && {
             binding: {
@@ -738,6 +760,7 @@ export class AcpAdapter extends LlmAdapter {
         ? {
           kind: 'dsh-acp', version: 1, updates: run.updates, stopReason: 'error',
           ...(run.toolActivity?.complete && { activitiesRecorded: true }),
+          ...(stepResponseModel && { responseModel: stepResponseModel }),
         } satisfies AcpTrace
         : undefined
       yield {

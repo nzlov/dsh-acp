@@ -60,7 +60,7 @@ function locationOf(context: ConversationNodeContext<unknown>): ConversationLoca
 }
 
 function closedAt(location: ConversationLocation): EventStamp | undefined {
-  if (location.kind === 'step' && location.step.status === 'closed' && location.step.end) return location.step.end
+  // A bridge call can close the DSH step while the same ACP prompt is running.
   if ((location.kind === 'step' || location.kind === 'turn') && location.turn.status === 'closed') return location.turn.end
   return undefined
 }
@@ -106,6 +106,7 @@ function toolName(activity: BackendToolActivity, terminalCard: boolean, diffs: r
     return activity.name === 'pwsh' ? 'pwsh' : 'bash'
   }
   if (activity.kind === 'read') return 'read'
+  if (activity.kind === 'fetch') return 'web_fetch'
   if (activity.kind === 'search') return activity.name === 'glob' ? 'glob' : 'grep'
   if (diffs.length || activity.kind === 'edit' || activity.kind === 'delete' || activity.kind === 'move') {
     return activity.name === 'write' ? 'write' : 'edit'

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import type { ContentBlock, PromptResponse, SessionUpdate } from '@agentclientprotocol/sdk'
+import type { ContentBlock, SessionUpdate } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import type { BackendSession, TurnCallbacks } from '../acp/backend.js'
+import type { BackendPromptResponse, BackendSession, TurnCallbacks } from '../acp/backend.js'
 import type { Binding } from './history.js'
 import type { GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolBridge } from '../tools/mcp-bridge.js'
@@ -17,7 +17,7 @@ export interface PendingTool {
 export type TurnEvent =
   | { type: 'update'; update: SessionUpdate }
   | { type: 'tool'; call: PendingTool }
-  | { type: 'done'; response: PromptResponse }
+  | { type: 'done'; response: BackendPromptResponse }
   | { type: 'error'; error: unknown }
 
 class Mailbox {
@@ -56,6 +56,7 @@ export class ActiveTurn {
   session?: BackendSession
   bridge?: ToolBridge
   toolActivity?: ToolActivityObserver & { readonly complete: boolean }
+  observeUsage?: (contextReset?: boolean) => void
   waiting?: PendingTool
   private closing?: Promise<void>
   private readonly abort = new AbortController()
@@ -96,7 +97,7 @@ export class ActiveTurn {
     })
   }
 
-  prompt(request: GenerateOptions, messages: readonly RequestMessage[], input: ContentBlock[], approve: TurnCallbacks['approve'], observe?: TurnCallbacks['update']): void {
+  prompt(request: GenerateOptions, messages: readonly RequestMessage[], input: ContentBlock[], approve: TurnCallbacks['approve']): void {
     if (!this.session) throw new Error('ACP 会话未建立')
     void this.session.prompt(input, {
       approve,
@@ -107,7 +108,7 @@ export class ActiveTurn {
         if (this.signal.aborted) return
         // The ACP prompt can report usage while the DSH stream is paused for a native tool.
         try {
-          observe?.(update)
+          if (update.sessionUpdate === 'usage_update') this.observeUsage?.()
           this.events.send({ type: 'update', update })
         } catch (error) {
           this.events.send({ type: 'error', error })

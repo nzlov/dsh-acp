@@ -26,6 +26,7 @@ export interface AcpTrace {
   updates: SessionUpdate[]
   activitiesRecorded?: true
   usage?: Usage
+  responseModel?: string
   responseMeta?: Record<string, unknown>
 }
 

@@ -40,10 +40,12 @@ test('DSH cost details account for each reported ACP turn once', {
     const { createUserMessage } = await stock('dsh-llm')
     const costMeter = await import(pathToFileURL(requireCostMeter.resolve('dsh-cost-meter')).href)
     const model = { provider: 'acp-codex', model: 'codex-model' }
+    const alias = { provider: 'acp-codex-alias', model: 'codex-model' }
     const noUsage = { provider: 'acp-late-usage', model: 'late-usage-model' }
 
     const boot = async () => {
       ctx = new Context()
+      ctx.provide('profileContext', { installAnchor: hostLocation })
       const install = async (name, config = {}) => {
         const module = await stock(name)
         await ctx.plugin(module.default ?? module, config).await()
@@ -58,8 +60,9 @@ test('DSH cost details account for each reported ACP turn once', {
       await install('dsh-agent')
       await install('dsh-agent-loop')
       await ctx.plugin(costMeter).await()
-      await ctx.plugin(ACP, { agents: ['codex', 'late-usage'].map(id => ({
-        id, command: process.execPath, args: [fixture, id, directory], cwd: directory, tools: false,
+      await ctx.plugin(ACP, { agents: ['codex', 'codex-alias', 'late-usage'].map(id => ({
+        id, command: process.execPath, args: [fixture, id === 'codex-alias' ? 'codex' : id, directory, 'billing'],
+        cwd: directory, tools: false,
       })) }).await()
       return ctx.get('costMeter')
     }
@@ -73,9 +76,11 @@ test('DSH cost details account for each reported ACP turn once', {
 
     const meter = await boot()
     const route = `${model.provider}:${model.model}`
+    const aliasRate = `${alias.provider}:resolved-codex-model`
+    const price = { currency: 'USD', cacheMiss: 2, cacheHit: 1, output: 4 }
     await meter.updateConfig({
-      priceOverrides: { [route]: '__custom__' },
-      prices: { custom: { [route]: { currency: 'USD', cacheMiss: 2, cacheHit: 1, output: 4 } } },
+      priceOverrides: { [route]: '__custom__', [aliasRate]: '__custom__' },
+      prices: { custom: { [route]: price, [aliasRate]: price } },
     })
     const handle = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: model })
     const sessionId = handle.agent.session.id
@@ -100,10 +105,47 @@ test('DSH cost details account for each reported ACP turn once', {
     await prompt(handle.agent, 'second billed turn')
     await assertDetails(meter, 2)
 
+    const batched = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: alias })
+    const { agent: reviewAgent } = batched
+    reviewAgent.inject(createUserMessage({
+      source: { kind: 'acp-command', ...alias, name: 'review' }, content: [{ type: 'text', text: '/review' }],
+    }))
+    await prompt(reviewAgent, 'review billed output')
+    const reviewSession = reviewAgent.session
+    const reviewEvents = reviewSession.snapshotEvents()
+    assert.equal(reviewEvents.filter(event => event.type === 'step/start').length, 1)
+    const repeatedSnapshot = reviewEvents.filter(event => event.type === 'request/context' && event.data.acpUsage?.context?.used === 1_000)
+    assert.equal(repeatedSnapshot.length, 1)
+    assert.deepEqual(repeatedSnapshot[0].data.acpUsage.cost, { amount: 0.02, currency: 'credits' })
+    const activities = reviewEvents.filter(event => event.type === 'plugin:dsh-acp/tool-activity').map(event => event.data)
+    assert.deepEqual(activities.map(({ activity }) => activity.kind), ['read', undefined, 'edit', undefined])
+    assert.equal(activities[0].id, activities[1].id)
+    assert.equal(activities[2].id, activities[3].id)
+    assert.notEqual(activities[0].id, activities[2].id)
+    assert.equal(reviewEvents.filter(event => event.type === 'tool/call').length, 0)
+    const reviewReply = reviewEvents.find(event => event.type === 'assistant/message')
+    assert.equal(reviewReply?.data.message.source.replayState.response.responseModel, 'resolved-codex-model')
+    assert.equal(reviewReply?.data.usage.totalTokens, 270)
+    const reviewBilling = await meter.getSessionBilling({ sessionId: reviewSession.id, displayCurrency: 'USD' })
+    assert.equal(reviewBilling.totalCalls, 1)
+    assert.equal(reviewBilling.calls[0].model, 'resolved-codex-model')
+    assert.deepEqual(Object.fromEntries(reviewBilling.calls[0].rows.map(row => [row.bucket, row.tokens])), {
+      input: 40, output: 70, cacheRead: 150, cacheWrite: 10, reasoning: 10,
+    })
+    assert.ok(Math.abs(reviewBilling.cost - 0.00052) < 1e-10, `Unexpected cost: ${reviewBilling.cost}`)
+    await batched.dispose()
+
     const other = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: noUsage })
     await prompt(other.agent, 'context usage and cumulative cost only')
     assert.equal((await meter.getSessionBilling({ sessionId: other.agent.session.id })).totalCalls, 0)
-    const recordedUsage = other.agent.session.snapshotEvents().find(event => event.type === 'assistant/message')
+    const events = other.agent.session.snapshotEvents()
+    const initialUsage = events.find(event => event.type === 'request/context' && event.data.acpUsage?.newSession)
+    const firstReply = events.find(event => event.type === 'assistant/message')
+    assert.ok(initialUsage && firstReply && initialUsage.seq < firstReply.seq)
+    assert.deepEqual(initialUsage.data.acpUsage, {
+      newSession: true, context: { used: 9_000, size: 160_000 }, cost: { amount: 0.01, currency: 'credits' },
+    })
+    const recordedUsage = firstReply
       ?.data.message.source.replayState.response.updates.find(update => update.sessionUpdate === 'usage_update')
     assert.deepEqual(recordedUsage?.cost, { amount: 0.045, currency: 'USD' })
     await other.dispose()

@@ -35,10 +35,11 @@ export async function openToolActivityLog(
 ) {
   const append = await toolActivityWriter(ctx, session)
   const prefix = randomUUID()
+  let prompt = 0
   let failed = false
   const observer = trackToolActivity(compatibility, bridge, activity => {
     try {
-      append(session, toolActivityRecord, { id: `${prefix}:${activity.id}`, turn, activity })
+      append(session, toolActivityRecord, { id: `${prefix}:${prompt}:${activity.id}`, turn, activity })
     } catch (error) {
       if (!failed) ctx.logger.warn('dsh-acp: 无法记录 ACP 工具过程', error)
       failed = true
@@ -46,6 +47,10 @@ export async function openToolActivityLog(
   })
   return {
     ...observer,
+    finishPrompt() {
+      observer.finishPrompt()
+      prompt++
+    },
     get complete() { return !failed },
   }
 }
