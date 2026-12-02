@@ -112,7 +112,6 @@ interface CostSlotProps {
 }
 
 interface ClientContext extends Context {
-  uiConversation?: UiConversation
   remote: TypertClientRemote
   locale: { register(name: string, dictionaries: Record<string, typeof en>): () => void }
   slots: {
@@ -153,7 +152,7 @@ export async function apply(ctx: ClientContext): Promise<void> {
     return () => style.remove()
   }, 'dsh-acp: options menu styles')
   ctx.inject(['uiConversation'], scope => {
-    const conversation = (scope as ClientContext).uiConversation
+    const conversation = (scope as Context & { uiConversation?: UiConversation }).uiConversation
     conversation?.events.register(liveToolActivityDefinition)
     conversation?.events.register(replayToolEvidenceDefinition)
     conversation?.events.register(replayToolActivityDefinition)
