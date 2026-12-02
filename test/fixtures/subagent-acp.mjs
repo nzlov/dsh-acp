@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { appendFile, readFile, writeFile } from 'node:fs/promises'
+import { appendFileSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -20,7 +21,7 @@ const configOptions = () => [
   }] : []),
 ]
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
-const record = value => appendFile(join(directory, 'subagent-requests.jsonl'), JSON.stringify({ backend, model, sessionId, ...value }) + '\n')
+const record = value => appendFileSync(join(directory, 'subagent-requests.jsonl'), JSON.stringify({ backend, model, sessionId, ...value }) + '\n')
 const update = value => send({ method: 'session/update', params: { sessionId, update: value } })
 
 function reportContext(used, size, amount) {
@@ -102,7 +103,7 @@ async function request(method, params) {
       }
       sessionId = params.sessionId
       servers = params.mcpServers
-      await record({ method })
+      record({ method })
       return { configOptions: configOptions() }
     case 'session/set_config_option':
       if (params.configId !== 'mode' || !configOptions().find(option => option.id === 'mode')?.options.some(option => option.value === params.value)) {
@@ -112,7 +113,7 @@ async function request(method, params) {
       return { configOptions: configOptions() }
     case 'session/prompt': {
       const textBlocks = params.prompt.flatMap(block => block.type === 'text' ? [block.text] : [])
-      await record({ method, textBlocks, mode })
+      record({ method, textBlocks, mode })
       let text
       let usage
       if (textBlocks.includes('Complete the delegated task')) {
@@ -139,6 +140,8 @@ async function request(method, params) {
         reportContext(3_200, 128_000, 0.02)
         usage = { inputTokens: 40, outputTokens: 5, totalTokens: 45 }
         text = 'Parent received the recheck'
+      } else if (textBlocks.includes('Continue after stopping the child.')) {
+        text = 'Parent handled the new user input'
       } else if (textBlocks.includes('Delegate via DSH') || textBlocks[0] === '/delegate') {
         if (textBlocks[0] !== '/delegate' && delegateTool === 'subagent') assertDelegationGuidance(textBlocks)
         await startSubagent()
@@ -158,7 +161,10 @@ async function request(method, params) {
 const lines = createInterface({ input: process.stdin })
 lines.on('line', line => {
   const { id, method, params } = JSON.parse(line)
-  if (id === undefined) return
+  if (id === undefined) {
+    if (method === 'session/cancel') record({ method, sessionId: params.sessionId })
+    return
+  }
   void request(method, params).then(
     result => send({ id, result }),
     error => send({ id, error: { code: -32603, message: error.message } }),

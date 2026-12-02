@@ -26,11 +26,16 @@ test('a confirmed slash command does not block its child result on another ACP b
   t => verifySubagent(t, { slash: true, switchBackend: true }))
 test('a confirmed slash command runs once when its child result opens a fresh session on the same backend', testOptions,
   t => verifySubagent(t, { slash: true, newOnly: true }))
+test('cancelling an ACP parent stops its native child without prompting ACP again', testOptions,
+  t => verifySubagent(t, { cancel: true }))
+test('a follow-up queued behind a child cancellation runs as soon as the ACP parent stops', testOptions,
+  t => verifySubagent(t, { cancel: true, followupWhileStopping: true }))
 test('the DSH session log preserves a slash command receipt across an ACP plugin reload', testOptions,
   t => verifySubagent(t, { slash: true, newOnly: true, reload: true }))
 
 async function verifySubagent(t, {
   ptc = false, fork = false, restore = false, switchBackend = false, slash = false, newOnly = false, reload = false,
+  cancel = false, followupWhileStopping = false,
 } = {}) {
   const stock = useDshHost(hostLocation)
   const ACP = await import('../../lib/index.js')
@@ -112,6 +117,11 @@ async function verifySubagent(t, {
     const firstSeq = agent.session.seq
     let child
     let liveChildChecked = false
+    const allowParentTurnEnd = cancel ? Promise.withResolvers() : undefined
+    const settlements = []
+    if (cancel) ctx.on('agent/inbox/inserted', ({ agent: recipient, message }) => {
+      if (recipient === agent && message.source.kind === 'subagent-settled') settlements.push(message.source)
+    })
     ctx.on('agent/turn-stopping', async ({ agent: stopping }) => {
       if (stopping !== agent || child) return
       const { subagentCatalog } = ctx.sessionProjections.snapshot(agent.session, ['subagentCatalog']).values
@@ -131,6 +141,11 @@ async function verifySubagent(t, {
         assert.deepEqual(childActivity(agent.session.snapshotEvents()), [])
         liveChildChecked = true
         if (switchBackend) agent.model.select(replacement)
+        if (allowParentTurnEnd) {
+          agent.cancel({ kind: 'user' }, { keepInbox: true })
+          // Keep the parent turn open while the test checks that its child was already aborted.
+          await allowParentTurnEnd.promise
+        }
       } finally {
         // Release the fixture after the parent's first reply and the child's live reports are visible.
         await writeFile(join(directory, 'parent-stopping'), '')
@@ -150,6 +165,46 @@ async function verifySubagent(t, {
       assert.equal(execution?.result.kind, 'success')
     } else {
       followup(agent, input)
+    }
+    if (allowParentTurnEnd) {
+      const nextInput = 'Continue after stopping the child.'
+      try {
+        await t.waitFor(() => {
+          assert.equal(liveChildChecked, true)
+          assertAborted(child.session.snapshotEvents(), 'parent')
+          assert.equal(agent.session.snapshotEvents().some(event => event.type === 'turn/end'), false)
+        }, { timeout: 5_000 })
+        await ctx.subagents.waitForTreeWork(agent)
+        assert.deepEqual(settlements.map(source => [source.senderSessionId, source.stopReason]), [[child.id, 'aborted']])
+        if (followupWhileStopping) followup(agent, nextInput)
+      } finally {
+        allowParentTurnEnd.resolve()
+        await agent.whenIdle()
+      }
+      const stoppedEvents = agent.session.snapshotEvents()
+      assertAborted(stoppedEvents, 'user')
+      assert.ok(stoppedEvents.some(event => event.type === 'tool/call' && event.data.name === delegateTool))
+
+      const wire = await readWire()
+      const childPrompt = wire.find(event => event.method === 'session/prompt' && event.backend === childBackend)
+      assert.ok(childPrompt)
+      const childCancels = wire.filter(event => event.method === 'session/cancel' && event.backend === childBackend)
+      assert.deepEqual(childCancels.map(event => event.sessionId), [childPrompt.sessionId])
+      const parentPrompts = entries => entries.filter(event => event.method === 'session/prompt' && event.backend === 'child-fixture')
+      if (!followupWhileStopping) {
+        assert.deepEqual(parentPrompts(wire).map(event => event.textBlocks.at(-1)), [input])
+        followup(agent, nextInput)
+        await agent.whenIdle()
+      }
+      const stoppedTurnEnd = stoppedEvents.find(event => event.type === 'turn/end')
+      const resumedEvents = agent.session.snapshotEvents().filter(event => event.seq > stoppedTurnEnd.seq)
+      assertCompleted(resumedEvents)
+      assert.ok(resumedEvents.some(event => event.type === 'user/message' && event.data.source.kind === 'user'
+        && event.data.content.some(block => block.type === 'text' && block.text === nextInput)))
+      const reply = resumedEvents.findLast(event => event.type === 'assistant/message')?.data.message
+      assert.ok(reply?.content.some(block => block.type === 'text' && block.text === 'Parent handled the new user input'))
+      assert.deepEqual(parentPrompts(await readWire()).map(event => event.textBlocks.at(-1)), [input, nextInput])
+      return
     }
     await agent.whenIdle()
     const parentEvents = agent.session.snapshotEvents().filter(event => event.seq >= firstSeq)
@@ -316,6 +371,11 @@ function assertCompleted(events) {
   const end = events.findLast(event => event.type === 'turn/end')
   assert.equal(end?.data.reason.kind, 'completed', JSON.stringify(end?.data.reason))
   return end
+}
+
+function assertAborted(events, kind) {
+  const end = events.find(event => event.type === 'turn/end')
+  assert.deepEqual(end?.data.reason, { kind: 'aborted', reason: { kind } })
 }
 
 const notices = events => events.filter(event => event.type === 'user/message' && event.data.source.kind === 'subagent-settled')

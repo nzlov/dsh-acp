@@ -6,6 +6,7 @@ import { optionRemote } from './dsh/options-remote.js'
 import { AcpQuotaController } from './dsh/quota-controller.js'
 import { AcpChildSessionController } from './dsh/child-session-controller.js'
 import { childSessionRemote } from './dsh/child-session-remote.js'
+import { installSubagentStop } from './dsh/subagent-stop.js'
 import { openOptionStore } from './options/option-store.js'
 import { installReasoningMemory } from './options/reasoning-memory.js'
 import { AcpAdapter } from './session/adapter.js'
@@ -22,6 +23,9 @@ export function apply(ctx: Context, config: Config): void {
   const adapter = new AcpAdapter(ctx, config)
   if (adapter.routes.size === 0) return
   ctx.llm.registerAdapter([...adapter.routes.keys()], adapter)
+  ctx.inject(['subagents'], scope => {
+    installSubagentStop(scope, provider => adapter.routes.has(provider))
+  })
   ctx.inject(['commands'], scope => {
     const update = installAcpCommands(scope, (agent, route, signal) => adapter.discoverCommands(agent, route, signal))
     scope.effect(() => {
