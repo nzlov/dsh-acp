@@ -24,6 +24,7 @@ import { openToolActivityLog } from '../tools/tool-activity-log.js'
 import { ActiveTurn, SessionRouter } from './turn.js'
 import type { OptionStore } from '../options/option-store.js'
 import { appendUsage } from '../usage/live-usage.js'
+import { observeLiveRequestUsage } from '../usage/live-request-usage.js'
 import { openRequestUsageLog, reconciledRequests } from '../usage/request-usage.js'
 import { matchesRoute, type Route as ModelRoute } from '../options/options.js'
 import type { HostPermissions } from '../acp/permissions.js'
@@ -448,6 +449,12 @@ export class AcpAdapter extends LlmAdapter {
       // Persist before transport: a crash up to the ACP response leaves delivery unknown.
       await recovery.delivery(host.agent.id, host.turn, ids, 'unknown')
       if (run.signal.aborted) await recovery.delivery(host.agent.id, host.turn, ids, 'pending')
+    }
+    if (host) {
+      const { provider, model } = run
+      run.observeRequestUsage ??= observeLiveRequestUsage(this.ctx, host.agent.session, { provider, model },
+        () => !run.signal.aborted && this.matchesActiveRoute(host, run))
+      run.observeRequestUsage([])
     }
     run.prompt(request, inputs, prompt, permission => this.approve(host, permission, run.signal), async () => {
       if (host && recovery) await recovery.delivery(host.agent.id, host.turn, ids, 'confirmed')

@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { BackendToolActivity } from '../tools/tool-activity.js'
@@ -13,6 +14,7 @@ import {
 
 const run = promisify(execFile)
 const reduceTimeout = 2_000
+const liveReadInterval = 1_000
 const maxTraceBytes = 32 * 1024 * 1024
 const identity = z.string().min(1).max(512)
 const tokenCount = z.number().int().nonnegative()
@@ -108,6 +110,20 @@ type UsageTools = NonNullable<BackendRequestUsage['tools']>
 
 export interface CodexRequestUsageTurn {
   read(tools: UsageTools | undefined, signal: AbortSignal, settled?: boolean): Promise<readonly BackendRequestUsage[] | undefined>
+}
+
+export async function observeCodexRequestUsage(
+  turn: CodexRequestUsageTurn, tools: () => UsageTools | undefined,
+  publish: (requests: readonly BackendRequestUsage[]) => void, signal: AbortSignal,
+): Promise<void> {
+  // ACP has no notification for these counters. Read the existing trace at a
+  // bounded cadence, also while Codex is waiting for a tool result.
+  while (!signal.aborted) {
+    await delay(liveReadInterval, undefined, { signal, ref: false }).catch(() => {})
+    if (signal.aborted) return
+    const requests = await turn.read(tools(), signal, false)
+    if (requests && !signal.aborted) publish(requests)
+  }
 }
 
 export interface CodexTracedChildSession extends BackendChildSessionData {

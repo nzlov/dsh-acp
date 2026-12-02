@@ -128,11 +128,12 @@ test('first Headless turn on an existing conversation establishes the baseline f
 })
 
 test('checkpoint usage is counted once and stream text preserves identical active deltas', () => {
+  const observed = []
   const tool = step(2, 'tool', 'ACTIVE', { tool_name: 'run_command', tool_info: { parameters: { CommandLine: 'pwd', Cwd: '/tmp' } } })
   const done = step(2, 'tool', 'DONE', { tool_info: { output: 'Command exited with code 1.\n' } })
   const answer = step(3, 'agent_response', 'ACTIVE', { text_delta: 'ha' })
   const finalAnswer = step(3, 'agent_response', 'DONE', { text_delta: '!', usage: usage(20, 4) })
-  const updates = runTurn(createAgyHeadlessTurn({ freshSession: true }), [
+  const updates = runTurn(createAgyHeadlessTurn({ freshSession: true, onUsageStep: step => observed.push(step) }), [
     init, init, tool, tool, step(2, 'tool', 'PENDING'), done, done, tool, answer, answer, finalAnswer, finalAnswer,
     step(4, 'checkpoint', 'DONE', { usage: usage(3, 1) }),
     terminal(1, usage(23, 5)),
@@ -145,7 +146,23 @@ test('checkpoint usage is counted once and stream text preserves identical activ
   assert.equal(completed.outputDetails.exitCode, 1)
   assert.equal(updates.map(item => item.textDelta ?? '').join(''), 'haha!')
   assert.deepEqual(updates.at(-1).result.usageSteps.map(item => item.stepType), ['agent_response', 'checkpoint'])
+  assert.deepEqual(observed, updates.at(-1).result.usageSteps)
   assert.equal(updates.at(-1).result.reconciled, true)
+})
+
+test('withdraws the live usage snapshot when a completed step conflicts', () => {
+  const observed = []
+  const updates = runTurn(createAgyHeadlessTurn({ freshSession: true, onUsageStep: step => observed.push(step) }), [
+    init,
+    step(1, 'agent_response', 'ACTIVE', { usage: usage(1, 1) }),
+    step(1, 'agent_response', 'DONE', { usage: usage(4, 2) }),
+    step(1, 'agent_response', 'DONE', { usage: usage(3, 3) }),
+    step(2, 'checkpoint', 'DONE', { usage: usage(2, 1) }),
+    terminal(1, usage(5, 4)),
+  ])
+  assert.deepEqual(observed.map(step => step?.usage.totalTokens), [6, undefined])
+  assert.equal(updates.at(-1).result.reconciled, false)
+  assert.equal(updates.at(-1).result.turnUsage.totalTokens, 9)
 })
 
 test('reports tool errors and terminal failure without committing a billing baseline', () => {

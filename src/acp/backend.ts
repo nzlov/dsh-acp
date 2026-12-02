@@ -44,6 +44,8 @@ export interface PromptRequestSize {
 export interface TurnCallbacks {
   update(update: SessionUpdate): void
   toolActivity?(activity: BackendToolActivity): void
+  /** Completed requests observed so far in this prompt. Final usage is reconciled separately. */
+  requestUsage?(requests: readonly BackendRequestUsage[]): void
   approve(request: RequestPermissionRequest): Promise<RequestPermissionResponse>
 }
 

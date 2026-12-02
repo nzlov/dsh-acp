@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createRequire, registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
@@ -38,10 +39,22 @@ test('DSH cost details account for each reported ACP turn once', {
     const ACP = await import('../../lib/index.js')
     const { Context } = await stock('cordis')
     const { createUserMessage } = await stock('dsh-llm')
+    const { defineTool } = await stock('dsh-tools')
     const costMeter = await import(pathToFileURL(requireCostMeter.resolve('dsh-cost-meter')).href)
     const model = { provider: 'acp-codex', model: 'codex-model' }
     const alias = { provider: 'acp-codex-alias', model: 'codex-model' }
     const noUsage = { provider: 'acp-late-usage', model: 'late-usage-model' }
+    const live = { provider: 'acp-codex-live', model: 'default' }
+    const liveToolStarted = Promise.withResolvers()
+    const liveToolRelease = Promise.withResolvers()
+    const liveAgent = process.platform === 'win32' ? undefined : {
+      id: 'codex-live', command: join(directory, 'codex-acp'), args: [], cwd: directory,
+      env: { CODEX_PATH: '', CODEX_ROLLOUT_TRACE_ROOT: '', ACP_TEST_LIVE_TRACE: '1' },
+    }
+    if (liveAgent) {
+      const peer = new URL('../fixtures/codex-child-acp.mjs', import.meta.url)
+      await writeFile(liveAgent.command, '#!' + process.execPath + '\nvoid import(' + JSON.stringify(peer.href) + ')\n', { mode: 0o700 })
+    }
 
     const boot = async () => {
       ctx = new Context()
@@ -59,11 +72,23 @@ test('DSH cost details account for each reported ACP turn once', {
       await install('dsh-tool-executor-native')
       await install('dsh-agent')
       await install('dsh-agent-loop')
+      ctx.tools.register(defineTool({
+        name: 'fixture_wait_billing',
+        description: 'Hold a native tool while ACP reports model usage.',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        async execute() {
+          liveToolStarted.resolve()
+          await liveToolRelease.promise
+          return 'Done.'
+        },
+      }))
       await ctx.plugin(costMeter).await()
-      await ctx.plugin(ACP, { agents: ['codex', 'codex-alias', 'late-usage'].map(id => ({
+      const agents = ['codex', 'codex-alias', 'late-usage'].map(id => ({
         id, command: process.execPath, args: [fixture, id === 'codex-alias' ? 'codex' : id, directory, 'billing'],
         cwd: directory, tools: false,
-      })) }).await()
+      }))
+      await ctx.plugin(ACP, { agents: [...agents, ...(liveAgent ? [liveAgent] : [])] }).await()
       return ctx.get('costMeter')
     }
 
@@ -77,10 +102,11 @@ test('DSH cost details account for each reported ACP turn once', {
     const meter = await boot()
     const route = `${model.provider}:${model.model}`
     const aliasRate = `${alias.provider}:resolved-codex-model`
+    const liveRate = `${live.provider}:${live.model}`
     const price = { currency: 'USD', cacheMiss: 2, cacheHit: 1, output: 4 }
     await meter.updateConfig({
-      priceOverrides: { [route]: '__custom__', [aliasRate]: '__custom__' },
-      prices: { custom: { [route]: price, [aliasRate]: price } },
+      priceOverrides: { [route]: '__custom__', [aliasRate]: '__custom__', [liveRate]: '__custom__' },
+      prices: { custom: { [route]: price, [aliasRate]: price, [liveRate]: price } },
     })
     const handle = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: model })
     const sessionId = handle.agent.session.id
@@ -163,6 +189,44 @@ test('DSH cost details account for each reported ACP turn once', {
       ?.data.message.source.replayState.response.updates.find(update => update.sessionUpdate === 'usage_update')
     assert.deepEqual(recordedUsage?.cost, { amount: 0.045, currency: 'USD' })
     await other.dispose()
+
+    if (liveAgent) {
+      const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: live })
+      const session = running.agent.session
+      const estimatedAmount = (93 * price.cacheMiss + 17 * price.output) / 1_000_000
+      const usageVisible = Promise.withResolvers()
+      const stop = ctx.sessionProjections.onChanged((changed, key, value) => {
+        if (changed === session && key === 'acpReportedCost' && value.liveRequests?.estimatedCost) {
+          usageVisible.resolve(value.liveRequests)
+        }
+      })
+      const deadline = new AbortController()
+      try {
+        running.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Use the native tool.' }] }))
+        const [preview] = await Promise.race([
+          Promise.all([usageVisible.promise, liveToolStarted.promise]),
+          running.agent.whenIdle().then(() => { throw new Error('ACP ended before publishing live usage') }),
+          delay(8_000, undefined, { signal: deadline.signal }).then(() => { throw new Error('Live usage did not arrive') }),
+        ])
+        assert.deepEqual(preview, { calls: 1, tokens: 110, estimatedCost: { amount: estimatedAmount, currency: 'USD' } })
+        assert.equal(session.snapshotEvents().some(event => event.type === 'tool/result' || event.type === 'turn/end'), false)
+        assert.equal((await meter.getSessionBilling({ sessionId: session.id, displayCurrency: 'USD' })).totalCalls, 0)
+      } finally {
+        deadline.abort()
+        stop()
+        liveToolRelease.resolve()
+      }
+      await running.agent.whenIdle()
+      const events = session.snapshotEvents()
+      assert.equal(events.findLast(event => event.type === 'turn/end')?.data.reason.kind, 'completed')
+      assert.equal(ctx.sessionProjections.snapshot(session, ['acpReportedCost']).values.acpReportedCost.liveRequests, undefined)
+      assert.deepEqual(events.filter(event => event.type === 'plugin:dsh-acp/request-usage').map(event => event.data.requestId),
+        ['codex:codex-parent:parent'])
+      const billed = await meter.getSessionBilling({ sessionId: session.id, displayCurrency: 'USD' })
+      assert.equal(billed.totalCalls, 1)
+      assert.ok(Math.abs(billed.cost - estimatedAmount) < 1e-10)
+      await running.dispose()
+    }
 
     await ctx.sessions.flush(handle.agent.session)
     await handle.dispose()

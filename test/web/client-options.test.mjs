@@ -16,7 +16,10 @@ async function loadClientModule() {
         useState: init => [typeof init === 'function' ? init() : init, () => {}],
       }
     }
-    if (id === 'react/jsx-runtime') return { jsx: () => null, jsxs: () => null }
+    if (id === 'react/jsx-runtime') {
+      const element = (type, props) => ({ type, props })
+      return { jsx: element, jsxs: element }
+    }
     if (id === 'react-dom') return { createPortal: node => node }
     if (id === '@deepseek-ai/dsh-client-ui-primitives') {
       return {
@@ -60,6 +63,7 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
   const client = await loadClientModule()
   let dictionaries
   const registeredSlots = []
+  let renderCost
   const ctx = {
     remote: { async $mount() { return () => {} } },
     locale: {
@@ -73,8 +77,9 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
         register()
         return () => {}
       },
-      register(entry) {
+      register(entry, component) {
         registeredSlots.push(entry)
+        if (entry.id === 'dsh-acp-reported-cost') renderCost = component
         return () => {}
       },
     },
@@ -191,4 +196,12 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
   assert.equal(client.formatQuotaReset('2026-12-02T05:24:15Z', now, en), 'Resets in 3h 16m')
   assert.equal(client.formatQuotaReset('2026-12-08T06:09:34Z', now, zh), '6天4小时后重置')
   assert.equal(client.formatQuotaReset('2026-12-02T02:00:00Z', now, zh), '即将重置')
+
+  assert.equal(renderCost({ useProjection: () => undefined, t: zh }), null)
+  const liveRequests = { calls: 2, tokens: 350, estimatedCost: { amount: 0.012, currency: 'USD' } }
+  const live = renderCost({ useProjection: () => ({ liveRequests }), t: zh })
+  assert.equal(live.type, 'span')
+  assert.equal(live.props.children, `本次请求已完成调用 2 · 350 tokens · 估算费用 ${new Intl.NumberFormat().format(0.012)} USD`)
+  assert.equal(renderCost({ useProjection: () => ({ cost: { amount: 1, currency: 'credits' } }), t: en }).props.children,
+    'Agent-reported session cost 1 credits')
 })

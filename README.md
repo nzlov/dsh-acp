@@ -90,6 +90,8 @@ AGY Headless 和 Codex ACP 自建的子会话可从父会话「过程」中的�
 
 底座通过 `usage_update.cost` 上报会话累计费用时，Web 输入框下方即时显示金额和原单位。会话创建时已收到的占用和费用也会在首个请求开始时显示。挂载 `dsh-cost-meter` 后，底座提供的 token 用量进入原生「本会话费用明细」。同一 DSH 步骤内的多笔用量按 token 分项合计。费用插件优先按配置的模型结算，Codex ACP 提供唯一响应模型时可用其匹配备用价格。
 
+Codex ACP 和 AGY Headless 在请求运行期间向 DSH 会话投影推送已完成的调用数和 token，工具等待期间也会更新。输入框下方沿用累计费用的展示位置。当前路由在 `dsh-cost-meter` 中显式配置固定自定义单价时，同时显示估算金额。正式账单在 ACP 请求返回并完成用量对账后更新。
+
 Codex ACP 的逐请求用量通过本地 Rollout Trace 获取。插件使用录制对应的 Codex CLI 还原当前回合，按请求 ID 保存模型、token 和能核对的工具关联。临时 trace 可含提示和工具数据，会话进程结束时清理。原生 ACP 汇总是 trace 不可用或用量对账失败时的计费来源。
 
 无需宿主审批且权限兼容的 AGY 纯文本新回合通过 Headless `stream-json` 在同一远端会话中执行，并按会话 ID 和步骤索引保存已完成步骤的用量。需要 DSH 审批、DSH MCP 桥接、发送附件或执行 ACP 斜杠命令的回合继续使用 ACP。Headless 计费用量来自步骤事件，上下文占用则在回合结束后尝试通过 ACP 采样。

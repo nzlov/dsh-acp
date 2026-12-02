@@ -8,6 +8,7 @@ import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-p
 import { useCallback, useEffect, useId, useRef, useState, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
 import type { ReportedCost } from '../usage/tokens.js'
+import type { AcpCostView } from '../usage/live-usage.js'
 import type { AcpOption, OptionChange, OptionValue, OptionView } from '../options/options.js'
 import { childSessionRemote } from '../dsh/child-session-remote.js'
 import { optionRemote } from '../dsh/options-remote.js'
@@ -31,6 +32,8 @@ const en = {
   normal: 'Normal', fast: 'Fast', enabled: 'On', disabled: 'Off',
   default: 'Default', plan: 'Plan',
   reportedCost: 'Agent-reported session cost',
+  liveRequests: 'Completed calls in current request',
+  estimatedCost: 'Estimated cost',
   quotaTitle: 'Subscription Quota',
   quotaUnavailable: 'Quota unavailable',
   quotaLoading: 'Refreshing…',
@@ -55,6 +58,8 @@ const zh: typeof en = {
   normal: '普通', fast: '快速', enabled: '开启', disabled: '关闭',
   default: '默认', plan: '计划',
   reportedCost: '底座上报的累计费用',
+  liveRequests: '本次请求已完成调用',
+  estimatedCost: '估算费用',
   quotaTitle: '订阅额度',
   quotaUnavailable: '额度不可用',
   quotaLoading: '刷新中…',
@@ -109,7 +114,7 @@ interface QuotaSlotProps extends QuotaActions {
 }
 
 interface CostSlotProps {
-  useProjection(key: 'acpReportedCost'): { cost?: ReportedCost } | undefined
+  useProjection(key: 'acpReportedCost'): AcpCostView | undefined
   t: Translator
 }
 
@@ -171,10 +176,17 @@ export async function apply(context: Context): Promise<void> {
 }
 
 function ReportedCostSlot({ useProjection, t }: CostSlotProps) {
-  const cost = useProjection('acpReportedCost')?.cost
-  if (!cost) return null
-  const value = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 8 }).format(cost.amount)
-  const label = `${t('reportedCost')} ${value} ${cost.currency}`
+  const { cost, liveRequests } = useProjection('acpReportedCost') ?? {}
+  if (!cost && !liveRequests) return null
+  const format = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 8 })
+  const amount = (value: ReportedCost) => `${format.format(value.amount)} ${value.currency}`
+  const parts = []
+  if (cost) parts.push(`${t('reportedCost')} ${amount(cost)}`)
+  if (liveRequests) {
+    parts.push(`${t('liveRequests')} ${format.format(liveRequests.calls)} · ${format.format(liveRequests.tokens)} tokens`)
+    if (liveRequests.estimatedCost) parts.push(`${t('estimatedCost')} ${amount(liveRequests.estimatedCost)}`)
+  }
+  const label = parts.join(' · ')
   return <span className="dsh-acp-reported-cost" title={label}>{label}</span>
 }
 

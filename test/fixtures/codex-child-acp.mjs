@@ -1,6 +1,8 @@
 import { copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const args = process.argv.slice(2)
 if (args[0] === 'cli' && args[1] === 'debug') {
@@ -12,6 +14,8 @@ if (args[0] === 'cli' && args[1] === 'debug') {
   const commands = [{ id: 'child-command', type: 'commandExecution', command: 'printf probe', aggregatedOutput: 'probe', exitCode: 0 }]
   const turnRecord = { id: 'child-turn', status: 'completed', items: [...commands, { id: 'reply', type: 'agentMessage', text: 'Child task done.' }] }
   const write = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
+  let bridge
+  const waitForNativeTool = process.env.ACP_TEST_LIVE_TRACE === '1'
   for await (const line of createInterface({ input: process.stdin })) {
     const { id, method, params } = JSON.parse(line)
     if (id === undefined) continue
@@ -30,8 +34,10 @@ if (args[0] === 'cli' && args[1] === 'debug') {
       }
     } else if (method === 'initialize') {
       result = { protocolVersion: 1, agentInfo: { name: '@agentclientprotocol/codex-acp', version } }
-    } else if (method === 'session/new') result = { sessionId: parent }
-    else if (method === 'session/prompt') {
+    } else if (method === 'session/new') {
+      bridge = params.mcpServers.find(server => server.name === 'dsh')
+      result = { sessionId: parent }
+    } else if (method === 'session/prompt') {
       const meta = { schema_version: 3, root_thread_id: parent, trace_id: 'test' }
       const completed = { status: 'completed' }
       const tool = (id, thread, turn, type, extra = {}) => ({
@@ -66,8 +72,21 @@ if (args[0] === 'cli' && args[1] === 'debug') {
       const bundle = join(process.env.CODEX_ROLLOUT_TRACE_ROOT, 'trace-test-' + parent)
       await mkdir(bundle, { recursive: true })
       await writeFile(join(bundle, 'manifest.json'), JSON.stringify(meta))
+      if (waitForNativeTool) trace.codex_turns['parent-turn'].execution = { status: 'running' }
       await writeFile(join(bundle, 'trace.jsonl'), JSON.stringify(trace))
       const update = update => write({ method: 'session/update', params: { sessionId: parent, update } })
+      if (waitForNativeTool) {
+        const connection = new Client({ name: 'codex-usage-fixture', version: '1' })
+        try {
+          await connection.connect(new StdioClientTransport({ command: bridge.command, args: bridge.args }))
+          const tool = await connection.callTool({ name: 'fixture_wait_billing', arguments: {} })
+          if (tool.isError) throw new Error('Expected the native tool to succeed')
+        } finally {
+          await connection.close()
+        }
+        trace.codex_turns['parent-turn'].execution = completed
+        await writeFile(join(bundle, 'trace.jsonl'), JSON.stringify(trace))
+      }
       if (!process.env.ACP_TEST_TRACE_ONLY) {
         update({ sessionUpdate: 'tool_call', toolCallId: 'spawn', title: 'Start subagent Editor', kind: 'other',
           status: 'completed', rawInput: { agentThreadId: child, agentPath: '/root/editor', activityKind: 'started' } })

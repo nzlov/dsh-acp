@@ -3,8 +3,8 @@ import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { AgentConfig } from '../config.js'
 import { combinePromptUsage } from '../usage/tokens.js'
 import { AgyHeadlessTransport } from './agy-headless-transport.js'
-import { createAgyHeadlessTurn, type AgyHeadlessCursor } from './agy-headless.js'
-import type { BackendPromptResponse, TurnCallbacks } from './backend.js'
+import { createAgyHeadlessTurn, type AgyHeadlessCursor, type AgyHeadlessUsageStep } from './agy-headless.js'
+import type { BackendPromptResponse, BackendRequestUsage, TurnCallbacks } from './backend.js'
 import { isAgyPermissionFlag } from './permissions.js'
 
 export function agyHeadlessArgs(
@@ -46,11 +46,31 @@ function acpUsage(usage: TokenUsage | undefined): Usage | undefined {
   }
 }
 
+function requestUsage(step: AgyHeadlessUsageStep): BackendRequestUsage | undefined {
+  const usage = acpUsage(step.usage)
+  return usage && { requestId: step.id, usage, granularity: 'step' }
+}
+
 export async function promptAgyHeadless(
   transport: AgyHeadlessTransport, text: string, callbacks: TurnCallbacks, signal: AbortSignal,
   freshSession: boolean, cursor?: AgyHeadlessCursor,
 ): Promise<{ response: BackendPromptResponse; cursor?: AgyHeadlessCursor }> {
-  const turn = createAgyHeadlessTurn({ expectedSessionId: transport.id, freshSession, cursor })
+  const completed: BackendRequestUsage[] = []
+  const turn = createAgyHeadlessTurn({
+    expectedSessionId: transport.id, freshSession, cursor,
+    onUsageStep: callbacks.requestUsage && (step => {
+      if (!step) {
+        completed.length = 0
+        callbacks.requestUsage?.([])
+        return
+      }
+      const request = requestUsage(step)
+      if (request) {
+        completed.push(request)
+        callbacks.requestUsage?.([...completed])
+      }
+    }),
+  })
   const observed = new Set<'agent_message_chunk' | 'agent_thought_chunk'>()
   const emit = (sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk', text: string | undefined) => {
     if (!text) return
@@ -75,10 +95,7 @@ export async function promptAgyHeadless(
   ) : undefined
   const usage = acpUsage(settled.turnUsage ?? observedUsage)
   const requests = settled.reconciled || (!settled.turnUsage && observedUsage)
-    ? settled.usageSteps.flatMap(step => {
-      const usage = acpUsage(step.usage)
-      return usage ? [{ requestId: step.id, usage, granularity: 'step' as const }] : []
-    }) : undefined
+    ? settled.usageSteps.flatMap(step => requestUsage(step) ?? []) : undefined
   const requestId = settled.cursor?.stepIndex === undefined ? undefined
     : `agy-headless:${transport.id}:turn:${settled.cursor.stepIndex}`
   return {

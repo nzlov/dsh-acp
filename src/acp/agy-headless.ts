@@ -17,6 +17,8 @@ export interface AgyHeadlessTurnOptions {
   cursor?: AgyHeadlessCursor
   /** The caller has confirmed that the conversation has no previous turns. */
   freshSession?: boolean
+  /** An undefined sample invalidates earlier observations for this prompt. */
+  onUsageStep?(step: AgyHeadlessUsageStep | undefined): void
 }
 
 type UsageStepType = 'agent_response' | 'checkpoint'
@@ -100,6 +102,10 @@ const optionalCounters = ['cacheReadTokens', 'cacheWriteTokens', 'reasoningToken
 const tokenCounters = ['inputTokens', 'outputTokens', 'totalTokens', ...optionalCounters] as const
 const zeroUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 } satisfies TokenUsage
 
+function usageStep(sessionId: string, stepIndex: number, stepType: UsageStepType, usage: TokenUsage): AgyHeadlessUsageStep {
+  return { id: `agy-headless:${sessionId}:${stepIndex}`, stepIndex, stepType, usage }
+}
+
 function usageDifference(previous: TokenUsage, current: TokenUsage): TokenUsage | undefined {
   const inputTokens = current.inputTokens - previous.inputTokens
   const outputTokens = current.outputTokens - previous.outputTokens
@@ -166,7 +172,7 @@ export function createAgyHeadlessTurn(options: AgyHeadlessTurnOptions = {}): {
   pushLine(line: string): AgyHeadlessUpdate | undefined
   push(event: unknown): AgyHeadlessUpdate | undefined
 } {
-  const { cursor, freshSession } = options
+  const { cursor, freshSession, onUsageStep } = options
   const expectedSessionId = options.expectedSessionId ?? cursor?.sessionId
   if (cursor && expectedSessionId !== cursor.sessionId) {
     throw new Error('AGY Headless cursor belongs to a different conversation')
@@ -178,6 +184,11 @@ export function createAgyHeadlessTurn(options: AgyHeadlessTurnOptions = {}): {
   let conflictingSteps = false
   const steps = new Map<number, StepState>()
   const normalizeTool = createAcpToolActivityNormalizer()
+
+  function markConflict(): void {
+    if (!conflictingSteps) onUsageStep?.(undefined)
+    conflictingSteps = true
+  }
 
   function checkSession(value: unknown): string | undefined {
     const id = string(value)
@@ -230,15 +241,16 @@ export function createAgyHeadlessTurn(options: AgyHeadlessTurnOptions = {}): {
     stepIndex = Math.max(stepIndex ?? index, index)
     const previous = steps.get(index)
     const usage = state === 'DONE' && usageStepType(type) ? headlessUsage(data.usage) : undefined
-    if (state === 'DONE' && !usageStepType(type) && data.usage != null) conflictingSteps = true
+    if (state === 'DONE' && !usageStepType(type) && data.usage != null) markConflict()
     if (previous && (previous.type !== type || previous.terminal)) {
       if (previous.type !== type
-        || (terminal && (previous.terminal !== state || !isDeepStrictEqual(previous.usage, usage)))) conflictingSteps = true
+        || (terminal && (previous.terminal !== state || !isDeepStrictEqual(previous.usage, usage)))) markConflict()
       return
     }
     const toolActivity = type === 'tool' || type === 'subagent'
       ? updateTool(data, `agy-headless:${id}:tool:${index}`, state, previous?.activity) : undefined
     steps.set(index, { type, terminal: terminal ? state : undefined, usage, activity: toolActivity ?? previous?.activity })
+    if (!conflictingSteps && usage && usageStepType(type)) onUsageStep?.(usageStep(id, index, type, usage))
     const textDelta = type === 'agent_response' ? string(data.text_delta) : undefined
     const thoughtDelta = type === 'agent_response' ? string(data.thinking_delta ?? data.thought_delta) : undefined
     if (textDelta || thoughtDelta || toolActivity) {
@@ -272,7 +284,7 @@ export function createAgyHeadlessTurn(options: AgyHeadlessTurnOptions = {}): {
           complete = false
           continue
         }
-        usageSteps.push({ id: `agy-headless:${sessionId}:${index}`, stepIndex: index, stepType: type, usage })
+        usageSteps.push(usageStep(sessionId, index, type, usage))
         stepTotal = combinePromptUsage(stepTotal, usage)
       }
     }

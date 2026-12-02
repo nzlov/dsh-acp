@@ -19,26 +19,32 @@ async function fixture(t, mismatch = false) {
     await session.close()
     await rm(cwd, { force: true, recursive: true })
   })
-  const updates = [], activities = []
+  const updates = [], activities = [], liveUsage = []
   const result = await session.prompt([{ type: 'text', text: 'Send this once.' }], {
     update: update => updates.push(update),
     toolActivity: activity => activities.push(activity),
+    requestUsage: requests => liveUsage.push([activities.length, requests.map(({ requestId, usage }) => [requestId, usage.totalTokens])]),
     approve: async () => ({ outcome: { outcome: 'cancelled' } }),
   }, t.signal)
   const trace = (await readFile(tracePath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
-  return { result, updates, activities, trace, session }
+  return { result, updates, activities, trace, session, liveUsage }
 }
 
 test('AGY closes ACP before sending Headless, then reloads the same conversation', {
   skip: process.platform === 'win32', timeout: 10_000,
 }, async t => {
-  const { result, updates, trace, activities, session } = await fixture(t)
+  const { result, updates, trace, activities, session, liveUsage } = await fixture(t)
   assert.deepEqual(trace.map(entry => entry.kind), ['close', 'headless', 'resume'])
   assert.deepEqual(trace.map(entry => entry.sessionId), [session.id, session.id, session.id])
   assert.equal(trace[1].text, 'Send this once.')
   assert.deepEqual(result.requests?.map(({ usage }) => usage.totalTokens), [11, 21])
   assert.deepEqual(result.requests?.map(({ granularity }) => granularity), ['step', 'step'])
   assert.equal(result.usage?.totalTokens, 32)
+  const first = [`agy-headless:${session.id}:1`, 11]
+  assert.deepEqual(liveUsage, [
+    [0, [first]],
+    [1, [first, [`agy-headless:${session.id}:3`, 21]]],
+  ])
   assert.deepEqual(activities.map(({ name, status }) => [name, status]), [['read_file', 'completed']])
   assert.deepEqual(updates.filter(update => update.sessionUpdate === 'agent_message_chunk').map(update => update.content.text), ['reply'])
   assert.equal(session.contextUsage().used, 104)

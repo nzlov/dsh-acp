@@ -7,11 +7,16 @@ import { reportedCostSchema as costSchema, type ReportedCost } from './tokens.js
 
 const usageRecord = 'plugin:dsh-acp/usage'
 const contextSchema = z.object({ used: z.int().nonnegative(), size: z.int().positive() })
+const liveRequestsSchema = z.object({
+  calls: z.int().positive(), tokens: z.int().nonnegative(), estimatedCost: costSchema.optional(),
+})
+type LiveRequests = z.infer<typeof liveRequestsSchema>
 const usageSchema = z.object({
   context: contextSchema.optional(),
   contextReset: z.literal(true).optional(),
   cost: costSchema.optional(),
   newSession: z.literal(true).optional(),
+  liveRequests: liveRequestsSchema.nullable().optional(),
 })
 type Usage = z.infer<typeof usageSchema>
 type UsageRecord = Route & Usage
@@ -22,9 +27,12 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
+export interface AcpCostView { cost?: ReportedCost; liveRequests?: LiveRequests }
+type CostState = AcpCostView & { route?: Route; selected?: Route }
+
 declare module '@deepseek-ai/dsh-session-projection' {
   interface SessionProjectionMap {
-    acpReportedCost: { cost?: ReportedCost }
+    acpReportedCost: AcpCostView
   }
 }
 
@@ -53,10 +61,18 @@ export function readUsage(event: SessionEvent): UsageRecord | undefined {
 
 export const acpCostProjection = {
   key: 'acpReportedCost',
-  stateVersion: 2,
-  stateSchema: z.object({ route: routeSchema.optional(), selected: routeSchema.optional(), cost: costSchema.optional() }),
+  stateVersion: 3,
+  stateSchema: z.object({
+    route: routeSchema.optional(), selected: routeSchema.optional(),
+    cost: costSchema.optional(), liveRequests: liveRequestsSchema.optional(),
+  }),
   init: () => ({}),
-  apply(state: { route?: Route; selected?: Route; cost?: ReportedCost }, event: SessionEvent) {
+  apply(state: CostState, event: SessionEvent): CostState {
+    if (event.type === 'turn/start' || event.type === 'turn/end' || event.type === 'session/end-seed') {
+      if (!state.liveRequests) return state
+      const { liveRequests, ...rest } = state
+      return rest
+    }
     if (event.type === 'model/selection') {
       const { provider, model } = event.data
       const { route, selected, cost } = state
@@ -70,15 +86,22 @@ export const acpCostProjection = {
     }
     const usage = readUsage(event)
     if (state.selected || !usage || !matchesRoute(state.route, usage)) return state
-    if (usage.cost) {
-      return state.cost?.amount === usage.cost.amount && state.cost.currency === usage.cost.currency
-        ? state : { ...state, cost: usage.cost }
+    if (usage.newSession || usage.liveRequests === null) {
+      const { liveRequests, ...rest } = state
+      state = rest
     }
-    return usage.newSession && state.cost ? { route: state.route } : state
+    if (usage.cost && (state.cost?.amount !== usage.cost.amount || state.cost.currency !== usage.cost.currency)) {
+      state = { ...state, cost: usage.cost }
+    } else if (!usage.cost && usage.newSession && state.cost) {
+      const { cost, ...rest } = state
+      state = rest
+    }
+    return usage.liveRequests ? { ...state, liveRequests: usage.liveRequests } : state
   },
   wire: {
-    viewSchema: z.object({ cost: costSchema.optional() }),
-    view: ({ cost }: { cost?: ReportedCost }) => cost ? { cost } : emptyCost,
+    viewSchema: z.object({ cost: costSchema.optional(), liveRequests: liveRequestsSchema.optional() }),
+    view: ({ cost, liveRequests }: CostState): AcpCostView => cost || liveRequests
+      ? { ...(cost && { cost }), ...(liveRequests && { liveRequests }) } : emptyCost,
     summary: false,
   },
 } as const

@@ -20,7 +20,9 @@ import { AgyQuotaCache } from './agy-quota.js'
 import { readCodexContextWindows } from './codex-catalog.js'
 import { readCodexChildHistory, type CodexChildHistoryOptions } from './codex-child-history.js'
 import type { BackendChildSessionReference } from './child-session.js'
-import { createCodexRequestUsage, type CodexRequestUsageCollector, type CodexTracedChildSession } from './codex-request-usage.js'
+import {
+  createCodexRequestUsage, observeCodexRequestUsage, type CodexRequestUsageCollector, type CodexTracedChildSession,
+} from './codex-request-usage.js'
 import { codexResponseModel } from './codex-usage.js'
 import type { AgentConfig } from '../config.js'
 import { acceptsOptionValue, type AcpOption, type OptionValue } from '../options/options.js'
@@ -648,7 +650,15 @@ class StdioSession implements BackendSession {
     try {
       const requestId = this.peer.promptRequestId()
       const trace = this.agentName === codexAgentName ? await this.peer.requestUsage?.begin(this.id, signal) : undefined
+      const live = new AbortController()
+      const readLive = trace && callbacks.requestUsage && observeCodexRequestUsage(
+        trace, () => [...tools.values()], callbacks.requestUsage, AbortSignal.any([signal, live.signal]),
+      ).catch(() => {})
       const response = await interruptible(() => this.peer.request('session/prompt', { sessionId: this.id, prompt: input }), signal)
+        .finally(async () => {
+          live.abort()
+          await readLive
+        })
       const responseModel = this.agentName === codexAgentName && response.usage && codexResponseModel(response._meta)
       const observedTools = tools.size > 0 ? [...tools.values()] : undefined
       const requests = response.usage && response.stopReason !== 'cancelled' ? await trace?.read(observedTools, signal) : undefined
@@ -692,10 +702,12 @@ class StdioSession implements BackendSession {
         return
       }
       try {
+        const previous = this.headlessCursor
+        this.headlessCursor = undefined
         const { response, cursor } = await promptAgyHeadless(
           transport, text.join('\n\n'), {
             ...callbacks, toolActivity: activity => callbacks.toolActivity?.(this.childActivity(activity)),
-          }, running, !this.resumed && !this.hasPrompted, this.headlessCursor,
+          }, running, !this.resumed && !this.hasPrompted, previous,
         )
         this.headlessCursor = cursor
         return response

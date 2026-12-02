@@ -57,6 +57,7 @@ export class ActiveTurn {
   bridge?: ToolBridge
   toolActivity?: ToolActivityObserver & { readonly complete: boolean }
   observeUsage?: (contextReset?: boolean) => void
+  observeRequestUsage?: TurnCallbacks['requestUsage']
   waiting?: PendingTool
   private closing?: Promise<void>
   private readonly abort = new AbortController()
@@ -105,6 +106,9 @@ export class ActiveTurn {
     if (!this.session) throw new Error('ACP 会话未建立')
     void this.session.prompt(input, {
       approve,
+      requestUsage: this.observeRequestUsage && (requests => {
+        if (!this.signal.aborted) this.observeRequestUsage?.(requests)
+      }),
       toolActivity: activity => {
         if (!this.signal.aborted) this.toolActivity?.update(activity)
       },
