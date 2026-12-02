@@ -10,9 +10,15 @@ interface ChildRun {
   stopped?: boolean
 }
 
+interface StoppedInbox {
+  queued: Set<MessageId>
+  settlementWake: boolean
+}
+
 export function installSubagentStop(ctx: Context, accepts: (provider: string) => boolean): void {
   const children = new Map<SessionId, ChildRun>()
   const stoppedRoots = new WeakSet<Agent>()
+  const stoppedInboxes = new WeakMap<Agent, StoppedInbox>()
   const notices = new WeakMap<Agent, Set<MessageId>>()
   const watching = new Map<Agent, { signal: AbortSignal; remove(): void }>()
 
@@ -28,6 +34,8 @@ export function installSubagentStop(ctx: Context, accepts: (provider: string) =>
   function stopChild(id: SessionId, child: ChildRun): void {
     if (child.stopped) return
     child.stopped = true
+    const agent = ctx.agents.get(id)
+    if (agent) rememberStoppedInbox(agent)
     try {
       ctx.subagents.interrupt(id, { kind: 'ancestor', agent: child.root })
     } catch (error) {
@@ -38,6 +46,7 @@ export function installSubagentStop(ctx: Context, accepts: (provider: string) =>
   function stopTree(root: Agent): void {
     if (stoppedRoots.has(root) || rootOf(root) !== root) return
     stoppedRoots.add(root)
+    rememberStoppedInbox(root)
     // The Agent registry also covers local children published before a plugin reload.
     for (const child of ctx.agents.list()) {
       if (child !== root && child.status === 'running' && !children.has(child.id) && rootOf(child) === root) {
@@ -47,6 +56,11 @@ export function installSubagentStop(ctx: Context, accepts: (provider: string) =>
     for (const [id, child] of children) {
       if (child.root === root && ctx.agents.get(id)?.status !== 'idle') stopChild(id, child)
     }
+  }
+
+  function rememberStoppedInbox(agent: Agent): void {
+    const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep]
+    stoppedInboxes.set(agent, { queued: new Set(pending.map(message => message.id)), settlementWake: false })
   }
 
   function unwatch(agent: Agent): void {
@@ -69,13 +83,32 @@ export function installSubagentStop(ctx: Context, accepts: (provider: string) =>
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     const source = message.source
     if (source.kind !== 'subagent-settled' || !children.get(source.senderSessionId)?.stopped) return
-    // A settlement queued during cancellation could take the next turn ahead of user input.
+    const inbox = stoppedInboxes.get(agent)
+    if (inbox && agent.inbox.remove(message.id)) {
+      inbox.settlementWake = true
+      return
+    }
     if (agent.status === 'running' && agent.inbox.remove(message.id)) return
     let pending = notices.get(agent)
     if (!pending) notices.set(agent, pending = new Set())
     pending.add(message.id)
   })
-  ctx.on('agent/inbox/discarded', ({ agent, message }) => { notices.get(agent)?.delete(message.id) })
+  ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+    notices.get(agent)?.delete(message.id)
+    const queued = stoppedInboxes.get(agent)?.queued
+    // Editing replaces a pending item in place. Steering removes it before submitting the same ID again.
+    if (queued?.has(message.id) && [...agent.inbox.nextTurn, ...agent.inbox.nextStep]
+      .every(pending => pending.id !== message.id)) queued.delete(message.id)
+  })
+
+  ctx.on('agent/status', ({ agent, status }) => {
+    const inbox = stoppedInboxes.get(agent)
+    if (status !== 'running' || !inbox?.settlementWake) return
+    inbox.settlementWake = false
+    if ([...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => !inbox.queued.has(message.id))) return
+    // The driver has started waking but has yet to open a turn or claim queued messages.
+    agent.cancel({ kind: 'hook', reason: 'ACP child cancellation' }, { keepInbox: true })
+  })
 
   ctx.on('agent/pre-step', async ({ agent, messages, signal, modelSelection }, next) => {
     if (agent.session.header.origin !== 'subagent' && accepts(modelSelection.provider)
@@ -101,11 +134,13 @@ export function installSubagentStop(ctx: Context, accepts: (provider: string) =>
   ctx.on('session/event', (session, event) => {
     if (event.type !== 'turn/start' && event.type !== 'turn/end') return
     const agent = ctx.agents.get(session.id)
-    if (!agent || agent.session !== session || session.header.origin === 'subagent') return
+    if (!agent || agent.session !== session) return
     if (event.type === 'turn/start') {
+      stoppedInboxes.delete(agent)
       stoppedRoots.delete(agent)
       return
     }
+    if (session.header.origin === 'subagent') return
     const reason = event.data.reason
     const provider = agent.model.current()?.provider
     if (reason.kind === 'aborted' && reason.reason.kind === 'user'

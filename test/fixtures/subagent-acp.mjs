@@ -140,6 +140,8 @@ async function request(method, params) {
         reportContext(3_200, 128_000, 0.02)
         usage = { inputTokens: 40, outputTokens: 5, totalTokens: 45 }
         text = 'Parent received the recheck'
+      } else if (textBlocks.includes('This user input was queued before stopping.')) {
+        text = 'Parent handled the queued user input'
       } else if (textBlocks.includes('Continue after stopping the child.')) {
         text = 'Parent handled the new user input'
       } else if (textBlocks.includes('Delegate via DSH') || textBlocks[0] === '/delegate') {

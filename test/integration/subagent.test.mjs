@@ -30,12 +30,20 @@ test('cancelling an ACP parent stops its native child without prompting ACP agai
   t => verifySubagent(t, { cancel: true }))
 test('a follow-up queued behind a child cancellation runs as soon as the ACP parent stops', testOptions,
   t => verifySubagent(t, { cancel: true, followupWhileStopping: true }))
+test('a child cancellation leaves older next-turn input queued until a new user message wakes ACP', testOptions,
+  t => verifySubagent(t, { cancel: true, queueBeforeStopping: true }))
+test('a real follow-up during cancellation runs after older queued input in FIFO order', testOptions,
+  t => verifySubagent(t, { cancel: true, queueBeforeStopping: true, followupWhileStopping: true }))
+test('steering queued input during cancellation runs it with its original message ID', testOptions,
+  t => verifySubagent(t, { cancel: true, queueBeforeStopping: true, steerWhileStopping: true }))
+test('a child cancellation received after the parent is idle leaves older input queued', testOptions,
+  t => verifySubagent(t, { cancel: true, queueBeforeStopping: true, lateSettlement: true }))
 test('the DSH session log preserves a slash command receipt across an ACP plugin reload', testOptions,
   t => verifySubagent(t, { slash: true, newOnly: true, reload: true }))
 
 async function verifySubagent(t, {
   ptc = false, fork = false, restore = false, switchBackend = false, slash = false, newOnly = false, reload = false,
-  cancel = false, followupWhileStopping = false,
+  cancel = false, queueBeforeStopping = false, followupWhileStopping = false, steerWhileStopping = false, lateSettlement = false,
 } = {}) {
   const stock = useDshHost(hostLocation)
   const ACP = await import('../../lib/index.js')
@@ -57,9 +65,11 @@ async function verifySubagent(t, {
       'workspace-write:never': { mode: 'workspace-never' },
     } }),
   }))
-  const followup = (agent, text) => agent.followup(createUserMessage({
-    source: { kind: 'user' }, content: [{ type: 'text', text }],
-  }))
+  const followup = (agent, text) => {
+    const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+    agent.followup(message)
+    return message
+  }
   const readWire = async () =>
     (await readFile(join(directory, 'subagent-requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
   let ctx
@@ -118,11 +128,20 @@ async function verifySubagent(t, {
     let child
     let liveChildChecked = false
     const allowParentTurnEnd = cancel ? Promise.withResolvers() : undefined
+    const allowChildTurnEnd = lateSettlement ? Promise.withResolvers() : undefined
+    let childStoppingSignal
+    const queuedInput = 'This user input was queued before stopping.'
+    let queuedMessage
     const settlements = []
     if (cancel) ctx.on('agent/inbox/inserted', ({ agent: recipient, message }) => {
       if (recipient === agent && message.source.kind === 'subagent-settled') settlements.push(message.source)
     })
-    ctx.on('agent/turn-stopping', async ({ agent: stopping }) => {
+    ctx.on('agent/turn-stopping', async ({ agent: stopping, signal }) => {
+      if (allowChildTurnEnd && stopping === child) {
+        childStoppingSignal = signal
+        await allowChildTurnEnd.promise
+        return
+      }
       if (stopping !== agent || child) return
       const { subagentCatalog } = ctx.sessionProjections.snapshot(agent.session, ['subagentCatalog']).values
       assert.equal(subagentCatalog.length, 1)
@@ -142,15 +161,21 @@ async function verifySubagent(t, {
         liveChildChecked = true
         if (switchBackend) agent.model.select(replacement)
         if (allowParentTurnEnd) {
+          if (queueBeforeStopping) queuedMessage = followup(agent, queuedInput)
+          if (allowChildTurnEnd) {
+            // Let the child reach its own stopping hook, then hold it there until the parent is idle.
+            await writeFile(join(directory, 'parent-stopping'), '')
+            await t.waitFor(() => assert.ok(childStoppingSignal), { timeout: 5_000 })
+          }
           agent.cancel({ kind: 'user' }, { keepInbox: true })
           // Keep the parent turn open while the test checks that its child was already aborted.
           await allowParentTurnEnd.promise
         }
       } finally {
         // Release the fixture after the parent's first reply and the child's live reports are visible.
-        await writeFile(join(directory, 'parent-stopping'), '')
+        if (!allowChildTurnEnd) await writeFile(join(directory, 'parent-stopping'), '')
       }
-      await ctx.subagents.waitForTreeWork(agent)
+      if (!allowChildTurnEnd) await ctx.subagents.waitForTreeWork(agent)
       if (reload) {
         // No continuation storage service is mounted in this fixture. Only the DSH session log survives.
         await acp.dispose()
@@ -168,17 +193,39 @@ async function verifySubagent(t, {
     }
     if (allowParentTurnEnd) {
       const nextInput = 'Continue after stopping the child.'
+      let nextMessage
+      const assertChildSettled = async () => {
+        await ctx.subagents.waitForTreeWork(agent)
+        assertAborted(child.session.snapshotEvents(), 'parent')
+        assert.deepEqual(settlements.map(source => [source.senderSessionId, source.stopReason]), [[child.id, 'aborted']])
+      }
       try {
         await t.waitFor(() => {
           assert.equal(liveChildChecked, true)
-          assertAborted(child.session.snapshotEvents(), 'parent')
+          if (allowChildTurnEnd) assert.equal(childStoppingSignal?.aborted, true)
+          else assertAborted(child.session.snapshotEvents(), 'parent')
           assert.equal(agent.session.snapshotEvents().some(event => event.type === 'turn/end'), false)
         }, { timeout: 5_000 })
-        await ctx.subagents.waitForTreeWork(agent)
-        assert.deepEqual(settlements.map(source => [source.senderSessionId, source.stopReason]), [[child.id, 'aborted']])
-        if (followupWhileStopping) followup(agent, nextInput)
+        if (!allowChildTurnEnd) await assertChildSettled()
+        if (followupWhileStopping) nextMessage = followup(agent, nextInput)
+        if (steerWhileStopping) {
+          assert.ok(agent.inbox.remove(queuedMessage.id))
+          agent.steer(queuedMessage)
+        }
       } finally {
         allowParentTurnEnd.resolve()
+        try {
+          await agent.whenIdle()
+          if (allowChildTurnEnd) {
+            assert.equal(agent.status, 'idle')
+            assert.deepEqual(settlements, [])
+          }
+        } finally {
+          allowChildTurnEnd?.resolve()
+        }
+      }
+      if (allowChildTurnEnd) {
+        await assertChildSettled()
         await agent.whenIdle()
       }
       const stoppedEvents = agent.session.snapshotEvents()
@@ -189,21 +236,28 @@ async function verifySubagent(t, {
       const childPrompt = wire.find(event => event.method === 'session/prompt' && event.backend === childBackend)
       assert.ok(childPrompt)
       const childCancels = wire.filter(event => event.method === 'session/cancel' && event.backend === childBackend)
-      assert.deepEqual(childCancels.map(event => event.sessionId), [childPrompt.sessionId])
+      if (!allowChildTurnEnd) assert.deepEqual(childCancels.map(event => event.sessionId), [childPrompt.sessionId])
       const parentPrompts = entries => entries.filter(event => event.method === 'session/prompt' && event.backend === 'child-fixture')
-      if (!followupWhileStopping) {
+      if (!followupWhileStopping && !steerWhileStopping) {
+        assert.equal(agent.status, 'idle')
         assert.deepEqual(parentPrompts(wire).map(event => event.textBlocks.at(-1)), [input])
-        followup(agent, nextInput)
+        assert.equal(stoppedEvents.filter(event => event.type === 'turn/start').length, 1)
+        assert.deepEqual(agent.inbox.nextTurn.map(message => message.id), queuedMessage ? [queuedMessage.id] : [])
+        nextMessage = followup(agent, nextInput)
         await agent.whenIdle()
       }
       const stoppedTurnEnd = stoppedEvents.find(event => event.type === 'turn/end')
       const resumedEvents = agent.session.snapshotEvents().filter(event => event.seq > stoppedTurnEnd.seq)
       assertCompleted(resumedEvents)
-      assert.ok(resumedEvents.some(event => event.type === 'user/message' && event.data.source.kind === 'user'
-        && event.data.content.some(block => block.type === 'text' && block.text === nextInput)))
+      assert.deepEqual(notices(resumedEvents), [])
+      const resumedUserMessages = resumedEvents.filter(event => event.type === 'user/message' && event.data.source.kind === 'user')
+      const expectedMessages = [queuedMessage, nextMessage].filter(Boolean)
+      assert.deepEqual(resumedUserMessages.map(event => event.data.id), expectedMessages.map(message => message.id))
       const reply = resumedEvents.findLast(event => event.type === 'assistant/message')?.data.message
-      assert.ok(reply?.content.some(block => block.type === 'text' && block.text === 'Parent handled the new user input'))
-      assert.deepEqual(parentPrompts(await readWire()).map(event => event.textBlocks.at(-1)), [input, nextInput])
+      const expectedReply = steerWhileStopping ? 'Parent handled the queued user input' : 'Parent handled the new user input'
+      assert.ok(reply?.content.some(block => block.type === 'text' && block.text === expectedReply))
+      assert.deepEqual(parentPrompts(await readWire()).map(event => event.textBlocks.at(-1)),
+        [input, ...expectedMessages.map(message => message.content[0].text)])
       return
     }
     await agent.whenIdle()
