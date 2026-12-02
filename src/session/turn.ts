@@ -1,0 +1,235 @@
+import { randomUUID } from 'node:crypto'
+import type { ContentBlock, PromptResponse, SessionUpdate } from '@agentclientprotocol/sdk'
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import type { BackendSession, TurnCallbacks } from '../acp/backend.js'
+import type { Binding } from './history.js'
+import type { GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+import type { ToolBridge } from '../tools/mcp-bridge.js'
+import type { ToolActivityObserver } from '../tools/tool-activity.js'
+
+export interface PendingTool {
+  id: string
+  name: string
+  args: Record<string, unknown>
+  resolve(result: CallToolResult): void
+}
+
+export type TurnEvent =
+  | { type: 'update'; update: SessionUpdate }
+  | { type: 'tool'; call: PendingTool }
+  | { type: 'done'; response: PromptResponse }
+  | { type: 'error'; error: unknown }
+
+class Mailbox {
+  private readonly queued: TurnEvent[] = []
+  private reader?: (event: TurnEvent) => void
+
+  send(event: TurnEvent): void {
+    if (!this.reader) {
+      this.queued.push(event)
+      return
+    }
+    const deliver = this.reader
+    this.reader = undefined
+    deliver(event)
+  }
+
+  receive(): Promise<TurnEvent> {
+    const event = this.queued.shift()
+    if (event) return Promise.resolve(event)
+    return new Promise(resolve => { this.reader = resolve })
+  }
+}
+
+export class ActiveTurn {
+  readonly signal: AbortSignal
+  readonly updates: SessionUpdate[] = []
+  readonly deliveredInputs = new Set<string>()
+  readonly confirmedCommandIds = new Set<string>()
+  remainingInputIds = new Set<string>()
+  pendingContext?: Binding['pendingContext']
+  connectionKey?: string
+  readonly binding?: Omit<Binding, 'prefix' | 'remoteSessionId'>
+  submitted?: GenerateOptions
+  compacted = false
+  previousUsage?: ReturnType<BackendSession['contextUsage']>
+  session?: BackendSession
+  bridge?: ToolBridge
+  toolActivity?: ToolActivityObserver & { readonly complete: boolean }
+  waiting?: PendingTool
+  private closing?: Promise<void>
+  private readonly abort = new AbortController()
+  private readonly events = new Mailbox()
+  private readonly pending = new Set<PendingTool>()
+
+  constructor(
+    readonly provider: string,
+    readonly model: string,
+    readonly effort: string | undefined,
+    readonly number: number | undefined,
+    signal: AbortSignal,
+    timeoutMs: number | undefined,
+    binding?: Omit<Binding, 'prefix' | 'remoteSessionId'>,
+  ) {
+    this.binding = binding
+    this.signal = AbortSignal.any([
+      signal, this.abort.signal, ...(timeoutMs === undefined ? [] : [AbortSignal.timeout(timeoutMs)]),
+    ])
+    this.signal.addEventListener('abort', () => {
+      this.events.send({ type: 'error', error: this.signal.reason })
+    }, { once: true })
+  }
+
+  dispatch(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
+    this.signal.throwIfAborted()
+    return new Promise(resolve => {
+      const call: PendingTool = {
+        id: randomUUID(),
+        name,
+        args,
+        resolve: result => {
+          if (this.pending.delete(call)) resolve(result)
+        },
+      }
+      this.pending.add(call)
+      this.events.send({ type: 'tool', call })
+    })
+  }
+
+  prompt(request: GenerateOptions, messages: readonly RequestMessage[], input: ContentBlock[], approve: TurnCallbacks['approve'], observe?: TurnCallbacks['update']): void {
+    if (!this.session) throw new Error('ACP 会话未建立')
+    void this.session.prompt(input, {
+      approve,
+      toolActivity: activity => {
+        if (!this.signal.aborted) this.toolActivity?.update(activity)
+      },
+      update: update => {
+        if (this.signal.aborted) return
+        // The ACP prompt can report usage while the DSH stream is paused for a native tool.
+        try {
+          observe?.(update)
+          this.events.send({ type: 'update', update })
+        } catch (error) {
+          this.events.send({ type: 'error', error })
+        }
+      },
+    }, this.signal).then(response => {
+      if (response.stopReason !== 'cancelled') {
+        this.submitted = request
+        for (const message of messages) {
+          if (!message.id) continue
+          this.deliveredInputs.add(message.id)
+          if (message.source?.kind === 'acp-command') this.confirmedCommandIds.add(message.id)
+        }
+      }
+      this.events.send({ type: 'done', response })
+    }, error => this.events.send({ type: 'error', error }))
+  }
+
+  next(): Promise<TurnEvent> {
+    this.signal.throwIfAborted()
+    return this.events.receive()
+  }
+
+  close(): Promise<void> {
+    return this.closing ??= this.release()
+  }
+
+  private async release(): Promise<void> {
+    this.abort.abort()
+    this.toolActivity?.finishPrompt()
+    for (const call of this.pending) {
+      call.resolve({ isError: true, content: [{ type: 'text', text: 'DSH 回合已结束' }] })
+    }
+    await Promise.allSettled([this.session?.close(), this.bridge?.close()])
+  }
+}
+
+type IdleConnection = {
+  session: BackendSession
+  bridge?: ToolBridge
+  key: string
+  turn: number | undefined
+  timer: ReturnType<typeof setTimeout>
+}
+
+const idleTimeoutMs = 60_000
+const idleConnectionLimit = 8
+
+/** One active ACP prompt per DSH session, including pauses while DSH runs tools. */
+export class SessionRouter {
+  private readonly active = new Map<string, ActiveTurn>()
+  private readonly idle = new Map<string, IdleConnection>()
+  private readonly retiring = new Map<string, Promise<void>>()
+
+  async take(id: string, key: string, previousId: string | undefined): Promise<IdleConnection | undefined> {
+    await this.retiring.get(id)
+    const cached = this.idle.get(id)
+    if (!cached) return undefined
+    if (cached.key !== key || cached.session.id !== previousId || !cached.session.reusable) {
+      await this.discardIdle(id)
+      return undefined
+    }
+    this.idle.delete(id)
+    clearTimeout(cached.timer)
+    return cached
+  }
+
+  keep(id: string, run: ActiveTurn): void {
+    const { session, bridge, connectionKey: key, number: turn } = run
+    if (!session?.reusable || key === undefined || run.signal.aborted) return
+    void this.discardIdle(id)
+    session.clearCommandObserver()
+    bridge?.setDispatch(undefined)
+    run.session = undefined
+    run.bridge = undefined
+    const timer = setTimeout(() => void this.discardIdle(id, turn), idleTimeoutMs)
+    timer.unref()
+    this.idle.set(id, { session, bridge, key, turn, timer })
+    if (this.idle.size > idleConnectionLimit) {
+      const oldest = this.idle.keys().next().value
+      if (oldest !== undefined) void this.discardIdle(oldest)
+    }
+  }
+
+  async discardIdle(id: string, turn?: number): Promise<void> {
+    const cached = this.idle.get(id)
+    if (!cached || (turn !== undefined && cached.turn !== turn)) return
+    this.idle.delete(id)
+    clearTimeout(cached.timer)
+    const closed = Promise.allSettled([cached.session.close(), cached.bridge?.close()]).then(() => {
+      if (this.retiring.get(id) === closed) this.retiring.delete(id)
+    })
+    this.retiring.set(id, closed)
+    await closed
+  }
+
+  get(sessionId: string | undefined): ActiveTurn | undefined {
+    return sessionId === undefined ? undefined : this.active.get(sessionId)
+  }
+
+  set(sessionId: string | undefined, run: ActiveTurn): void {
+    if (sessionId === undefined) return
+    if (this.active.has(sessionId)) throw new Error('该 DSH 会话已有一轮 ACP 请求')
+    this.active.set(sessionId, run)
+  }
+
+  async release(sessionId: string | undefined, run: ActiveTurn): Promise<void> {
+    await run.close()
+    if (sessionId !== undefined && this.active.get(sessionId) === run) this.active.delete(sessionId)
+  }
+
+  async stop(sessionId: string, turn?: number): Promise<void> {
+    const run = this.active.get(sessionId)
+    if (!run || (turn !== undefined && run.number !== turn)) return
+    await this.release(sessionId, run)
+  }
+
+  async dispose(): Promise<void> {
+    await Promise.all([
+      ...[...this.active].map(([id, run]) => this.release(id, run)),
+      ...this.retiring.values(),
+      ...[...this.idle.keys()].map(id => this.discardIdle(id)),
+    ])
+  }
+}

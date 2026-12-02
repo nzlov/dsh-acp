@@ -1,5 +1,5 @@
 import Schema from '@deepseek-ai/schemastery'
-import type { OptionValue } from './options.js'
+import type { OptionValue } from './options/options.js'
 
 export interface AgentConfig {
   id: string

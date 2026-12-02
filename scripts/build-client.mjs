@@ -1,7 +1,8 @@
+import { rm } from 'node:fs/promises'
 import { build } from 'esbuild'
 
 await build({
-  entryPoints: ['src/client.tsx'],
+  entryPoints: ['src/web/client.tsx'],
   outfile: 'lib/client.js',
   platform: 'browser',
   format: 'cjs',
@@ -14,3 +15,5 @@ await build({
   },
   footer: { js: 'return module.exports; }});' },
 })
+
+await rm('lib/web/client.js', { force: true })
