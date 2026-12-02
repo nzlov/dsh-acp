@@ -11,6 +11,7 @@ import {
   type RequestMessage, type ToolResultMessage,
 } from '@deepseek-ai/dsh-llm'
 import { StdioBackend } from './acp.js'
+import { AgyQuotaCache } from './agy-quota.js'
 import { installAcpCommands } from './commands.js'
 import type { AgentBackend, BackendSession } from './backend.js'
 import { readCodexContextWindows } from './codex-catalog.js'
@@ -27,7 +28,8 @@ import { openOptionStore, type OptionStore } from './option-store.js'
 import { acpCostProjection, appendUsage, reportedCost } from './live-usage.js'
 import { matchesRoute, type Route as ModelRoute } from './options.js'
 import { installReasoningMemory } from './reasoning-memory.js'
-import type { HostPermissions } from './permissions.js'
+import { isAgy, type HostPermissions } from './permissions.js'
+import { AcpQuotaController } from './quota-controller.js'
 import { openRestartRecovery, type RestartRecord, type RestartRecovery } from './restart-recovery.js'
 
 export { Config }
@@ -762,6 +764,7 @@ class AcpAdapter extends LlmAdapter {
 export function apply(ctx: Context, config: Config): void {
   const adapter = new AcpAdapter(ctx, config)
   if (adapter.routes.size === 0) return
+  const quotaCache = new AgyQuotaCache(config.startupTimeoutMs)
   ctx.llm.registerAdapter([...adapter.routes.keys()], adapter)
   ctx.inject(['commands'], scope => {
     const update = installAcpCommands(scope, (agent, route, signal) => adapter.discoverCommands(agent, route, signal))
@@ -808,7 +811,6 @@ export function apply(ctx: Context, config: Config): void {
       return () => { adapter.optionStore = undefined }
     }, 'dsh-acp: route option selections')
     scope.inject(['typert', 'sessionController'], remoteScope => {
-      remoteScope.typert.remotes.register(optionRemote)
       remoteScope.plugin(AcpOptionsController, {
         store,
         async inspect(selection, cwd, signal) {
@@ -818,12 +820,27 @@ export function apply(ctx: Context, config: Config): void {
       })
     })
   })
+  ctx.inject(['typert', 'sessionController'], remoteScope => {
+    remoteScope.typert.remotes.register(optionRemote)
+    remoteScope.plugin(AcpQuotaController, {
+      resolveAgy(provider) {
+        const route = adapter.routes.get(provider)
+        return route && isAgy(route.config) ? route.config : undefined
+      },
+      read(provider, agyConfig, refresh, signal) {
+        return quotaCache.get(provider, agyConfig, { refresh }, signal)
+      },
+    })
+  })
   ctx.on('session/event', (session, event) => {
     if (event.type === 'model/selection' || event.type === 'approval/policy' || String(event.type) === 'permission/preset') {
       void adapter.router.discardIdle(session.id)
       return
     }
     if (event.type !== 'turn/end') return
+    const provider = session.requestContext()?.provider ?? ctx.agents.get(session.id)?.model.current()?.provider
+    const route = provider ? adapter.routes.get(provider) : undefined
+    if (provider && route && isAgy(route.config)) quotaCache.invalidate(provider)
     void adapter.restartRecovery?.end(session.id, event.data.turn, event.data.reason)
       .catch(error => ctx.logger.warn('dsh-acp: 无法清理重启恢复记录', error))
     if (event.data.reason.kind !== 'completed') void adapter.router.discardIdle(session.id, event.data.turn)

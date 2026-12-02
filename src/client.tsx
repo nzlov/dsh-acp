@@ -1,45 +1,112 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ModelSelectionProjection } from '@deepseek-ai/dsh-agent/types'
-import { IconChevronDownOutlineRegular, MenuSurface, Switch, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
+import {
+  IconChevronDownOutlineRegular, IconGaugeOutlineRegular, IconRefreshOutlineRegular,
+  MenuSurface, Switch, Tooltip, useDismissOnOutsidePointer,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
-import { useEffect, useId, useRef, useState, type ComponentType } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
 import type { ReportedCost } from './live-usage.js'
 import type { AcpOption, OptionChange, OptionValue, OptionView } from './options.js'
 import { optionRemote } from './options-remote.js'
+import {
+  findGeminiSummary, isFiveHourBucket, isWeeklyBucket, quotaTone,
+  type QuotaBucket, type QuotaTone, type QuotaView,
+} from './quota.js'
 import menuStyles from './options-menu.css'
 
 const slot = 'conversation.input.right'
 const costSlot = 'conversation.composer.dock'
 const namespace = 'dsh-acp.options'
+const quotaRefreshAgeMs = 60_000
+const lastQuotaByProvider = new Map<string, QuotaView>()
+
 const en = {
   settings: 'Options', retry: 'Retry',
   normal: 'Normal', fast: 'Fast', enabled: 'On', disabled: 'Off',
   default: 'Default', plan: 'Plan',
   reportedCost: 'Agent-reported session cost',
+  quotaTitle: 'Subscription Quota',
+  quotaUnavailable: 'Quota unavailable',
+  quotaLoading: 'Refreshing…',
+  quotaShort5h: '5h',
+  quotaShortWeekly: 'Wk',
+  quotaWindow5h: '5h',
+  quotaWindowWeekly: 'Weekly',
+  quotaTooltipPrefix: 'Gemini quota',
+  quotaResetSoon: 'Resets soon',
+  quotaResetIn: 'Resets in',
+  quotaUpdatedAt: 'Updated',
+  quotaUnitDay: 'd',
+  quotaUnitHour: 'h',
+  quotaUnitMinute: 'm',
+  quotaUnitMinuteShort: 'm',
+  quotaGroupGemini: 'Gemini',
+  quotaGroupThirdParty: 'Claude / GPT',
+  refresh: 'Refresh',
 }
 const zh: typeof en = {
   settings: '选项', retry: '重试',
   normal: '普通', fast: '快速', enabled: '开启', disabled: '关闭',
   default: '默认', plan: '计划',
   reportedCost: '底座上报的累计费用',
+  quotaTitle: '订阅额度',
+  quotaUnavailable: '额度不可用',
+  quotaLoading: '刷新中…',
+  quotaShort5h: '5h',
+  quotaShortWeekly: '周',
+  quotaWindow5h: '5小时',
+  quotaWindowWeekly: '每周',
+  quotaTooltipPrefix: 'Gemini 额度',
+  quotaResetSoon: '即将重置',
+  quotaResetIn: '后重置',
+  quotaUpdatedAt: '更新于',
+  quotaUnitDay: '天',
+  quotaUnitHour: '小时',
+  quotaUnitMinute: '分钟',
+  quotaUnitMinuteShort: '分',
+  quotaGroupGemini: 'Gemini',
+  quotaGroupThirdParty: 'Claude / GPT',
+  refresh: '刷新',
 }
+
+type LabelKey = keyof typeof en
+type Translator = (key: LabelKey) => string
 
 interface ConfigActions {
   list(signal: AbortSignal): Promise<OptionView | null>
   select(change: OptionChange, signal: AbortSignal): Promise<OptionView | null>
 }
 
+interface QuotaActions {
+  get(refresh: boolean, signal: AbortSignal): Promise<QuotaView | null>
+}
+
+interface SessionStateSlice {
+  running?: boolean
+}
+
+type UseSessionHook = <T>(selector: (state: SessionStateSlice) => T) => T
+
 interface SlotProps extends ConfigActions {
   sessionId: string
   useProjection(key: 'modelSelection'): ModelSelectionProjection | undefined
   useAccess(action: string): boolean | undefined
-  t(key: keyof typeof en): string
+  t: Translator
+}
+
+interface QuotaSlotProps extends QuotaActions {
+  sessionId: string
+  useProjection(key: 'modelSelection'): ModelSelectionProjection | undefined
+  useAccess(action: string): boolean | undefined
+  useSession?: UseSessionHook
+  t: Translator
 }
 
 interface CostSlotProps {
   useProjection(key: 'acpReportedCost'): { cost?: ReportedCost } | undefined
-  t(key: keyof typeof en): string
+  t: Translator
 }
 
 interface ClientContext extends Context {
@@ -50,9 +117,17 @@ interface ClientContext extends Context {
     register(entry: {
       name: typeof slot
       id: string
+      order?: number
       locale: string
       inject(sessionId: string): ConfigActions
     }, component: ComponentType<SlotProps>): () => void
+    register(entry: {
+      name: typeof slot
+      id: string
+      order?: number
+      locale: string
+      inject(sessionId: string): QuotaActions
+    }, component: ComponentType<QuotaSlotProps>): () => void
     register(entry: {
       name: typeof costSlot
       id: string
@@ -75,6 +150,7 @@ export async function apply(ctx: ClientContext): Promise<void> {
     return () => style.remove()
   }, 'dsh-acp: options menu styles')
   ctx.inject(['remote.acpOptions'], scope => registerOptions(scope as ClientContext))
+  ctx.inject(['remote.acpQuota'], scope => registerQuota(scope as ClientContext))
   ctx.slots.inject(costSlot, () => ctx.slots.register({
     name: costSlot, id: 'dsh-acp-reported-cost', locale: namespace, order: 10,
   }, ReportedCostSlot))
@@ -90,7 +166,7 @@ function ReportedCostSlot({ useProjection, t }: CostSlotProps) {
 
 function registerOptions(ctx: ClientContext): void {
   ctx.slots.inject(slot, () => ctx.slots.register({
-    name: slot, id: 'dsh-acp', locale: namespace,
+    name: slot, id: 'dsh-acp', order: 0, locale: namespace,
     inject(sessionId) {
       const unwrap = async (response: Promise<RemoteResult<OptionView | null>>) => {
         const result = await response
@@ -105,6 +181,21 @@ function registerOptions(ctx: ClientContext): void {
   }, OptionsSlot))
 }
 
+function registerQuota(ctx: ClientContext): void {
+  ctx.slots.inject(slot, () => ctx.slots.register({
+    name: slot, id: 'dsh-acp-quota', order: -10, locale: namespace,
+    inject(sessionId) {
+      return {
+        get: async (refresh, signal) => {
+          const result = await optionRemote.methods['acpQuota/get'].invoke(ctx.remote, { agentId: sessionId, refresh }, signal)
+          if (!result.ok) throw new Error(result.error.message)
+          return result.value
+        },
+      }
+    },
+  }, QuotaSlot))
+}
+
 function OptionsSlot({ sessionId, useProjection, useAccess, t, list, select }: SlotProps) {
   const selected = useProjection('modelSelection')?.next
   const readable = useAccess('acpOptions/list') !== false
@@ -115,18 +206,300 @@ function OptionsSlot({ sessionId, useProjection, useAccess, t, list, select }: S
     t={t} list={list} select={select} writable={selectable && canPrompt} />
 }
 
-export function choiceName(optionId: string, { id, name }: { id: string; name: string }, t: (key: keyof typeof en) => string): string {
+function QuotaSlot({ sessionId, useProjection, useAccess, useSession, t, get }: QuotaSlotProps) {
+  const selected = useProjection('modelSelection')?.next
+  const readable = useAccess('acpQuota/get') !== false
+  const running = useSession?.(state => state.running) ?? false
+  if (!readable || !selected || !selected.provider.startsWith('acp-')) return null
+  return <QuotaControls key={JSON.stringify([sessionId, selected.provider])}
+    provider={selected.provider} running={running} t={t} get={get} />
+}
+
+export function choiceName(optionId: string, { id, name }: { id: string; name: string }, t: Translator): string {
   if (optionId === 'fast-mode' && (id === 'on' || id === 'off')) return t(id === 'on' ? 'fast' : 'normal')
   return (optionId === 'collaboration_mode' || optionId === 'mode') && (id === 'default' || id === 'plan') ? t(id) : name
 }
 
-export function currentOptionName(option: AcpOption, t: (key: keyof typeof en) => string): string {
+export function currentOptionName(option: AcpOption, t: Translator): string {
   if (option.type === 'boolean') {
     if (option.id === 'fast-mode') return t(option.currentValue ? 'fast' : 'normal')
     return `${option.name} ${t(option.currentValue ? 'enabled' : 'disabled')}`
   }
   const current = option.values.find(choice => choice.id === option.currentValue)
   return current ? choiceName(option.id, current, t) : option.currentValue
+}
+
+export function quotaGroupName(name: string, t: Translator): string {
+  if (/^gemini\s+models$/i.test(name.trim())) return t('quotaGroupGemini')
+  if (/^claude\s+and\s+gpt\s+models$/i.test(name.trim())) return t('quotaGroupThirdParty')
+  return name
+}
+
+export function quotaWindowName(bucket: Pick<QuotaBucket, 'id' | 'window' | 'name'>, t: Translator): string {
+  if (isFiveHourBucket(bucket)) return t('quotaWindow5h')
+  if (isWeeklyBucket(bucket)) return t('quotaWindowWeekly')
+  return bucket.name
+}
+
+export function formatQuotaSummary(view: QuotaView, t: Translator): string {
+  const { group, fiveHour, weekly } = findGeminiSummary(view)
+  const parts: string[] = []
+  if (fiveHour) parts.push(`${t('quotaShort5h')} ${fiveHour.remainingPercent}%`)
+  if (weekly) parts.push(`${t('quotaShortWeekly')} ${weekly.remainingPercent}%`)
+  if (parts.length > 0) return parts.join(' / ')
+  const fallback = group?.buckets[0]
+  return fallback ? `${fallback.remainingPercent}%` : t('quotaTitle')
+}
+
+export function formatQuotaTooltip(view: QuotaView, t: Translator): string {
+  const { fiveHour, weekly } = findGeminiSummary(view)
+  if (!fiveHour && !weekly) return t('quotaTitle')
+  return `${t('quotaTooltipPrefix')} · ${formatQuotaSummary(view, t)}`
+}
+
+export function formatQuotaReset(resetTime: string, now: number, t: Translator): string {
+  const target = Date.parse(resetTime)
+  if (!Number.isFinite(target) || target <= 0) return ''
+  const diffMs = target - now
+  const isZh = t('quotaResetIn') === zh.quotaResetIn
+  if (diffMs <= 0) return t('quotaResetSoon')
+  const totalMinutes = Math.max(1, Math.ceil(diffMs / 60_000))
+  const days = Math.floor(totalMinutes / 1440)
+  const hours = Math.floor((totalMinutes % 1440) / 60)
+  const minutes = totalMinutes % 60
+  let duration: string
+  if (days > 0) {
+    duration = hours > 0
+      ? isZh ? `${days}${t('quotaUnitDay')}${hours}${t('quotaUnitHour')}` : `${days}${t('quotaUnitDay')} ${hours}${t('quotaUnitHour')}`
+      : `${days}${t('quotaUnitDay')}`
+  } else if (hours > 0) {
+    duration = minutes > 0
+      ? isZh ? `${hours}${t('quotaUnitHour')}${minutes}${t('quotaUnitMinuteShort')}` : `${hours}${t('quotaUnitHour')} ${minutes}${t('quotaUnitMinute')}`
+      : `${hours}${t('quotaUnitHour')}`
+  } else {
+    duration = `${minutes}${t('quotaUnitMinute')}`
+  }
+  return isZh ? `${duration}${t('quotaResetIn')}` : `${t('quotaResetIn')} ${duration}`
+}
+
+function formatResetClock(resetTime: string, now: number): string | undefined {
+  const target = Date.parse(resetTime)
+  if (!Number.isFinite(target) || target <= 0) return undefined
+  const nowDate = new Date(now)
+  const targetDate = new Date(target)
+  const sameDay = nowDate.getFullYear() === targetDate.getFullYear()
+    && nowDate.getMonth() === targetDate.getMonth()
+    && nowDate.getDate() === targetDate.getDate()
+  return new Intl.DateTimeFormat(undefined, sameDay
+    ? { hour: '2-digit', minute: '2-digit', hour12: false }
+    : { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(targetDate)
+}
+
+function summaryTone(view: QuotaView): QuotaTone {
+  const { fiveHour, weekly, group } = findGeminiSummary(view)
+  const buckets = [fiveHour, weekly].filter((item): item is QuotaBucket => item !== undefined)
+  const candidates = buckets.length > 0 ? buckets : (group?.buckets ?? [])
+  if (candidates.length === 0) return 'normal'
+  return quotaTone(Math.min(...candidates.map(item => item.remainingPercent)))
+}
+
+function formatUpdatedClock(timestamp: number): string {
+  return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(timestamp))
+}
+
+function QuotaControls({ provider, running, t, get }: QuotaActions & { provider: string; running: boolean; t: Translator }) {
+  const [view, setView] = useState<QuotaView | null>(() => lastQuotaByProvider.get(provider) ?? null)
+  const [supported, setSupported] = useState<boolean | undefined>(() => lastQuotaByProvider.has(provider) ? true : undefined)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string>()
+  const [open, setOpen] = useState(false)
+  const [now, setNow] = useState(() => Date.now())
+  const inflight = useRef<AbortController>()
+  const wasRunning = useRef(running)
+  const root = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const panel = useRef<HTMLDivElement>(null)
+  const panelId = useId()
+  const anchorName = `--dsh-acp-quota-${panelId.replaceAll(':', '')}`
+  useDismissOnOutsidePointer(root, open, setOpen, panel)
+
+  const load = useCallback((refresh: boolean) => {
+    inflight.current?.abort()
+    const controller = new AbortController()
+    inflight.current = controller
+    setLoading(true)
+    if (refresh) setError(undefined)
+    void get(refresh, controller.signal).then(
+      value => {
+        if (controller.signal.aborted) return
+        if (value === null) {
+          lastQuotaByProvider.delete(provider)
+          setSupported(false)
+          setView(null)
+          setError(undefined)
+          setOpen(false)
+        } else {
+          lastQuotaByProvider.set(provider, value)
+          setSupported(true)
+          setView(value)
+          setError(undefined)
+          setNow(Date.now())
+        }
+      },
+      reason => {
+        if (controller.signal.aborted) return
+        setSupported(true)
+        setError(reason instanceof Error ? reason.message : String(reason))
+      },
+    ).finally(() => {
+      if (inflight.current === controller) inflight.current = undefined
+      if (!controller.signal.aborted) setLoading(false)
+    })
+  }, [get, provider])
+
+  useEffect(() => {
+    load(false)
+    return () => { inflight.current?.abort() }
+  }, [load])
+
+  useEffect(() => {
+    if (wasRunning.current && !running && supported !== false) {
+      load(false)
+    }
+    wasRunning.current = running
+  }, [running, supported, load])
+
+  useEffect(() => {
+    if (!open) return
+    panel.current?.focus()
+    setNow(Date.now())
+    if (!view || Date.now() - view.fetchedAt >= quotaRefreshAgeMs) {
+      load(false)
+    }
+    const timer = setInterval(() => setNow(Date.now()), 60_000)
+    return () => clearInterval(timer)
+  }, [open, view, load])
+
+  if (supported === false) return null
+  if (!view && !error) return null
+
+  const summary = view ? formatQuotaSummary(view, t) : t('quotaUnavailable')
+  const { fiveHour, weekly } = view ? findGeminiSummary(view) : {}
+  const tone: QuotaTone = view ? summaryTone(view) : 'warning'
+  const tooltip = view ? formatQuotaTooltip(view, t) : (error ?? t('quotaUnavailable'))
+  const refreshLabel = loading
+    ? t('quotaLoading')
+    : view ? `${t('refresh')} · ${t('quotaUpdatedAt')} ${formatUpdatedClock(view.fetchedAt)}` : t('refresh')
+
+  return <div
+    ref={root}
+    className="dsh-acp-quota-root"
+    data-acp-quota
+    onKeyDown={event => {
+      if (event.key !== 'Escape' || !open) return
+      event.preventDefault()
+      event.stopPropagation()
+      setOpen(false)
+      trigger.current?.focus()
+    }}
+    onBlur={({ relatedTarget }) => {
+      if (open && relatedTarget && !root.current?.contains(relatedTarget) && !panel.current?.contains(relatedTarget)) {
+        setOpen(false)
+      }
+    }}
+  >
+    <Tooltip label={tooltip} side="top" delayMs={200} disabled={open} portal>
+      <button
+        ref={trigger}
+        type="button"
+        className="dsh-acp-quota-trigger"
+        style={{ anchorName }}
+        data-tone={tone}
+        aria-label={tooltip}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
+        onClick={() => setOpen(value => !value)}
+      >
+        <IconGaugeOutlineRegular size={14} className="dsh-acp-quota-icon" aria-hidden />
+        {view && (fiveHour || weekly)
+          ? <span className="dsh-acp-quota-readings">
+            {fiveHour && <span className="dsh-acp-quota-reading" data-tone={quotaTone(fiveHour.remainingPercent)}>
+              <span className="dsh-acp-quota-unit">{t('quotaShort5h')}</span>
+              <span>{fiveHour.remainingPercent}%</span>
+            </span>}
+            {fiveHour && weekly && <span className="dsh-acp-quota-sep" aria-hidden>/</span>}
+            {weekly && <span className="dsh-acp-quota-reading" data-tone={quotaTone(weekly.remainingPercent)}>
+              <span className="dsh-acp-quota-unit">{t('quotaShortWeekly')}</span>
+              <span>{weekly.remainingPercent}%</span>
+            </span>}
+          </span>
+          : <span className="dsh-acp-quota-fallback">{summary}</span>}
+      </button>
+    </Tooltip>
+    {open && createPortal(
+      <MenuSurface
+        ref={panel}
+        id={panelId}
+        className="dsh-acp-quota-panel"
+        style={{ positionAnchor: anchorName }}
+        role="dialog"
+        tabIndex={-1}
+        aria-label={t('quotaTitle')}
+        aria-busy={loading}
+      >
+        <div className="dsh-acp-quota-header">
+          <span className="dsh-acp-quota-title">{t('quotaTitle')}</span>
+          <button
+            type="button"
+            className="dsh-acp-quota-refresh"
+            disabled={loading}
+            title={refreshLabel}
+            aria-label={refreshLabel}
+            onClick={() => load(true)}
+          >
+            <IconRefreshOutlineRegular size={13} className={loading ? 'dsh-acp-spin' : undefined} aria-hidden />
+          </button>
+        </div>
+        {error && <div className="dsh-acp-error dsh-acp-quota-error" role="alert">
+          <span>{error}</span>
+          <button type="button" onClick={() => load(true)}>{t('retry')}</button>
+        </div>}
+        {view?.groups.map(group => (
+          <section key={group.name} className="dsh-acp-quota-group">
+            <h3 className="dsh-acp-quota-group-title" title={group.models?.join(' · ')}>
+              {quotaGroupName(group.name, t)}
+            </h3>
+            <div className="dsh-acp-quota-buckets">
+              {group.buckets.map(bucket => {
+                const bucketTone = quotaTone(bucket.remainingPercent)
+                const resetText = bucket.resetTime ? formatQuotaReset(bucket.resetTime, now, t) : ''
+                const resetClock = bucket.resetTime ? formatResetClock(bucket.resetTime, now) : undefined
+                return <div key={bucket.id} className="dsh-acp-quota-bucket" data-quota-bucket={bucket.id}>
+                  <div className="dsh-acp-quota-bucket-row">
+                    <span className="dsh-acp-quota-bucket-label">{quotaWindowName(bucket, t)}</span>
+                    <span className="dsh-acp-quota-bucket-right">
+                      {resetText && <span className="dsh-acp-quota-bucket-reset" title={resetClock}>{resetText}</span>}
+                      <span className="dsh-acp-quota-bucket-percent" data-tone={bucketTone}>
+                        {bucket.remainingPercent}%
+                      </span>
+                    </span>
+                  </div>
+                  <div className="dsh-acp-quota-bar" role="progressbar"
+                    aria-valuenow={bucket.remainingPercent} aria-valuemin={0} aria-valuemax={100}
+                    aria-label={`${quotaGroupName(group.name, t)} ${quotaWindowName(bucket, t)}`}>
+                    <div className="dsh-acp-quota-bar-fill" data-tone={bucketTone}
+                      style={{ width: `${bucket.remainingPercent}%` }} />
+                  </div>
+                </div>
+              })}
+            </div>
+          </section>
+        ))}
+      </MenuSurface>,
+      document.body,
+    )}
+  </div>
 }
 
 function OptionsControls({ list, select, t, writable }: ConfigActions & Pick<SlotProps, 't'> & { writable: boolean }) {

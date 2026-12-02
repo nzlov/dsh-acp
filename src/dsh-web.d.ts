@@ -11,10 +11,27 @@ declare module 'react-dom' {
 }
 
 declare module '@deepseek-ai/dsh-client-ui-primitives' {
-  import type { ComponentPropsWithRef, ComponentType, RefObject } from 'react'
+  import type { ComponentPropsWithRef, ComponentType, ReactElement, RefObject } from 'react'
+
+  export interface IconProps {
+    size?: number
+    className?: string
+    'aria-hidden'?: boolean
+  }
 
   export const MenuSurface: ComponentType<ComponentPropsWithRef<'div'>>
-  export const IconChevronDownOutlineRegular: ComponentType<{ size?: number; 'aria-hidden'?: boolean }>
+  export const IconChevronDownOutlineRegular: ComponentType<IconProps>
+  export const IconGaugeOutlineRegular: ComponentType<IconProps>
+  export const IconRefreshOutlineRegular: ComponentType<IconProps>
+  export const Tooltip: ComponentType<{
+    label: string | (() => string)
+    side?: 'top' | 'bottom' | 'left' | 'right'
+    align?: 'start' | 'center' | 'end'
+    delayMs?: number
+    disabled?: boolean
+    portal?: boolean
+    children: ReactElement
+  }>
   export const Switch: ComponentType<{
     label: string
     checked: boolean
