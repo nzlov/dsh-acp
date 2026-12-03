@@ -27,7 +27,6 @@ export interface AcpTrace {
   activitiesRecorded?: true
   usage?: Usage
   responseModel?: string
-  responseMeta?: Record<string, unknown>
 }
 
 export type ReadImage = (ref: ImageAttachmentRef, signal: AbortSignal) => Promise<StoredImageAttachment>

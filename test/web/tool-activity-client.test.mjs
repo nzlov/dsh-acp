@@ -100,7 +100,10 @@ test('hides the existing ACP card when late identity proves it mirrors a native 
 test('shows backend-owned session references inside the existing delegation card', () => {
   const start = record(10, 'delegation', { name: 'invoke_subagent', status: 'in_progress' })
   const done = record(11, 'delegation', {
-    status: 'completed', content: [{ type: 'session', sessionId: 'remote-child', name: 'reader', role: 'reviewer' }],
+    status: 'completed', content: [{
+      type: 'session', sessionId: 'remote-child', name: 'reader', role: 'reviewer',
+      logUri: 'file:///fixture/child.jsonl', workspaceUris: ['file:///fixture/workspace'],
+    }],
   })
   const projectedStart = project(liveToolActivityDefinition, [start])
   const projectedDone = project(liveToolActivityDefinition, [start, done])

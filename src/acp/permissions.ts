@@ -26,16 +26,20 @@ export function isAgyPermissionFlag(argument: string): boolean {
 
 export function launchArgs(config: AgentConfig, permissions?: HostPermissions): string[] {
   if (!permissions || !isAgy(config)) return config.args
-  const { sandbox, approval, additionalDirectories } = permissions
-  if (sandbox === 'read-only' && !config.permissionOptions?.[permissionKey(permissions)]) {
+  if (permissions.sandbox === 'read-only' && !config.permissionOptions?.[permissionKey(permissions)]) {
     throw new Error(`ACP 底座 ${config.id} 的终端沙箱不支持只读权限`)
   }
-  const fullAccess = sandbox === 'danger-full-access' && !permissions.autoReview
+  const fullAccess = permissions.sandbox === 'danger-full-access' && !permissions.autoReview
+  const args = config.args.filter(argument => !isAgyPermissionFlag(argument))
+  const separator = args.indexOf('--')
+  const insertAt = separator === -1 ? args.length : separator
   return [
-    ...config.args.filter(argument => !isAgyPermissionFlag(argument)),
+    ...args.slice(0, insertAt),
     fullAccess ? '--sandbox=false' : '--sandbox',
-    fullAccess && approval === 'never' ? '--dangerously-skip-permissions' : '--dangerously-skip-permissions=false',
-    ...sandbox === 'workspace-write' ? (additionalDirectories ?? []).map(directory => `--add-dir=${directory}`) : [],
+    fullAccess && permissions.approval === 'never' ? '--dangerously-skip-permissions' : '--dangerously-skip-permissions=false',
+    ...permissions.sandbox === 'workspace-write'
+      ? (permissions.additionalDirectories ?? []).map(directory => `--add-dir=${directory}`) : [],
+    ...args.slice(insertAt),
   ]
 }
 

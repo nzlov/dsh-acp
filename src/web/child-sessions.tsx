@@ -3,7 +3,7 @@ import type { ToolCallBlock } from '@deepseek-ai/dsh-client-ui-conversation/clie
 import { Button, SegmentedTabs } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
-import type { ChildSessionPage, ChildSessionQuery } from '../acp/child-session.js'
+import type { ChildSessionViewPage, ChildSessionQuery } from '../acp/child-session.js'
 import { childSessionRemote } from '../dsh/child-session-remote.js'
 import { childSessionToolName, type ChildSessionLink } from './tool-activity-client.js'
 import styles from './child-sessions.css'
@@ -18,7 +18,7 @@ const paneSlot = 'sidebar.right.pane.tab'
 
 const en = {
   title: 'Child session', open: 'View child session', unavailable: 'Child session unavailable',
-  history: 'History', usage: 'Request usage', raw: 'Raw JSON', refresh: 'Refresh',
+  history: 'History', usage: 'Request usage', refresh: 'Refresh',
   loading: 'Loading…', loadError: 'Could not read the child session.', sourceUnavailable: 'The source is currently unavailable. Showing saved data.',
   emptyHistory: 'No history records.', emptyUsage: 'No request usage records.',
   previous: 'Previous', next: 'Next', user: 'User', assistant: 'Assistant', tool: 'Tool',
@@ -29,7 +29,7 @@ const en = {
 }
 const zh: typeof en = {
   title: '子会话', open: '查看子会话', unavailable: '子会话不可用',
-  history: '历史', usage: '逐笔用量', raw: '原始 JSON', refresh: '刷新',
+  history: '历史', usage: '逐笔用量', refresh: '刷新',
   loading: '加载中…', loadError: '无法读取子会话。', sourceUnavailable: '底座来源当前不可用，显示已保存的数据。',
   emptyHistory: '暂无历史记录。', emptyUsage: '暂无逐笔用量。',
   previous: '上一页', next: '下一页', user: '用户', assistant: '助手', tool: '工具',
@@ -41,7 +41,7 @@ const zh: typeof en = {
 
 type Translate = (key: keyof typeof en) => string
 type SessionProps = { sessionId: string; useAccess(action: string): boolean | undefined; t: Translate }
-type ReadPage = (query: ChildSessionQuery, signal: AbortSignal) => Promise<ChildSessionPage | null>
+type ReadPage = (query: ChildSessionQuery, signal: AbortSignal) => Promise<ChildSessionViewPage | null>
 
 interface ChildActions {
   openChild(key: string): void
@@ -184,7 +184,7 @@ function ChildSessionPane({ sessionId, useTabInfo, useAccess, readPage, t }: Pan
 
 function ChildSessionBrowser({ historyKey, readPage, t }: { historyKey: string; readPage: ReadPage; t: Translate }) {
   const [kind, setKind] = useState<ChildSessionQuery['kind']>('history')
-  const [reference, setReference] = useState<ChildSessionPage['reference']>()
+  const [reference, setReference] = useState<ChildSessionViewPage['reference']>()
   const id = useId()
   const items = [
     { value: 'history', label: t('history'), id: id + '-history', panelId: id + '-panel' },
@@ -206,10 +206,10 @@ function ChildSessionRecords({ historyKey, kind, readPage, onReference, t }: {
   historyKey: string
   kind: ChildSessionQuery['kind']
   readPage: ReadPage
-  onReference(reference: ChildSessionPage['reference'] | undefined): void
+  onReference(reference: ChildSessionViewPage['reference'] | undefined): void
   t: Translate
 }) {
-  const [page, setPage] = useState<ChildSessionPage | null>()
+  const [page, setPage] = useState<ChildSessionViewPage | null>()
   const [offsets, setOffsets] = useState([0])
   const [pending, setPending] = useState(true)
   const [error, setError] = useState(false)
@@ -261,53 +261,13 @@ function ChildSessionRecords({ historyKey, kind, readPage, onReference, t }: {
   </>
 }
 
-type Entry = ChildSessionPage['entries'][number]
-type Usage = ChildSessionPage['usages'][number]
-
-function object(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
-}
-
-function contentText(value: unknown): string {
-  if (typeof value === 'string') return value
-  if (Array.isArray(value)) return value.map(contentText).filter(Boolean).join('\n')
-  const block = object(value)
-  if (typeof block?.text === 'string') return block.text
-  return block ? contentText(block.content) : ''
-}
-
-const userKinds = new Set(['userMessage', 'USER_INPUT', 'USER_MESSAGE'])
-const assistantKinds = new Set(['agentMessage', 'assistantMessage', 'PLANNER_RESPONSE', 'ASSISTANT_MESSAGE', 'reasoning'])
-const toolKinds = new Set(['commandExecution', 'toolCall', 'function_call', 'function_call_output', 'mcpToolCall', 'dynamicToolCall', 'customToolCall', 'TOOL_CALL', 'TOOL_RESULT', 'TOOL_RESPONSE'])
-
-function preview(entry: Entry) {
-  const { kind, data } = entry
-  const role: 'user' | 'assistant' | 'tool' | undefined = data.role === 'user' || userKinds.has(kind) ? 'user'
-    : data.role === 'assistant' || assistantKinds.has(kind) ? 'assistant'
-    : data.role === 'tool' || toolKinds.has(kind) ? 'tool' : undefined
-  const calls = Array.isArray(data.tool_calls) ? data.tool_calls : []
-  const fragments = [data.text, data.content, data.message, data.command, data.aggregatedOutput, data.output, data.result]
-    .map(contentText).filter(Boolean)
-  for (const value of calls) {
-    const call = object(value)
-    const name = contentText(call?.name)
-    if (!name) continue
-    const args = call?.args ?? call?.arguments
-    fragments.push(args === undefined ? name : name + '\n' + (contentText(args) || JSON.stringify(args, null, 2)))
-  }
-  const tool = role === 'tool' ? contentText(data.tool ?? data.name) : ''
-  return { role, tool, text: [...new Set(fragments)].join('\n') }
-}
+type Entry = ChildSessionViewPage['entries'][number]
+type Usage = ChildSessionViewPage['usages'][number]
 
 function HistoryEntry({ entry, t }: { entry: Entry; t: Translate }) {
-  const summary = preview(entry)
   return <article className="dsh-acp-child-record">
-    <strong>{summary.role ? t(summary.role) : entry.kind}{summary.tool && ' · ' + summary.tool}</strong>
-    {summary.text && <pre>{summary.text}</pre>}
-    <details>
-      <summary>{t('raw')}</summary>
-      <pre>{JSON.stringify(entry, null, 2)}</pre>
-    </details>
+    <strong>{entry.role ? t(entry.role) : entry.kind}{entry.tool && ' · ' + entry.tool}</strong>
+    {entry.text && <pre>{entry.text}</pre>}
   </article>
 }
 

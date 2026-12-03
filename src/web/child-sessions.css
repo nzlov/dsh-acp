@@ -40,11 +40,6 @@
   border-bottom: 1px solid var(--dsw-alias-separator-primary);
 }
 
-.dsh-acp-child-record summary {
-  cursor: pointer;
-  color: var(--dsw-alias-label-secondary);
-}
-
 .dsh-acp-child-record pre,
 .dsh-acp-child-tool pre {
   margin-block: 4px 8px;

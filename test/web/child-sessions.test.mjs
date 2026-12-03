@@ -66,9 +66,10 @@ async function harness() {
   const calls = []
   const opens = []
   const reference = { sessionId: 'external-id', name: 'Reader' }
-  const user = { id: 'u', kind: 'userMessage', data: { content: [{ type: 'text', text: 'original user text' }], custom: { a: [1, 2] } } }
-  const assistant = { id: 'a', kind: 'PLANNER_RESPONSE', data: { content: 'original assistant text', tool_calls: [{ name: 'read', args: { Path: '/notes' } }] } }
-  const command = { id: 'c', kind: 'commandExecution', data: { command: 'pwd', aggregatedOutput: '<script>plain text</script>', result: { content: [{ type: 'text', text: 'tool content' }] } } }
+  const user = { id: 'u', kind: 'userMessage', role: 'user', text: 'original user text' }
+  const assistant = { id: 'a', kind: 'PLANNER_RESPONSE', role: 'assistant', text: 'original assistant text\nread' }
+  const command = { id: 'c', kind: 'commandExecution', role: 'tool', text: 'pwd\n<script>plain text</script>\ntool content' }
+  const nextPage = { id: 'n', kind: 'agentMessage', role: 'assistant', text: 'saved second page' }
   const usage = {
     id: 'request-id', model: 'test-model', inputTokens: 1100, outputTokens: 10, cacheReadTokens: 0, reasoningTokens: 3,
     tools: [{ id: 'call-1', name: 'read', kind: 'read' }, { id: 'call-2', kind: 'execute' }, { id: 'call-3' }],
@@ -85,7 +86,7 @@ async function harness() {
           if (query.kind === 'usage') return { ok: true, value: { reference, usages: [usage, agyUsage], entries: [], total: 2, nextOffset: null } }
           if (query.refresh) return { ok: true, value: null }
           return { ok: true, value: {
-            reference, usages: [], entries: query.offset ? [] : [user, assistant, command], total: 4,
+            reference, usages: [], entries: query.offset ? [nextPage] : [user, assistant, command], total: 4,
             nextOffset: query.offset ? null : 3, sourceAvailable: !query.offset,
           } }
         },
@@ -128,7 +129,6 @@ async function harness() {
     definition, mountedRemote, slots, opens, calls, render, props,
     setMounted: value => { mounted = value },
     address: 'dsh-resource://acp-child-session/parent/' + key,
-    user, assistant, command, usage,
   }
 }
 
@@ -192,7 +192,7 @@ test('opens child history from the process tool without adding a subagent catalo
   assert.equal(app.calls.length, 0)
 })
 
-test('browses intact history and individual usage with explicit unknown billing currency', async () => {
+test('browses projected history and individual usage with explicit unknown billing currency', async () => {
   const app = await harness()
   const pane = app.slots.get('sidebar.right.pane.tab')
   const browser = app.render(pane.component, { ...app.props(pane), useTabInfo: () => ({ tab: { contentId: app.address } }) })
@@ -226,16 +226,17 @@ test('browses intact history and individual usage with explicit unknown billing 
   const article = nodes(history, node => node.type === 'article')
   assert.equal(article.length, 3)
   assert.match(text(article[0]), /Useroriginal user text/)
-  assert.match(text(article[1]), /Assistantoriginal assistant text/)
+  assert.match(text(article[1]), /Assistantoriginal assistant text\nread/)
   assert.match(text(article[2]), /Toolpwd\n<script>plain text<\/script>\ntool content/)
-  assert.deepEqual(nodes(history, node => node.type === 'details').map(item => JSON.parse(nodes(item, node => node.type === 'pre')[0].props.children)),
-    [app.user, app.assistant, app.command])
+  assert.equal(nodes(history, node => node.type === 'details').length, 0)
 
   button(history, 'Next').props.onClick()
   await flush()
   assert.equal(app.calls[1].query.offset, 3)
   history = renderPage(historyList, historyFrame)
   assert.match(text(history), /Showing saved data/)
+  assert.match(text(history), /4–4 \/ 4/)
+  assert.match(text(history), /Assistantsaved second page/)
   button(history, 'Previous').props.onClick()
   await flush()
   assert.equal(app.calls[2].query.offset, 0)

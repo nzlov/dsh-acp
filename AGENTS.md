@@ -20,6 +20,10 @@ dsh-acp 将 ACP 智能体接入 DSH 原生会话。集成以 DSH、ACP 和目标
 
 `npm run check` 构建并运行测试。设置 `DSH_ACP_TEST_HOST` 为已安装 DSH 的 `package.json` 路径可启用宿主联调。费用联调还读取 `DSH_ACP_TEST_COST_METER` 指向的费用插件 `package.json`。
 
+## 发布
+
+通过公共 npm 发布 `@nzlov/dsh-acp`。目录收录信息在 `release/nzlov__dsh-acp.yml`，省略 GitHub Release 下载字段。
+
 ## 原生界面与接口
 
 - UI 和接口优先复用 DSH 原生组件、插槽、投影及会话接口。ACP 特有数据按 ACP 公开接口获取，接入 DSH 的原有展示位置和数据来源。

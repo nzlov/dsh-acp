@@ -75,6 +75,23 @@ export const childSessionPageSchema = z.object({
 
 export const childSessionSummarySchema = z.object({ key: childHistoryKeySchema, reference: childReferenceSchema })
 
+const childSessionViewReferenceSchema = childReferenceSchema.pick({ sessionId: true, name: true, role: true, status: true })
+const childHistoryViewEntrySchema = childHistoryEntrySchema.pick({ id: true, kind: true }).extend({
+  role: z.enum(['user', 'assistant', 'tool']).optional(),
+  tool: z.string().optional(),
+  text: z.string(),
+})
+export const childSessionViewPageSchema = childSessionPageSchema.extend({
+  reference: childSessionViewReferenceSchema,
+  entries: z.array(childHistoryViewEntrySchema),
+})
+export const childSessionViewSummarySchema = childSessionSummarySchema.extend({
+  reference: childSessionViewReferenceSchema,
+})
+
+export type ChildSessionViewPage = z.infer<typeof childSessionViewPageSchema>
+export type ChildSessionViewSummary = z.infer<typeof childSessionViewSummarySchema>
+
 export type ChildSessionQuery = z.infer<typeof childSessionQuerySchema>
 export type ChildSessionPage = z.infer<typeof childSessionPageSchema>
 export type ChildSessionSummary = z.infer<typeof childSessionSummarySchema>

@@ -78,6 +78,7 @@ test('AGY child history and charges are durable, separate from the parent, and s
   const { openChildSessionStore } = await import('../../lib/session/child-sessions.js')
   // Read through a fresh store owner after the original plugin and storage facility have closed.
   const { AcpChildSessionController } = await import('../../lib/dsh/child-session-controller.js')
+  const { childSessionRemote } = await import('../../lib/dsh/child-session-remote.js')
   const { StdioBackend } = await import('../../lib/acp/stdio.js')
   const backend = new StdioBackend({
     id: 'agy', command: binary, args: ['acp', '--dangerously-skip-permissions'], env: { HOME: directory },
@@ -85,10 +86,11 @@ test('AGY child history and charges are durable, separate from the parent, and s
   }, 3_000, route.provider)
   // Typert is optional in this harness, so mount the production store and query the service directly.
   let service
+  let store
   await ctx.plugin({
     inject: ['storageDomain'],
     async apply(scope) {
-      const store = await openChildSessionStore(scope)
+      store = await openChildSessionStore(scope)
       service = new AcpChildSessionController(scope, { store, backendFor: () => backend })
     },
   }).await()
@@ -97,23 +99,44 @@ test('AGY child history and charges are durable, separate from the parent, and s
 
   assert.equal(ctx.agents.get(agentId), undefined)
   assert.deepEqual(service.list('session-other', t.signal), [])
-  assert.deepEqual(service.list(agentId, t.signal).map(item => item.key), [reference.historyKey])
+  const publicReference = { sessionId: reference.sessionId, name: 'reader', role: 'Reader' }
+  const summaries = service.list(agentId, t.signal)
+  assert.deepEqual(summaries, [{ key: reference.historyKey, reference: publicReference }])
+  assert.deepEqual(childSessionRemote.methods['acpChildSession/list'].result.create().parse(summaries), summaries)
   assert.equal(await read('history', true, 'session-other'), null)
   const history = await read('history')
   assert.deepEqual(history.entries.map(item => item.kind), ['USER_INPUT', 'PLANNER_RESPONSE', 'READ_FILE', 'PLANNER_RESPONSE'])
-  assert.equal(history.entries[2].data.content.text, 'The child read this file.')
+  assert.deepEqual(history.reference, publicReference)
+  assert.deepEqual(childSessionRemote.methods['acpChildSession/read'].result.create().parse(history), history)
+  assert.deepEqual(history.entries.map(({ role, text }) => [role, text]), [
+    ['user', 'Read the child fixture.'],
+    ['assistant', 'First child response.'],
+    [undefined, 'The child read this file.'],
+    ['assistant', 'Final child response.'],
+  ])
+  assert.deepEqual(history.entries[2], { id: 'step:2', kind: 'READ_FILE', text: 'The child read this file.' })
   assert.deepEqual((await read('usage')).usages.map(item => [item.id, item.inputTokens, item.outputTokens, item.cacheReadTokens]),
     [['step:1', 160, 15, 5], ['step:3', 84, 16, undefined]])
-  const path = fileURLToPath(reference.logUri)
+  const path = fileURLToPath(store.list(agentId)[0].reference.logUri)
   await appendFile(path, JSON.stringify({ step_index: 4, status: 'DONE', source: 'MODEL', type: 'PLANNER_RESPONSE',
-    input_tokens: 20, output_tokens: 5, content: 'Later child response.' }) + '\n')
+    input_tokens: 20, output_tokens: 5, content: 'Later child response.',
+    workspace_uris: ['file:///private/history-workspace'],
+    tool_calls: [{ name: 'read', args: { token: 'test-history-secret' } }],
+  }) + '\n')
   const [refreshOne, refreshTwo] = await Promise.all([read('usage', true), read('usage', true)])
   assert.equal(refreshOne.sourceAvailable, true)
   assert.deepEqual(refreshOne, refreshTwo)
   assert.equal(refreshOne.usages.length, 3)
   await rm(path)
   assert.equal((await read('history', true)).sourceAvailable, false)
-  assert.equal((await read('history')).entries[4].data.content, 'Later child response.')
+  const saved = await read('history')
+  assert.deepEqual(saved.entries[4], {
+    id: 'step:4', kind: 'PLANNER_RESPONSE', role: 'assistant', text: 'Later child response.\nread',
+  })
+  assert.doesNotMatch(JSON.stringify(saved), /history-workspace|test-history-secret|transcript\.jsonl/)
+  const privateHistory = await store.read(agentId, { key: reference.historyKey, kind: 'history', offset: 4 }, t.signal,
+    () => assert.fail('Cold history should use saved records'))
+  assert.deepEqual(privateHistory.entries[0].data.workspace_uris, ['file:///private/history-workspace'])
   assert.equal((await read('usage')).usages.length, 3)
 })
 
@@ -187,4 +210,15 @@ async function verifyCodexChild(t, traceOnly) {
   assert.deepEqual(history.entries.map(entry => entry.kind), ['turn', 'commandExecution', 'agentMessage'])
   assert.equal(history.entries[1].data.aggregatedOutput, 'probe')
   assert.equal(history.entries[2].data.text, 'Child task done.')
+
+  const { AcpChildSessionController } = await import('../../lib/dsh/child-session-controller.js')
+  const { childSessionRemote } = await import('../../lib/dsh/child-session-remote.js')
+  const service = new AcpChildSessionController(ctx, { store, backendFor: () => backend })
+  const page = await service.read(host, { key: summary.key, kind: 'history', offset: 0 }, t.signal)
+  assert.deepEqual(childSessionRemote.methods['acpChildSession/read'].result.create().parse(page), page)
+  assert.deepEqual(page.entries.map(({ kind, role, text }) => [kind, role, text]), [
+    ['turn', undefined, ''],
+    ['commandExecution', 'tool', 'printf probe\nprobe'],
+    ['agentMessage', 'assistant', 'Child task done.'],
+  ])
 }

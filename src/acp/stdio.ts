@@ -30,6 +30,7 @@ import {
   agyPermissionMode, codexAgentName, codexPermissionMode, isAgy, isAgyPermissionFlag, launchArgs, permissionKey,
   type HostPermissions,
 } from './permissions.js'
+import { acpProcessEnv } from './process-env.js'
 import { contextUsage, reportedCost, type ReportedCost } from '../usage/tokens.js'
 import { acpToolCompatibility, createAcpToolActivityNormalizer } from './tool-compat.js'
 import type { BackendToolActivity } from '../tools/tool-activity.js'
@@ -42,8 +43,9 @@ const sessionUpdateGraceMs = 150
 const contextResumeTimeoutMs = 1_000
 const codexMaxPromptTextCharacters = 1_048_576
 
-function codexHistoryOptions(config: AgentConfig, cwd: string, args: readonly string[]): CodexChildHistoryOptions {
-  const env = { ...process.env, ...config.env }
+function codexHistoryOptions(
+  config: AgentConfig, cwd: string, args: readonly string[], env: NodeJS.ProcessEnv,
+): CodexChildHistoryOptions {
   const launch = env.CODEX_PATH
     ? { command: env.CODEX_PATH, args: [] }
     : { command: config.command, args: [...args, 'cli'] }
@@ -114,12 +116,12 @@ class StdioPeer {
   beforeTraceClose?: () => Promise<void>
 
   constructor(
-    config: AgentConfig, cwd: string, args: string[],
+    config: AgentConfig, cwd: string, args: string[], env: NodeJS.ProcessEnv,
     readonly requestUsage?: CodexRequestUsageCollector,
   ) {
     const child = spawn(config.command, args, {
       cwd,
-      env: requestUsage?.env ?? { ...process.env, ...config.env },
+      env: requestUsage?.env ?? env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     })
@@ -338,7 +340,7 @@ class StdioSession implements BackendSession {
   private async collectAgyChildren(signal: AbortSignal): Promise<void> {
     const observer = this.childObserver
     if (!observer) return
-    const env = { ...process.env, ...this.config.env }
+    const env = acpProcessEnv(this.config.env)
     await Promise.allSettled([...this.childReferences.values()].map(async reference => {
       const child = await readAgyChildHistory(reference, env, signal)
       if (child) await observer.collect(reference, child)
@@ -815,9 +817,9 @@ export class StdioBackend implements AgentBackend {
     const cached = this.defaultEfforts.get(key)
     if (cached && cached.expires > Date.now()) return cached.value
     // ACP publishes the current value, which may have been restored by resume/load.
-    // A fresh session gives the initial value for the same model and launch configuration.
+    // A temporary session gives the initial value for the same model.
     const startup = AbortSignal.any([signal, AbortSignal.timeout(this.startupTimeoutMs)])
-    const session = await this.open({ cwd, permissions }, startup)
+    const session = await this.open({ cwd, permissions, probe: true }, startup)
     try {
       const value = await session.initialEffort(model, startup)
       if (value !== undefined) this.defaultEfforts.set(key, { value, expires: Date.now() + 300_000 })
@@ -829,10 +831,12 @@ export class StdioBackend implements AgentBackend {
 
   async open(location: SessionLocation, signal: AbortSignal): Promise<StdioSession> {
     signal.throwIfAborted()
-    const args = launchArgs(this.config, location.permissions)
+    const permission = location.probe ? undefined : location.permissions
+    const args = launchArgs(this.config, location.probe ? { sandbox: 'workspace-write', approval: 'ask' } : permission)
+    const env = acpProcessEnv(this.config.env)
     const requestUsage = location.collectRequestUsage && this.isCodexLauncher(args)
       ? await createCodexRequestUsage({
-        env: { ...process.env, ...this.config.env }, cwd: location.cwd, adapter: { command: this.config.command, args },
+        env, cwd: location.cwd, adapter: { command: this.config.command, args },
       }) : undefined
     if (signal.aborted) {
       await requestUsage?.close()
@@ -840,7 +844,7 @@ export class StdioBackend implements AgentBackend {
     }
     let peer: StdioPeer
     try {
-      peer = new StdioPeer(this.config, location.cwd, args, requestUsage)
+      peer = new StdioPeer(this.config, location.cwd, args, env, requestUsage)
     } catch (error) {
       await requestUsage?.close()
       throw error
@@ -856,9 +860,8 @@ export class StdioBackend implements AgentBackend {
       const capabilities = hello.agentCapabilities ?? {}
       const agentName = hello.agentInfo?.name
       const codexHistory = location.collectRequestUsage && agentName === codexAgentName && this.isCodexLauncher(args)
-        ? codexHistoryOptions(this.config, location.cwd, args) : undefined
-      const permission = location.permissions
-      const headless = location.collectRequestUsage && isAgy(this.config) && agentName === 'Antigravity ACP Server'
+        ? codexHistoryOptions(this.config, location.cwd, args, env) : undefined
+      const headless = !location.probe && location.collectRequestUsage && isAgy(this.config) && agentName === 'Antigravity ACP Server'
         && !location.mcpServers?.length && capabilities.sessionCapabilities?.close != null
         && capabilities.sessionCapabilities.resume != null
         && (!permission || !this.config.permissionOptions?.[permissionKey(permission)])
@@ -868,15 +871,14 @@ export class StdioBackend implements AgentBackend {
         ? { cwd: location.cwd, args, startupTimeoutMs: this.startupTimeoutMs } : undefined
       const workspace = {
         cwd: location.cwd, mcpServers: location.mcpServers ?? [],
-        ...(location.permissions && capabilities.sessionCapabilities?.additionalDirectories != null && {
-          additionalDirectories: location.permissions.sandbox === 'workspace-write'
-            ? [...(location.permissions.additionalDirectories ?? [])] : [],
+        ...(permission && capabilities.sessionCapabilities?.additionalDirectories != null && {
+          additionalDirectories: permission.sandbox === 'workspace-write' ? [...(permission.additionalDirectories ?? [])] : [],
         }),
       }
       const prepare = (
         id: string, resumed: boolean, response?: { configOptions?: SessionConfigOption[] | null; modes?: SessionModeState | null } | void,
       ) => new StdioSession(id, resumed, peer, capabilities, response?.configOptions,
-        resumed ? location : undefined, this.config, agentName, location.permissions, response?.modes,
+        resumed ? location : undefined, this.config, agentName, permission, response?.modes,
         resumed ? (model, signal) => this.defaultEffort(location, model, signal) : undefined, headless, codexHistory)
       const sessionId = location.previousSessionId
       if (sessionId) {
@@ -913,9 +915,10 @@ export class StdioBackend implements AgentBackend {
   }
 
   readChildSession(parentId: string, reference: BackendChildSessionReference, cwd: string, signal: AbortSignal) {
-    if (isAgy(this.config)) return readAgyChildHistory(reference, { ...process.env, ...this.config.env }, signal)
+    const env = acpProcessEnv(this.config.env)
+    if (isAgy(this.config)) return readAgyChildHistory(reference, env, signal)
     if (!this.isCodexLauncher(this.config.args)) return Promise.resolve(undefined)
-    return readCodexChildHistory(codexHistoryOptions(this.config, cwd, this.config.args), parentId, reference.sessionId, signal)
+    return readCodexChildHistory(codexHistoryOptions(this.config, cwd, this.config.args, env), parentId, reference.sessionId, signal)
   }
 
   async models(signal?: AbortSignal): Promise<BackendModel[]> {
@@ -955,7 +958,7 @@ export class StdioBackend implements AgentBackend {
   ): Promise<T> {
     const timeout = AbortSignal.timeout(this.startupTimeoutMs)
     const startup = signal ? AbortSignal.any([signal, timeout]) : timeout
-    const session = await this.open({ cwd }, startup)
+    const session = await this.open({ cwd, probe: true }, startup)
     try {
       return await inspect(session, startup)
     } finally {

@@ -10,7 +10,7 @@
 dsh plugin --profile web add @nzlov/dsh-acp
 ```
 
-从源码构建时，依次运行 `npm ci`、`npm run build` 和 `npm pack`，再把命令中的包名换成生成的 `.tgz` 文件的绝对路径。安装后可在 Web 侧栏的「插件 → 已安装」管理它。
+从源码打包时，依次运行 `npm ci` 和 `npm pack`，再把命令中的包名换成生成的 `.tgz` 文件的绝对路径。安装后可在 Web 侧栏的「插件 → 已安装」管理它。
 
 ## 配置
 
@@ -22,12 +22,16 @@ dsh plugin --profile web add @nzlov/dsh-acp
     agents:
       - id: codex
         command: codex-acp
+        tools: false
       - id: agy
         command: agy
-        args: [acp]
+        args: [acp, --sandbox]
+        tools: false
 ```
 
 Codex 路由使用 `@agentclientprotocol/codex-acp` 提供的 `codex-acp` 命令，Antigravity 路由使用 `agy`。先用底座的登录流程完成认证，再在原生模型目录里选择 `acp-codex` 或 `acp-agy` 的模型。建议在当前回合结束后切换。已开始的请求使用当时选定的底座。底座注册项还支持 `args`、`env`、探测用 `cwd`、按模型定义的 `contextWindows` 和原生工具开关 `tools`。实际对话进程使用 DSH 会话工作区。可用 `startupTimeoutMs` 和 `turnTimeoutMs` 配置初始化和回合时限。
+
+底座子进程继承启动和读取本机登录配置所需的环境。通过环境变量向底座提供 API 凭证或其他自定义设置时，在对应路由的 `env` 中配置。需要让底座通过 MCP 调用 DSH 原生工具时，将该路由的 `tools` 设为 `true`。
 
 模型和推理档位来自底座公布的 ACP 会话选项。未公布模型选项的底座通过「底座默认模型」使用自己的默认设置。ACP v1 路由会明确拒绝无法应用的 `temperature`、`maxTokens` 和 `stop` 请求控制。标题和压缩等辅助请求使用单独的底座会话，需满足同样的请求能力。
 
@@ -53,7 +57,7 @@ DSH 已占用的名字保留给原生命令。例如，同时有两种压缩命�
 | `danger-full-access` / `never` | `agent-full-access` | 关闭终端沙箱，启用 `--dangerously-skip-permissions` |
 | DSH Auto review | `agent`，使用 Codex 自身的自动审核 | 启用终端沙箱，关闭跳过审批 |
 
-Codex 和 AGY 发出的 ACP 审批仍由 DSH 处理。DSH 的 `ask` 请求确认，`never` 拒绝审批请求。底座自身的配置、命令规则及受管理权限也会参与执行判断。已有 DSH 会话以原生权限为准，AGY 路由中的启动参数同时提供无会话探测的默认值。
+Codex 和 AGY 发出的 ACP 审批仍由 DSH 处理。DSH 的 `ask` 请求确认，`never` 拒绝审批请求。底座自身的配置、命令规则及受管理权限也会参与执行判断。AGY 的模型和选项探测始终启用终端沙箱和审批。
 
 其他底座可用 `permissionOptions` 为各 `沙箱模式:审批策略` 组合映射到底座公布的选项。DSH Auto review 可用 `auto:ask` 或 `auto:never` 匹配。也可用它指定 Codex 的自定义权限 profile。选项 ID 和取值应以底座实际公布的配置为准。例如，某底座用 `execution` 和 `confirm` 分别控制执行范围和审批时，可以配置：
 

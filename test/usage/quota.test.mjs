@@ -211,7 +211,7 @@ test('AcpQuotaController uses the selected backend quota capability and preserve
       async read(refresh, signal) {
         signal.throwIfAborted()
         otherReads.push({ refresh, signal })
-        if (refresh) throw new Error('Quota service unavailable')
+        if (refresh) throw new Error('Backend failed at file:///private/quota.log with token test-secret')
         return otherView
       },
       invalidate() {},

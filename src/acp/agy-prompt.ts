@@ -6,6 +6,7 @@ import { AgyHeadlessTransport } from './agy-headless-transport.js'
 import { createAgyHeadlessTurn, type AgyHeadlessCursor, type AgyHeadlessUsageStep } from './agy-headless.js'
 import type { BackendPromptResponse, BackendRequestUsage, TurnCallbacks } from './backend.js'
 import { isAgyPermissionFlag } from './permissions.js'
+import { acpProcessEnv } from './process-env.js'
 
 export function agyHeadlessArgs(
   acpArgs: readonly string[], id: string, model: string | undefined, effort: string | undefined, mode: string | boolean | undefined,
@@ -26,7 +27,7 @@ export async function openAgyHeadless(
 ): Promise<AgyHeadlessTransport | undefined> {
   let transport: AgyHeadlessTransport
   try {
-    transport = await AgyHeadlessTransport.open(config.command, args, cwd, { ...process.env, ...config.env }, signal)
+    transport = await AgyHeadlessTransport.open(config.command, args, cwd, acpProcessEnv(config.env), signal)
   } catch {
     return
   }

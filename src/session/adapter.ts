@@ -192,7 +192,7 @@ export class AcpAdapter extends LlmAdapter {
       if (!replaced) return checkpoint.commands
     }
     const effort = agent.model.current()?.reasoningEffort
-    const session = await route.backend.open({ cwd, permissions: this.permissions(agent) }, startup)
+    const session = await route.backend.open({ cwd, permissions: this.permissions(agent), probe: true }, startup)
     try {
       await this.configureSession(session, agent.id, { ...selection, reasoningEffort: effort }, startup)
       return await session.waitForCommands(startup, timeoutMs)
@@ -857,7 +857,6 @@ export class AcpAdapter extends LlmAdapter {
           ...(run.toolActivity?.complete && { activitiesRecorded: true }),
           ...(event.response.usage != null && { usage: event.response.usage }),
           ...(stepResponseModel && { responseModel: stepResponseModel }),
-          ...(event.response._meta != null && { responseMeta: event.response._meta }),
           ...(run.binding && run.session && run.submitted && {
             binding: {
               ...run.binding, remoteSessionId: run.session.id, prefixKind: 'messages',

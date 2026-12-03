@@ -20,7 +20,15 @@ export async function openToolActivityLog(
   let failed = false
   const observer = trackToolActivity(compatibility, bridge, (activity, mirrored) => {
     try {
-      append(session, toolActivityRecord, { id: `${prefix}:${prompt}:${activity.id}`, turn, activity, ...(mirrored && { mirrored }) })
+      const content = activity.content?.map(block => {
+        if (block.type !== 'session') return block
+        const { logUri: _logUri, workspaceUris: _workspaceUris, ...reference } = block
+        return reference
+      })
+      append(session, toolActivityRecord, {
+        id: `${prefix}:${prompt}:${activity.id}`, turn, activity: { ...activity, ...(content && { content }) },
+        ...(mirrored && { mirrored }),
+      })
     } catch (error) {
       if (!failed) ctx.logger.warn('dsh-acp: 无法记录 ACP 工具过程', error)
       failed = true

@@ -31,6 +31,8 @@ export interface SessionLocation {
   previousEffort?: string
   mcpServers?: McpServer[]
   permissions?: HostPermissions
+  /** Temporary session used to inspect the agent's advertised capabilities. */
+  probe?: boolean
   collectRequestUsage?: boolean
 }
 

@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { AgentConfig } from '../config.js'
 import { parseAgyUsageOutput, type QuotaView } from '../usage/quota.js'
+import { acpProcessEnv } from './process-env.js'
 
 const run = promisify(execFile)
 const defaultCacheTtlMs = 60_000
@@ -30,11 +31,10 @@ export async function readAgyQuota(
   config: AgentConfig, provider: string, timeoutMs: number, signal?: AbortSignal,
 ): Promise<QuotaView> {
   signal?.throwIfAborted()
-  const env = { ...process.env, ...config.env }
   try {
     const { stdout } = await run(config.command, ['--print', '/usage', '--output-format', 'json'], {
       cwd: config.cwd,
-      env,
+      env: acpProcessEnv(config.env),
       signal,
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,

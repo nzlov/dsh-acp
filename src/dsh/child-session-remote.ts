@@ -2,8 +2,8 @@ import { createTypertRemoteInfo } from '@deepseek-ai/dsh-typert-protocol/remote-
 import type { TypertRemoteInfo, TypertRemoteMethod } from '@deepseek-ai/dsh-typert-protocol'
 import { z, type ZodType } from 'zod'
 import {
-  childSessionPageSchema, childSessionQuerySchema, childSessionSummarySchema,
-  type ChildSessionPage, type ChildSessionQuery, type ChildSessionSummary,
+  childSessionQuerySchema, childSessionViewPageSchema, childSessionViewSummarySchema,
+  type ChildSessionQuery, type ChildSessionViewPage, type ChildSessionViewSummary,
 } from '../acp/child-session.js'
 
 function codec(typeSymbol: string, schema: ZodType) {
@@ -21,7 +21,7 @@ export const childSessionRemote = createTypertRemoteInfo({
       service: 'acpChildSession', invocation: { kind: 'direct' },
       cancellation: { parameter: 'signal' },
       parameters: [session],
-      result: codec('dsh-acp#ChildSessionSummaries', z.array(childSessionSummarySchema)),
+      result: codec('dsh-acp#ChildSessionViewSummaries', z.array(childSessionViewSummarySchema)),
     },
     'acpChildSession/read': {
       service: 'acpChildSession', invocation: { kind: 'direct' }, cancellation: { parameter: 'signal' },
@@ -29,10 +29,10 @@ export const childSessionRemote = createTypertRemoteInfo({
         session,
         { name: 'query', source: 'json', codec: query, strictCodec: query },
       ],
-      result: codec('dsh-acp#ChildSessionPage', childSessionPageSchema.nullable()),
+      result: codec('dsh-acp#ChildSessionViewPage', childSessionViewPageSchema.nullable()),
     },
   },
 }, z) as TypertRemoteInfo<{
-  'acpChildSession/list': TypertRemoteMethod<{ sessionId: string }, ChildSessionSummary[]>
-  'acpChildSession/read': TypertRemoteMethod<{ sessionId: string; query: ChildSessionQuery }, ChildSessionPage | null>
+  'acpChildSession/list': TypertRemoteMethod<{ sessionId: string }, ChildSessionViewSummary[]>
+  'acpChildSession/read': TypertRemoteMethod<{ sessionId: string; query: ChildSessionQuery }, ChildSessionViewPage | null>
 }>

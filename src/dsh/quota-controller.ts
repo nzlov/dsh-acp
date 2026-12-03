@@ -27,10 +27,9 @@ export class AcpQuotaController extends TypertRemoteService {
     if (!quota) return null
     try {
       return await quota.read(refresh, signal)
-    } catch (error) {
+    } catch {
       signal.throwIfAborted()
-      const message = error instanceof Error ? error.message : String(error)
-      throw new RemoteError('dsh-acp/quota-unavailable', message, undefined)
+      throw new RemoteError('dsh-acp/quota-unavailable', 'Quota service unavailable', undefined)
     }
   }
 }

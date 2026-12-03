@@ -5,13 +5,20 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { StdioBackend } from '../../lib/acp/stdio.js'
 
-async function fixture(t, mismatch = false) {
+async function fixture(t, { mismatch = false, routeAllowsSkip = true } = {}) {
+  const previousSecret = process.env.DSH_ACP_TEST_SECRET
+  process.env.DSH_ACP_TEST_SECRET = 'ambient'
+  t.after(() => {
+    if (previousSecret === undefined) delete process.env.DSH_ACP_TEST_SECRET
+    else process.env.DSH_ACP_TEST_SECRET = previousSecret
+  })
   const cwd = await mkdtemp(join(tmpdir(), 'dsh-acp-agy-switch-'))
   const command = join(cwd, 'agy')
   const tracePath = join(cwd, 'trace')
   await writeFile(command, '#!' + process.execPath + '\nvoid (' + peer.toString() + ')()', { mode: 0o700 })
   const backend = new StdioBackend({
-    id: 'agy', command, args: ['acp', '--dangerously-skip-permissions'], tools: false, contextWindows: {},
+    id: 'agy', command, args: routeAllowsSkip ? ['acp', '--dangerously-skip-permissions'] : ['acp'],
+    tools: false, contextWindows: {},
     env: { AGY_TEST_TRACE: tracePath, AGY_TEST_MISMATCH: String(mismatch) },
   }, 3_000, 'acp-agy')
   const session = await backend.open({ cwd, collectRequestUsage: true }, t.signal)
@@ -53,13 +60,23 @@ test('AGY closes ACP before sending Headless, then reloads the same conversation
 test('AGY resumes ACP before sending user input if Headless opens a different conversation', {
   skip: process.platform === 'win32', timeout: 10_000,
 }, async t => {
-  const { result, trace } = await fixture(t, true)
+  const { result, trace } = await fixture(t, { mismatch: true })
   assert.deepEqual(trace.map(entry => entry.kind), ['close', 'resume', 'acp'])
   assert.equal(trace[2].text, 'Send this once.')
   assert.equal(result.requests, undefined)
 })
 
+test('AGY stays on ACP when neither host nor route enables skipped approvals', {
+  skip: process.platform === 'win32', timeout: 10_000,
+}, async t => {
+  const { trace } = await fixture(t, { routeAllowsSkip: false })
+  assert.deepEqual(trace.map(entry => entry.kind), ['acp'])
+  assert.equal(trace[0].text, 'Send this once.')
+})
+
 async function peer() {
+  const { default: assert } = await import('node:assert/strict')
+  assert.equal(process.env.DSH_ACP_TEST_SECRET, undefined)
   const { appendFileSync } = await import('node:fs')
   const { createInterface } = await import('node:readline')
   const lines = createInterface({ input: process.stdin })

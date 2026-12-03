@@ -105,9 +105,7 @@ function outputOf(activity: BackendToolActivity, diffs: readonly DiffBlock[], in
   const parts = new Set(activity.content?.flatMap(block => {
     if (block.type === 'text') return [block.text]
     if (block.type === 'session') {
-      const label = [block.name, block.role, block.sessionId, block.status].map(text).filter(Boolean).join(' · ')
-      const locations = Array.isArray(block.workspaceUris) ? block.workspaceUris : []
-      return [label, ...[block.logUri, ...locations].flatMap(location => text(location) ?? [])]
+      return [[block.name, block.role, block.sessionId, block.status].map(text).filter(Boolean).join(' · ')]
     }
     return []
   }))

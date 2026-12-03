@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { AgentConfig } from '../config.js'
+import { acpProcessEnv } from './process-env.js'
 
 const run = promisify(execFile)
 
@@ -9,7 +10,7 @@ export async function readCodexContextWindows(
   config: AgentConfig, timeout: number, signal?: AbortSignal,
 ): Promise<ReadonlyMap<string, number>> {
   signal?.throwIfAborted()
-  const env = { ...process.env, ...config.env }
+  const env = acpProcessEnv(config.env)
   try {
     const { stdout } = await run(env.CODEX_PATH ?? 'codex', ['debug', 'models', '--bundled'], {
       cwd: config.cwd,
