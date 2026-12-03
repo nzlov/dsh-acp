@@ -2,9 +2,19 @@
 
 把 Codex、Antigravity 和其他 ACP v1 Agent 注册为 DeepSeek Harness 的模型提供方。通过 DSH 原生模型选择器在同一个会话中切换底座。
 
-## 构建和配置
+## 安装
 
-插件基于 DSH `0.2.2-rc.5` 和 Node.js 22.19 及以上版本。运行 `npm ci`、`npm run build` 和 `npm pack`，然后用 `dsh plugin --profile web add /absolute/path/to/dsh-acp-0.1.0.tgz` 安装组合包。安装后可在 Web 侧栏的「插件 → 已安装」管理它。在该 profile 的 `cordis.patch.yml` 中覆盖 `dsh-acp` 条目的配置。
+需要 DSH `0.2.2-rc.5` 和 Node.js `22.19.0` 或以上版本。使用 npm 包安装到 Web profile。
+
+```sh
+dsh plugin --profile web add @nzlov/dsh-acp
+```
+
+从源码构建时，依次运行 `npm ci`、`npm run build` 和 `npm pack`，再把命令中的包名换成生成的 `.tgz` 文件的绝对路径。安装后可在 Web 侧栏的「插件 → 已安装」管理它。
+
+## 配置
+
+在该 profile 的 `cordis.patch.yml` 中覆盖 `dsh-acp` 条目的配置。
 
 ```yaml
 - id: dsh-acp
@@ -14,7 +24,7 @@
         command: codex-acp
       - id: agy
         command: agy
-        args: [acp, --dangerously-skip-permissions]
+        args: [acp]
 ```
 
 Codex 路由使用 `@agentclientprotocol/codex-acp` 提供的 `codex-acp` 命令，Antigravity 路由使用 `agy`。先用底座的登录流程完成认证，再在原生模型目录里选择 `acp-codex` 或 `acp-agy` 的模型。建议在当前回合结束后切换。已开始的请求使用当时选定的底座。底座注册项还支持 `args`、`env`、探测用 `cwd`、按模型定义的 `contextWindows` 和原生工具开关 `tools`。实际对话进程使用 DSH 会话工作区。可用 `startupTimeoutMs` 和 `turnTimeoutMs` 配置初始化和回合时限。

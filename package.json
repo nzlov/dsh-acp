@@ -1,9 +1,17 @@
 {
-  "name": "dsh-acp",
+  "name": "@nzlov/dsh-acp",
   "version": "0.1.0",
   "description": "Connect ACP agents to native DeepSeek Harness sessions.",
   "author": "nzlov",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nzlov/dsh-acp.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",

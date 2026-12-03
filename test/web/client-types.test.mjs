@@ -17,11 +17,11 @@ test('a NodeNext consumer can use the packed client declaration with declared de
   const archive = readdirSync(sandbox).find(file => file.endsWith('.tgz'))
   assert.ok(archive)
   execFileSync('tar', ['-xzf', join(sandbox, archive), '-C', sandbox])
+  const manifest = JSON.parse(readFileSync(join(sandbox, 'package', 'package.json'), 'utf8'))
   const modules = join(sandbox, 'node_modules')
-  mkdirSync(modules)
-  const installed = join(modules, 'dsh-acp')
+  const installed = join(modules, manifest.name)
+  mkdirSync(dirname(installed), { recursive: true })
   renameSync(join(sandbox, 'package'), installed)
-  const manifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'))
   for (const name of Object.keys({ ...manifest.dependencies, ...manifest.peerDependencies })) {
     const link = join(modules, name)
     mkdirSync(dirname(link), { recursive: true })
@@ -31,7 +31,7 @@ test('a NodeNext consumer can use the packed client declaration with declared de
   const consumer = join(sandbox, 'consumer.mts')
   writeFileSync(consumer, `
     import type { Context } from '@deepseek-ai/cordis'
-    import { apply } from 'dsh-acp/client'
+    import { apply } from '${manifest.name}/client'
     declare const ctx: Context
     const ready: Promise<void> = apply(ctx)
   `)
