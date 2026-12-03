@@ -4,7 +4,7 @@ import { pluginRecordOf, type Session } from '@deepseek-ai/dsh-session'
 import type { BackendPromptResponse } from '../acp/backend.js'
 import { resolvePluginRecordWriter } from '../dsh/plugin-records.js'
 import type { Route } from '../options/options.js'
-import { combinePromptUsage, turnUsage } from './tokens.js'
+import { completedRequestUsage } from './tokens.js'
 
 const requestUsageRecord = 'plugin:dsh-acp/request-usage'
 
@@ -35,7 +35,7 @@ export async function openRequestUsageLog(ctx: Context, session: Session, route:
       && 'requestId' in entry.data && typeof entry.data.requestId === 'string') recorded.add(entry.data.requestId)
   }
   return (
-    response: BackendPromptResponse, usage: TokenUsage, purpose: RequestUsage['purpose'],
+    response: Pick<BackendPromptResponse, 'requestId' | 'responseModel' | 'tools'>, usage: TokenUsage, purpose: RequestUsage['purpose'],
     granularity: RequestUsage['granularity'] = 'prompt',
   ): void => {
     const { requestId, responseModel, tools } = response
@@ -59,17 +59,8 @@ const usageFields = [
 ] as const
 
 export function reconciledRequests(response: BackendPromptResponse, summary: TokenUsage) {
-  if (!response.requests?.length) return
-  const ids = new Set<string>()
-  const requests: Array<{ request: NonNullable<BackendPromptResponse['requests']>[number]; usage: TokenUsage }> = []
-  let total: TokenUsage | undefined
-  for (const request of response.requests) {
-    const usage = turnUsage(request.usage)
-    if (!request.requestId || ids.has(request.requestId) || usage?.totalTokens === undefined) return
-    ids.add(request.requestId)
-    total = combinePromptUsage(total, usage)
-    requests.push({ request, usage })
-  }
-  if (summary.totalTokens === undefined || usageFields.some(field => (total?.[field] ?? 0) !== (summary[field] ?? 0))) return
-  return requests
+  const observed = completedRequestUsage(response.requests ?? [])
+  if (!observed || summary.totalTokens === undefined
+    || usageFields.some(field => (observed.total[field] ?? 0) !== (summary[field] ?? 0))) return
+  return observed.requests
 }

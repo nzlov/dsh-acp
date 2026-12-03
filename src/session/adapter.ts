@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-attachment'
@@ -18,7 +19,7 @@ import type { ContinuationCheckpoint, ContinuationState, ContinuationStore } fro
 import { buildContinuationPrompt, continuationInputs, isCompactionCheckpoint, latestContextUsage, nextPromptInputs, HistoryPrefix, prefixHash, resumeFrom, toAcpImage, traceOf, type AcpTrace, type Continuation, type ReadImage } from './history.js'
 import { HostHistory } from './host-history.js'
 import { finishReason, persistentUpdates, TextBlocks } from './stream.js'
-import { combinePromptUsage, contextUsage, turnUsage, type ReportedCost } from '../usage/tokens.js'
+import { combinePromptUsage, completedRequestUsage, contextUsage, subtractPromptUsage, turnUsage, type ReportedCost } from '../usage/tokens.js'
 import { ToolBridge } from '../tools/mcp-bridge.js'
 import { openToolActivityLog } from '../tools/tool-activity-log.js'
 import { ActiveTurn, SessionRouter } from './turn.js'
@@ -605,14 +606,20 @@ export class AcpAdapter extends LlmAdapter {
     const id = host?.agent.id
     let run: ActiveTurn | undefined
     let paused = false
-    let stepUsage: TokenUsage | undefined
+    let settledUsage: TokenUsage | undefined
+    let settledModel: string | undefined
     let stepResponseModel: string | undefined
-    let pendingUsage: TokenUsage | undefined
+    let emittedUsage: TokenUsage | undefined
     const blocks = new TextBlocks()
-    const takeUsage = () => {
-      const usage = pendingUsage
-      pendingUsage = undefined
-      return usage && { type: 'usage' as const, usage }
+    const takeUsage = (promptUsage?: TokenUsage, responseModel?: string) => {
+      stepResponseModel = !promptUsage ? settledModel
+        : !settledUsage || settledModel === responseModel ? responseModel : undefined
+      // A withdrawn sample must replace the last snapshot even when the step now has no usage.
+      const usage = promptUsage ? combinePromptUsage(settledUsage, promptUsage)
+        : settledUsage ?? (emittedUsage && { inputTokens: 0, outputTokens: 0, totalTokens: 0 })
+      if (!usage || isDeepStrictEqual(usage, emittedUsage)) return
+      emittedUsage = usage
+      return { type: 'usage' as const, usage }
     }
     try {
       signal.throwIfAborted()
@@ -621,22 +628,29 @@ export class AcpAdapter extends LlmAdapter {
       const logUsage = host?.step !== undefined
         ? await openRequestUsageLog(this.ctx, host.agent.session, request, host.turn, host.step) : undefined
       const accounted = new Set<string>()
-      const accountUsage = (response: BackendPromptResponse, purpose: 'prompt' | 'compaction') => {
-        const usage = turnUsage(response.usage)
-        if (!usage || (response.requestId && accounted.has(response.requestId))) return
-        if (response.requestId) accounted.add(response.requestId)
-        const requests = reconciledRequests(response, usage)
-        if (requests) {
-          for (const { request, usage } of requests) {
-            logUsage?.({ ...request, stopReason: response.stopReason }, usage, purpose, request.granularity)
-          }
-        } else {
-          logUsage?.(response, usage, purpose)
+      const flushRequestUsage = () => {
+        for (const { request, usage } of run?.promptUsage?.requests ?? []) {
+          logUsage?.(request, usage, 'prompt', request.granularity)
         }
-        const { responseModel } = response
-        stepResponseModel = !stepUsage || responseModel === stepResponseModel ? responseModel : undefined
-        // DSH keeps the final usage sample for the native step.
-        stepUsage = pendingUsage = combinePromptUsage(stepUsage, usage)
+      }
+      const accountUsage = (response: BackendPromptResponse, purpose: 'prompt' | 'compaction') => {
+        if (response.requestId && accounted.has(response.requestId)) return
+        const observed = purpose === 'prompt' ? completedRequestUsage(response.requests ?? []) ?? run?.promptUsage : undefined
+        const summary = turnUsage(response.usage)
+        const total = summary ?? observed?.total
+        if (!total) return
+        if (response.requestId) accounted.add(response.requestId)
+        const requests = summary ? reconciledRequests(response, summary) : observed?.requests
+        if (requests) {
+          for (const { request, usage } of requests) logUsage?.(request, usage, purpose, request.granularity)
+        } else {
+          logUsage?.(response, total, purpose)
+        }
+        const usage = subtractPromptUsage(total, purpose === 'prompt' ? run?.committedPromptUsage : undefined)
+        if (!usage) return
+        const responseModel = response.responseModel ?? (requests && observed?.responseModel)
+        settledModel = !settledUsage || responseModel === settledModel ? responseModel : undefined
+        settledUsage = combinePromptUsage(settledUsage, usage)
       }
       const accountCompaction = (response: BackendPromptResponse) => accountUsage(response, 'compaction')
       run = this.router.get(id)
@@ -650,6 +664,7 @@ export class AcpAdapter extends LlmAdapter {
         const binding = id ? { dshSessionId: id, cwd, backend: route.backend.fingerprint } : undefined
         run = new ActiveTurn(request.provider, request.model, request.reasoningEffort, host?.turn, signal, this.config.turnTimeoutMs, binding)
         this.router.set(id, run)
+        run.flushRequestUsage = flushRequestUsage
         const saved = host?.checkpoint
         const restart = host?.restart
         let previous: ReturnType<typeof resumeFrom>
@@ -764,6 +779,7 @@ export class AcpAdapter extends LlmAdapter {
         const result = request.messages.findLast(message => message.role === 'tool' && message.source.callId === pending.id)
         if (result?.role !== 'tool') throw new Error(`DSH 工具 ${pending.name} 缺少已提交结果`)
         run.bridge?.update(request.tools ?? [])
+        run.flushRequestUsage = flushRequestUsage
         pending.resolve(await this.toolResult(result, run))
         run.waiting = undefined
       }
@@ -772,13 +788,24 @@ export class AcpAdapter extends LlmAdapter {
         const event = await run.next()
         run.signal.throwIfAborted()
         if (event.type === 'error') throw event.error
+        if (event.type === 'request-usage') {
+          const usage = takeUsage(subtractPromptUsage(run.promptUsage?.total, run.committedPromptUsage), run.promptUsage?.responseModel)
+          if (usage) yield usage
+          continue
+        }
         if (event.type === 'tool') {
+          await run.session?.sampleRequestUsage?.()
+          run.signal.throwIfAborted()
           run.waiting = event.call
           run.toolActivity?.nativeCall(event.call.name, event.call.args)
           yield* blocks.block({
             type: 'tool-call', id: ToolCallId(event.call.id), name: event.call.name,
             arguments: JSON.stringify(event.call.args),
           })
+          const promptUsage = subtractPromptUsage(run.promptUsage?.total, run.committedPromptUsage)
+          const usage = takeUsage(promptUsage, run.promptUsage?.responseModel)
+          if (usage) yield usage
+          if (promptUsage) run.committedPromptUsage = combinePromptUsage(run.committedPromptUsage, promptUsage)
           paused = true
           yield {
             type: 'finish', reason: { kind: 'tool-calls' },
@@ -809,6 +836,7 @@ export class AcpAdapter extends LlmAdapter {
 
         run.toolActivity?.finishPrompt()
         accountUsage(event.response, 'prompt')
+        run.promptUsage = undefined
         if (host && run.submitted) await this.checkpoint(host, run)
         yield* blocks.end()
         const promptUsage = takeUsage()
@@ -874,7 +902,7 @@ export class AcpAdapter extends LlmAdapter {
       run?.toolActivity?.finishPrompt()
       signal.throwIfAborted()
       yield* blocks.end()
-      const usage = takeUsage()
+      const usage = takeUsage(subtractPromptUsage(run?.promptUsage?.total, run?.committedPromptUsage), run?.promptUsage?.responseModel)
       if (usage) yield usage
       const failure = error instanceof LlmError
         ? error.failure

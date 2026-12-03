@@ -629,6 +629,7 @@ class StdioSession implements BackendSession {
     const normalizeTool = createAcpToolActivityNormalizer(this.agentName === codexAgentName ? this.id : undefined)
     const tools = new Map<string, NonNullable<BackendPromptResponse['tools']>[number]>()
     const codexActivities = new Map<string, BackendToolActivity>()
+    let live: ReturnType<typeof observeCodexRequestUsage> | undefined
     this.peer.callbacks = {
       approve: callbacks.approve,
       update: update => {
@@ -642,6 +643,7 @@ class StdioSession implements BackendSession {
           if (this.codexHistory && observeTool) codexActivities.set(id, { ...codexActivities.get(id), ...enriched })
           observeTool?.(enriched)
         }
+        if (activity || update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'usage_update') live?.sample()
         callbacks.update(update)
       },
     }
@@ -652,18 +654,17 @@ class StdioSession implements BackendSession {
     try {
       const requestId = this.peer.promptRequestId()
       const trace = this.agentName === codexAgentName ? await this.peer.requestUsage?.begin(this.id, signal) : undefined
-      const live = new AbortController()
-      const readLive = trace && callbacks.requestUsage && observeCodexRequestUsage(
-        trace, () => [...tools.values()], callbacks.requestUsage, AbortSignal.any([signal, live.signal]),
-      ).catch(() => {})
+      if (trace && callbacks.requestUsage) {
+        live = observeCodexRequestUsage(trace, () => [...tools.values()], callbacks.requestUsage, signal)
+        this.sampleRequestUsage = live.sampleForTool
+      }
       const response = await interruptible(() => this.peer.request('session/prompt', { sessionId: this.id, prompt: input }), signal)
-        .finally(async () => {
-          live.abort()
-          await readLive
-        })
-      const responseModel = this.agentName === codexAgentName && response.usage && codexResponseModel(response._meta)
+        .finally(() => live?.close())
+      const responseModel = this.agentName === codexAgentName && codexResponseModel(response._meta)
       const observedTools = tools.size > 0 ? [...tools.values()] : undefined
-      const requests = response.usage && response.stopReason !== 'cancelled' ? await trace?.read(observedTools, signal) : undefined
+      const cancelled = response.stopReason === 'cancelled'
+      const requests = await trace?.read(observedTools, signal, !cancelled)
+      if (cancelled && requests) callbacks.requestUsage?.(requests)
       if (this.agentName === codexAgentName) {
         const children = await this.collectCodexChildren(AbortSignal.any([signal, AbortSignal.timeout(2_000)]))
         if (observeTool && !signal.aborted) this.publishCodexDelegations(children, codexActivities, observeTool)
@@ -675,9 +676,12 @@ class StdioSession implements BackendSession {
       }
     } finally {
       signal.removeEventListener('abort', cancel)
+      this.sampleRequestUsage = undefined
       this.peer.callbacks = undefined
     }
   }
+
+  sampleRequestUsage?: () => Promise<void> | undefined
 
   private async promptHeadless(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal): Promise<BackendPromptResponse | undefined> {
     const headless = this.headless

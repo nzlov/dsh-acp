@@ -6,7 +6,7 @@ import { z } from 'zod'
 import type { TurnCallbacks } from '../acp/backend.js'
 import type { Route } from '../options/options.js'
 import { appendUsage, type AcpCostView } from './live-usage.js'
-import { combinePromptUsage, turnUsage } from './tokens.js'
+import { completedRequestUsage } from './tokens.js'
 
 const rate = z.number().nonnegative()
 const fixedPrice = z.strictObject({
@@ -55,22 +55,13 @@ export function observeLiveRequestUsage(
 
   return requests => {
     if (!isCurrent()) return
-    const ids = new Set<string>()
-    let total
-    for (const request of requests) {
-      const usage = turnUsage(request.usage)
-      if (!request.requestId || ids.has(request.requestId) || usage?.totalTokens === undefined) {
-        clear()
-        return
-      }
-      ids.add(request.requestId)
-      total = combinePromptUsage(total, usage)
-    }
-    if (total?.totalTokens === undefined || !Number.isSafeInteger(total.totalTokens)) {
+    const completed = completedRequestUsage(requests)
+    if (!completed) {
       clear()
       return
     }
-    const sample = { calls: ids.size, tokens: total.totalTokens }
+    const { total } = completed
+    const sample = { calls: completed.requests.length, tokens: total.totalTokens }
     const counters = { calls: sample.calls, usage: total }
     if (isDeepStrictEqual(observed, counters) || !publish(sample)) return
     observed = counters

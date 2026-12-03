@@ -33,11 +33,20 @@ if (args[0] === 'cli' && args[1] === 'debug') {
         continue
       }
     } else if (method === 'initialize') {
-      result = { protocolVersion: 1, agentInfo: { name: '@agentclientprotocol/codex-acp', version } }
+      result = { protocolVersion: 1, agentInfo: { name: '@agentclientprotocol/codex-acp', version },
+        agentCapabilities: { sessionCapabilities: { resume: {} } } }
     } else if (method === 'session/new') {
       bridge = params.mcpServers.find(server => server.name === 'dsh')
       result = { sessionId: parent }
+    } else if (method === 'session/resume') {
+      bridge = params.mcpServers.find(server => server.name === 'dsh')
     } else if (method === 'session/prompt') {
+      const text = params.prompt.at(-1)?.text
+      const correction = /^Correct usage to (\d+) input, (\d+) cached and (\d+) output\.$/.exec(text)?.slice(1).map(Number)
+      const noTool = text === 'Abort Codex before a native tool.' || text === 'Bill Codex after abort.'
+      const blockSecondStep = text === 'Abort Codex after the native tool.'
+      const parentTurn = text === 'Bill Codex after abort.' ? 'resumed-turn' : 'parent-turn'
+      const firstInference = parentTurn === 'resumed-turn' ? 'resumed' : 'parent'
       const meta = { schema_version: 3, root_thread_id: parent, trace_id: 'test' }
       const completed = { status: 'completed' }
       const tool = (id, thread, turn, type, extra = {}) => ({
@@ -50,7 +59,7 @@ if (args[0] === 'cli' && args[1] === 'debug') {
       })
       const trace = { ...meta,
         codex_turns: {
-          'parent-turn': { codex_turn_id: 'parent-turn', thread_id: parent, execution: completed },
+          [parentTurn]: { codex_turn_id: parentTurn, thread_id: parent, execution: completed },
           'child-turn': { codex_turn_id: 'child-turn', thread_id: child, execution: completed },
         },
         threads: {
@@ -61,21 +70,29 @@ if (args[0] === 'cli' && args[1] === 'debug') {
           source: { type: 'tool_call', tool_call_id: 'spawn' }, target: { type: 'thread', thread_id: child } } },
         conversation_items: {},
         tool_calls: {
-          spawn: tool('spawn', parent, 'parent-turn', 'spawn_agent'),
+          spawn: tool('spawn', parent, parentTurn, 'spawn_agent'),
           'runtime-exec': tool('runtime-exec', child, 'child-turn', 'exec_command', { model_visible_call_id: 'child-command' }),
         },
         inference_calls: {
-          parent: inference('parent', parent, 'parent-turn', 93, 17, ['spawn']),
+          [firstInference]: inference(firstInference, parent, parentTurn, correction ? 100 : 93, correction ? 0 : 17, ['spawn']),
           child: inference('child', child, 'child-turn', 43, 27, ['runtime-exec']),
         },
       }
       const bundle = join(process.env.CODEX_ROLLOUT_TRACE_ROOT, 'trace-test-' + parent)
       await mkdir(bundle, { recursive: true })
       await writeFile(join(bundle, 'manifest.json'), JSON.stringify(meta))
-      if (waitForNativeTool) trace.codex_turns['parent-turn'].execution = { status: 'running' }
-      await writeFile(join(bundle, 'trace.jsonl'), JSON.stringify(trace))
       const update = update => write({ method: 'session/update', params: { sessionId: parent, update } })
+      const save = () => writeFile(join(bundle, 'trace.jsonl'), JSON.stringify(trace))
+      if (waitForNativeTool) trace.codex_turns[parentTurn].execution = { status: 'running' }
+      await save()
       if (waitForNativeTool) {
+        update({ sessionUpdate: 'usage_update', used: 9_000, size: 160_000, cost: { amount: 12, currency: 'USD' } })
+        if (text === 'Abort Codex before a native tool.') {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First request completed.' } })
+          continue
+        }
+      }
+      if (waitForNativeTool && !noTool) {
         const connection = new Client({ name: 'codex-usage-fixture', version: '1' })
         try {
           await connection.connect(new StdioClientTransport({ command: bridge.command, args: bridge.args }))
@@ -84,15 +101,34 @@ if (args[0] === 'cli' && args[1] === 'debug') {
         } finally {
           await connection.close()
         }
-        trace.codex_turns['parent-turn'].execution = completed
-        await writeFile(join(bundle, 'trace.jsonl'), JSON.stringify(trace))
+        if (!correction) {
+          trace.inference_calls.followup = inference('followup', parent, parentTurn, 120, 40, [])
+          trace.inference_calls.followup.execution.started_seq = 2
+          await save()
+        }
+        if (blockSecondStep) {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second request completed.' } })
+          continue
+        }
       }
+      trace.codex_turns[parentTurn].execution = completed
+      if (waitForNativeTool) await save()
       if (!process.env.ACP_TEST_TRACE_ONLY) {
         update({ sessionUpdate: 'tool_call', toolCallId: 'spawn', title: 'Start subagent Editor', kind: 'other',
           status: 'completed', rawInput: { agentThreadId: child, agentPath: '/root/editor', activityKind: 'started' } })
       }
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Parent task done.' } })
-      result = { stopReason: 'end_turn', usage: { inputTokens: 93, outputTokens: 17, totalTokens: 110 } }
+      if (correction) {
+        const [inputTokens, cachedReadTokens, outputTokens] = correction
+        result = { stopReason: 'end_turn', usage: {
+          inputTokens, cachedReadTokens, outputTokens, totalTokens: inputTokens + cachedReadTokens + outputTokens,
+        } }
+      } else {
+        const usage = waitForNativeTool && !noTool
+          ? { inputTokens: 213, outputTokens: 57, totalTokens: 270 }
+          : { inputTokens: 93, outputTokens: 17, totalTokens: 110 }
+        result = { stopReason: 'end_turn', usage }
+      }
     }
     write({ id, result })
   }

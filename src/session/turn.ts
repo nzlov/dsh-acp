@@ -3,9 +3,10 @@ import type { ContentBlock, SessionUpdate } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import type { BackendPromptResponse, BackendSession, TurnCallbacks } from '../acp/backend.js'
 import type { Binding } from './history.js'
-import type { GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, RequestMessage, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { ToolBridge } from '../tools/mcp-bridge.js'
 import type { ToolActivityObserver } from '../tools/tool-activity.js'
+import { completedRequestUsage } from '../usage/tokens.js'
 
 export interface PendingTool {
   id: string
@@ -17,6 +18,7 @@ export interface PendingTool {
 export type TurnEvent =
   | { type: 'update'; update: SessionUpdate }
   | { type: 'tool'; call: PendingTool }
+  | { type: 'request-usage' }
   | { type: 'done'; response: BackendPromptResponse }
   | { type: 'error'; error: unknown }
 
@@ -58,10 +60,14 @@ export class ActiveTurn {
   toolActivity?: ToolActivityObserver & { readonly complete: boolean }
   observeUsage?: (contextReset?: boolean) => void
   observeRequestUsage?: TurnCallbacks['requestUsage']
+  promptUsage?: ReturnType<typeof completedRequestUsage>
+  committedPromptUsage?: TokenUsage
+  flushRequestUsage?: () => void
   waiting?: PendingTool
   private closing?: Promise<void>
   private readonly abort = new AbortController()
   private readonly events = new Mailbox()
+  private usageQueued = false
   private readonly pending = new Set<PendingTool>()
 
   constructor(
@@ -78,6 +84,8 @@ export class ActiveTurn {
       signal, this.abort.signal, ...(timeoutMs === undefined ? [] : [AbortSignal.timeout(timeoutMs)]),
     ])
     this.signal.addEventListener('abort', () => {
+      // DSH can cancel while a native tool owns the turn and no stream is waiting.
+      this.flushRequestUsage?.()
       this.events.send({ type: 'error', error: this.signal.reason })
     }, { once: true })
   }
@@ -104,10 +112,18 @@ export class ActiveTurn {
   ): void {
     this.signal.throwIfAborted()
     if (!this.session) throw new Error('ACP 会话未建立')
+    this.promptUsage = undefined
+    this.committedPromptUsage = undefined
     void this.session.prompt(input, {
       approve,
       requestUsage: this.observeRequestUsage && (requests => {
-        if (!this.signal.aborted) this.observeRequestUsage?.(requests)
+        if (this.signal.aborted) return
+        this.promptUsage = completedRequestUsage(requests)
+        if (!this.usageQueued) {
+          this.usageQueued = true
+          this.events.send({ type: 'request-usage' })
+        }
+        this.observeRequestUsage?.(requests)
       }),
       toolActivity: activity => {
         if (!this.signal.aborted) this.toolActivity?.update(activity)
@@ -136,9 +152,11 @@ export class ActiveTurn {
     }).catch(error => this.events.send({ type: 'error', error }))
   }
 
-  next(): Promise<TurnEvent> {
+  async next(): Promise<TurnEvent> {
     this.signal.throwIfAborted()
-    return this.events.receive()
+    const event = await this.events.receive()
+    if (event.type === 'request-usage') this.usageQueued = false
+    return event
   }
 
   close(): Promise<void> {

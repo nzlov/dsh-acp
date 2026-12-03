@@ -1,7 +1,7 @@
 import type { Usage } from '@agentclientprotocol/sdk'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { AgentConfig } from '../config.js'
-import { combinePromptUsage } from '../usage/tokens.js'
+import { combinePromptUsage, completedRequestUsage } from '../usage/tokens.js'
 import { AgyHeadlessTransport } from './agy-headless-transport.js'
 import { createAgyHeadlessTurn, type AgyHeadlessCursor, type AgyHeadlessUsageStep } from './agy-headless.js'
 import type { BackendPromptResponse, BackendRequestUsage, TurnCallbacks } from './backend.js'
@@ -59,7 +59,7 @@ export async function promptAgyHeadless(
   const completed: BackendRequestUsage[] = []
   const turn = createAgyHeadlessTurn({
     expectedSessionId: transport.id, freshSession, cursor,
-    onUsageStep: callbacks.requestUsage && (step => {
+    onUsageStep: step => {
       if (!step) {
         completed.length = 0
         callbacks.requestUsage?.([])
@@ -70,7 +70,7 @@ export async function promptAgyHeadless(
         completed.push(request)
         callbacks.requestUsage?.([...completed])
       }
-    }),
+    },
   })
   const observed = new Set<'agent_message_chunk' | 'agent_thought_chunk'>()
   const emit = (sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk', text: string | undefined) => {
@@ -89,7 +89,9 @@ export async function promptAgyHeadless(
   if (update?.kind !== 'result') throw new Error('AGY Headless 未返回当前回合结果')
   const settled = update.result
   if (settled.status === 'error') throw new Error(settled.error ?? 'AGY Headless 执行失败')
-  if (settled.status === 'cancelled') return { response: { stopReason: 'cancelled' } }
+  if (settled.status === 'cancelled') {
+    return { response: { stopReason: 'cancelled', usage: acpUsage(completedRequestUsage(completed)?.total), requests: completed } }
+  }
   if (!observed.has('agent_message_chunk')) emit('agent_message_chunk', settled.response)
   const observedUsage = settled.completeSteps ? settled.usageSteps.reduce<TokenUsage | undefined>(
     (total, step) => combinePromptUsage(total, step.usage), undefined,

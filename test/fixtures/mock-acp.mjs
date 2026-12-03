@@ -302,6 +302,10 @@ async function request(method, params) {
       }
       if (promptText.at(-1) === 'Report tool activity.') return await reportToolActivity()
       chunk('agent_thought_chunk', backend + ' thought')
+      if (backend === 'late-usage' && promptText.at(-1) === 'Abort with cumulative usage only.') {
+        reportContext(40_000, 160_000, { amount: 0.045, currency: 'USD' })
+        return await new Promise(resolve => { note = resolve })
+      }
       if (promptText.at(-1) === 'cancel me' || promptText.at(-1)?.startsWith('Finish this interrupted fixture:')) {
         chunk('agent_message_chunk', 'pending user cancellation')
         return await new Promise(resolve => { note = resolve })

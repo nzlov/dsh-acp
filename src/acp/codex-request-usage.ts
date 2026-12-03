@@ -2,7 +2,6 @@ import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { BackendToolActivity } from '../tools/tool-activity.js'
@@ -112,17 +111,34 @@ export interface CodexRequestUsageTurn {
   read(tools: UsageTools | undefined, signal: AbortSignal, settled?: boolean): Promise<readonly BackendRequestUsage[] | undefined>
 }
 
-export async function observeCodexRequestUsage(
+export function observeCodexRequestUsage(
   turn: CodexRequestUsageTurn, tools: () => UsageTools | undefined,
   publish: (requests: readonly BackendRequestUsage[]) => void, signal: AbortSignal,
-): Promise<void> {
-  // ACP has no notification for these counters. Read the existing trace at a
-  // bounded cadence, also while Codex is waiting for a tool result.
-  while (!signal.aborted) {
-    await delay(liveReadInterval, undefined, { signal, ref: false }).catch(() => {})
-    if (signal.aborted) return
-    const requests = await turn.read(tools(), signal, false)
-    if (requests && !signal.aborted) publish(requests)
+) {
+  const stop = new AbortController()
+  const running = AbortSignal.any([signal, stop.signal])
+  let reading: Promise<void> | undefined
+  const sample = () => {
+    if (running.aborted) return
+    return reading ??= turn.read(tools(), running, false).then(requests => {
+      if (requests && !running.aborted) publish(requests)
+    }).catch(() => {}).finally(() => { reading = undefined })
+  }
+  // Poll even when the peer is quiet. Updates and tool handoffs can also request a scan.
+  const timer = setInterval(sample, liveReadInterval)
+  timer.unref()
+  return {
+    sample,
+    async sampleForTool() {
+      // An in-flight scan may have started before the inference that issued the tool call.
+      await reading
+      await sample()
+    },
+    close() {
+      clearInterval(timer)
+      stop.abort()
+      return reading
+    },
   }
 }
 

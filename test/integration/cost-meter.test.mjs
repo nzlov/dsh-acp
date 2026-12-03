@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
+import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises'
+import { peer as agyPeer } from '../fixtures/agy-headless-peer.mjs'
 import { useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
@@ -14,7 +15,7 @@ const fixture = fileURLToPath(new URL('../fixtures/mock-acp.mjs', import.meta.ur
 
 test('DSH cost details account for each reported ACP turn once', {
   skip: (!hostLocation || !costMeterLocation) && 'Set DSH_ACP_TEST_HOST and DSH_ACP_TEST_COST_METER to the installed package.json paths',
-  timeout: 30_000,
+  timeout: 60_000,
 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-cost-meter-'))
   const previousHome = process.env.DSH_HOME
@@ -45,8 +46,16 @@ test('DSH cost details account for each reported ACP turn once', {
     const alias = { provider: 'acp-codex-alias', model: 'codex-model' }
     const noUsage = { provider: 'acp-late-usage', model: 'late-usage-model' }
     const live = { provider: 'acp-codex-live', model: 'default' }
-    const liveToolStarted = Promise.withResolvers()
-    const liveToolRelease = Promise.withResolvers()
+    const agy = { provider: 'acp-agy-headless', model: 'default' }
+    let nativeTool
+    const agyAgent = process.platform === 'win32' ? undefined : {
+      id: 'agy-headless', command: join(directory, 'agy'), args: ['acp', '--dangerously-skip-permissions'],
+      cwd: directory, tools: false,
+      env: { AGY_TEST_TRACE: join(directory, 'agy-trace') },
+    }
+    if (agyAgent) {
+      await writeFile(agyAgent.command, '#!' + process.execPath + '\nvoid (' + agyPeer.toString() + ')()\n', { mode: 0o700 })
+    }
     const liveAgent = process.platform === 'win32' ? undefined : {
       id: 'codex-live', command: join(directory, 'codex-acp'), args: [], cwd: directory,
       env: { CODEX_PATH: '', CODEX_ROLLOUT_TRACE_ROOT: '', ACP_TEST_LIVE_TRACE: '1' },
@@ -78,8 +87,10 @@ test('DSH cost details account for each reported ACP turn once', {
         parameters: {},
         output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
         async execute() {
-          liveToolStarted.resolve()
-          await liveToolRelease.promise
+          const gate = nativeTool
+          assert.ok(gate)
+          gate.started.resolve()
+          await gate.release.promise
           return 'Done.'
         },
       }))
@@ -88,7 +99,7 @@ test('DSH cost details account for each reported ACP turn once', {
         id, command: process.execPath, args: [fixture, id === 'codex-alias' ? 'codex' : id, directory, 'billing'],
         cwd: directory, tools: false,
       }))
-      await ctx.plugin(ACP, { agents: [...agents, ...(liveAgent ? [liveAgent] : [])] }).await()
+      await ctx.plugin(ACP, { agents: [...agents, ...[liveAgent, agyAgent].filter(Boolean)] }).await()
       return ctx.get('costMeter')
     }
 
@@ -102,11 +113,12 @@ test('DSH cost details account for each reported ACP turn once', {
     const meter = await boot()
     const route = `${model.provider}:${model.model}`
     const aliasRate = `${alias.provider}:resolved-codex-model`
-    const liveRate = `${live.provider}:${live.model}`
+    const extraRates = [`${live.provider}:${live.model}`, `${live.provider}:gpt-5.4`, `${agy.provider}:${agy.model}`]
     const price = { currency: 'USD', cacheMiss: 2, cacheHit: 1, output: 4 }
+    const routes = [route, aliasRate, ...extraRates]
     await meter.updateConfig({
-      priceOverrides: { [route]: '__custom__', [aliasRate]: '__custom__', [liveRate]: '__custom__' },
-      prices: { custom: { [route]: price, [aliasRate]: price, [liveRate]: price } },
+      priceOverrides: Object.fromEntries(routes.map(key => [key, '__custom__'])),
+      prices: { custom: Object.fromEntries(routes.map(key => [key, price])) },
     })
     const handle = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: model })
     const sessionId = handle.agent.session.id
@@ -190,43 +202,214 @@ test('DSH cost details account for each reported ACP turn once', {
     assert.deepEqual(recordedUsage?.cost, { amount: 0.045, currency: 'USD' })
     await other.dispose()
 
-    if (liveAgent) {
-      const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: live })
-      const session = running.agent.session
-      const estimatedAmount = (93 * price.cacheMiss + 17 * price.output) / 1_000_000
-      const usageVisible = Promise.withResolvers()
-      const stop = ctx.sessionProjections.onChanged((changed, key, value) => {
-        if (changed === session && key === 'acpReportedCost' && value.liveRequests?.estimatedCost) {
-          usageVisible.resolve(value.liveRequests)
-        }
+    const submit = (agent, text) => agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+    const waitForProjection = async (agent, select, start) => {
+      const visible = Promise.withResolvers()
+      const stop = ctx.sessionProjections.onChanged((session, key, value) => {
+        if (session !== agent.session || key !== 'acpReportedCost') return
+        const sample = select(value)
+        if (sample) visible.resolve(sample)
       })
       const deadline = new AbortController()
       try {
-        running.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Use the native tool.' }] }))
-        const [preview] = await Promise.race([
-          Promise.all([usageVisible.promise, liveToolStarted.promise]),
-          running.agent.whenIdle().then(() => { throw new Error('ACP ended before publishing live usage') }),
-          delay(8_000, undefined, { signal: deadline.signal }).then(() => { throw new Error('Live usage did not arrive') }),
+        start()
+        return await Promise.race([
+          visible.promise,
+          agent.whenIdle().then(() => {
+            const reason = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason
+            throw new Error('ACP ended before the expected usage arrived: ' + JSON.stringify(reason))
+          }),
+          delay(8_000, undefined, { signal: deadline.signal }).then(() => { throw new Error('ACP usage did not arrive') }),
         ])
-        assert.deepEqual(preview, { calls: 1, tokens: 110, estimatedCost: { amount: estimatedAmount, currency: 'USD' } })
-        assert.equal(session.snapshotEvents().some(event => event.type === 'tool/result' || event.type === 'turn/end'), false)
-        assert.equal((await meter.getSessionBilling({ sessionId: session.id, displayCurrency: 'USD' })).totalCalls, 0)
       } finally {
         deadline.abort()
         stop()
-        liveToolRelease.resolve()
       }
-      await running.agent.whenIdle()
+    }
+    const waitForRequests = (agent, tokens, start) => waitForProjection(agent,
+      value => value.liveRequests?.tokens === tokens && value.liveRequests.estimatedCost && value.liveRequests, start)
+    const assertBilling = async (service, sessionId, expected) => {
+      const details = await service.getSessionBilling({ sessionId, displayCurrency: 'USD' })
+      const { own } = await service.getSessionCost(sessionId)
+      assert.equal(details.totalCalls, expected.length)
+      assert.equal(own.calls, expected.length)
+      assert.deepEqual(details.calls.map(({ rows }) => {
+        const tokens = bucket => rows.find(row => row.bucket === bucket)?.tokens ?? 0
+        return [tokens('input'), tokens('output'), tokens('cacheRead')]
+      }).sort((left, right) => left[0] - right[0]), expected.map(([input, output, cacheRead = 0]) => [input, output, cacheRead]))
+      assert.equal(own.input, expected.reduce((sum, [input]) => sum + input, 0))
+      assert.equal(own.output, expected.reduce((sum, [, output]) => sum + output, 0))
+      assert.equal(own.cacheRead, expected.reduce((sum, [, , cacheRead = 0]) => sum + cacheRead, 0))
+      const cost = (own.input * price.cacheMiss + own.output * price.output + own.cacheRead * price.cacheHit) / 1_000_000
+      assert.ok(Math.abs(details.cost - cost) < 1e-10, `Unexpected cost: ${details.cost}`)
+      return cost
+    }
+    const attemptUsage = event => event.data.stream?.findLast(frame => frame.chunk?.type === 'usage')?.chunk.usage
+    const restoredBilling = []
+    const recordTurnBilling = async (session, end, expected, cost, resumed = false) => {
+      const start = session.snapshotEvents().find(event => event.type === 'turn/start' && event.data.turn === end.data.turn)
+      const turnCost = await meter.getTurnCost(session.id, start.seq, end.seq, 'USD')
+      assert.equal(turnCost.found, true, JSON.stringify(turnCost))
+      assert.equal(turnCost.calls.length, expected.length)
+      assert.equal(turnCost.rows.reduce((sum, row) => sum + row.tokens, 0),
+        expected.reduce((sum, [input, output, cacheRead = 0]) => sum + input + output + cacheRead, 0))
+      assert.ok(Math.abs(turnCost.cost - cost) < 1e-10)
+      restoredBilling.push({ sessionId: session.id, expected: resumed ? [...expected, ...expected] : expected,
+        startSeq: start.seq, endSeq: end.seq, turnCost })
+    }
+    const firstRequest = [93, 17]
+    const secondRequest = [120, 40]
+    if (liveAgent) {
+      for (const [text, abortAt] of [
+        ['Use the native tool.', undefined],
+        ['Abort Codex while the native tool waits.', 'tool'],
+        ['Abort Codex after the native tool.', 'step2'],
+        ['Abort Codex before a native tool.', 'step1'],
+      ]) {
+        const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: live })
+        const { agent } = running
+        const { session } = agent
+        const usesTool = abortAt !== 'step1'
+        nativeTool = { started: Promise.withResolvers(), release: Promise.withResolvers() }
+        try {
+          const preview = await waitForRequests(agent, 110, () => submit(agent, text))
+          assert.deepEqual(preview, { calls: 1, tokens: 110, estimatedCost: { amount: 0.000254, currency: 'USD' } })
+          if (usesTool) {
+            await nativeTool.started.promise
+            assert.equal(session.snapshotEvents().some(event => event.type === 'tool/result' || event.type === 'turn/end'), false)
+            const cumulative = ctx.sessionProjections.snapshot(session, ['acpReportedCost']).values.acpReportedCost
+            assert.deepEqual(cumulative.cost, { amount: 12, currency: 'USD' })
+            await assertBilling(meter, session.id, [firstRequest])
+          }
+          if (abortAt === 'step2') {
+            await waitForRequests(agent, 270, () => nativeTool.release.resolve())
+          }
+          if (abortAt) {
+            // Let the stream consumer handle the usage emitted alongside the projection.
+            await nextTick()
+            agent.cancel({ kind: 'user' })
+          }
+        } finally {
+          nativeTool.release.resolve()
+        }
+        await agent.whenIdle()
+        const events = session.snapshotEvents()
+        const end = events.findLast(event => event.type === 'turn/end')
+        assert.equal(end?.data.reason.kind, abortAt ? 'aborted' : 'completed')
+        assert.equal(ctx.sessionProjections.snapshot(session, ['acpReportedCost']).values.acpReportedCost.liveRequests, undefined)
+        const samples = events.filter(event => event.type === 'assistant/message' || event.type === 'assistant/attempt')
+        const expected = abortAt === 'tool' || abortAt === 'step1' ? [firstRequest] : [firstRequest, secondRequest]
+        assert.deepEqual(samples.map(event => event.data.usage ?? attemptUsage(event)).filter(Boolean).map(usage => usage.totalTokens),
+          expected.map(pair => pair[0] + pair[1]))
+        if (abortAt === 'step1' || abortAt === 'step2') {
+          assert.ok(samples.some(event => event.type === 'assistant/message' && event.data.interrupted && event.data.usage))
+        }
+        const ids = expected.map((_, index) => 'codex:codex-parent:' + (index === 0 ? 'parent' : 'followup'))
+        const requestIds = () => session.snapshotEvents().filter(event => event.type === 'plugin:dsh-acp/request-usage')
+          .map(event => event.data.requestId)
+        assert.deepEqual(requestIds(), ids)
+        const amount = await assertBilling(meter, session.id, expected)
+        await recordTurnBilling(session, end, expected, amount, abortAt === 'step1')
+        if (abortAt === 'step1') {
+          await prompt(agent, 'Bill Codex after abort.')
+          await assertBilling(meter, session.id, [firstRequest, firstRequest])
+          assert.deepEqual(requestIds(), [...ids, 'codex:codex-parent:resumed'])
+        }
+        await ctx.sessions.flush(session)
+        await running.dispose()
+      }
+
+      for (const [text, remainder] of [
+        ['Correct usage to 40 input, 60 cached and 0 output.', undefined],
+        ['Correct usage to 90 input, 60 cached and 0 output.', [0, 0, 50]],
+        ['Correct usage to 20 input, 50 cached and 10 output.', [0, 10]],
+      ]) {
+        const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: live })
+        const { agent } = running
+        const { session } = agent
+        const committed = [100, 0]
+        nativeTool = { started: Promise.withResolvers(), release: Promise.withResolvers() }
+        try {
+          await waitForRequests(agent, 100, () => submit(agent, text))
+          await nativeTool.started.promise
+          await assertBilling(meter, session.id, [committed])
+        } finally {
+          nativeTool.release.resolve()
+        }
+        await agent.whenIdle()
+        const events = session.snapshotEvents()
+        const end = events.findLast(event => event.type === 'turn/end')
+        assert.equal(end?.data.reason.kind, 'completed', text)
+        assert.deepEqual(events.filter(event => event.type === 'step/start').map(event => event.data.step), [1, 2])
+        const expectedRemainder = remainder?.reduce((sum, tokens) => sum + tokens, 0) ?? 0
+        assert.deepEqual(events.filter(event => event.type === 'assistant/message')
+          .map(event => event.data.usage?.totalTokens ?? 0), [100, expectedRemainder], text)
+        const expected = remainder ? [remainder, committed] : [committed]
+        const amount = await assertBilling(meter, session.id, expected)
+        await recordTurnBilling(session, end, expected, amount)
+        await ctx.sessions.flush(session)
+        await running.dispose()
+      }
+    }
+
+    if (agyAgent) {
+      const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: agy })
+      const { agent } = running
+      const { session } = agent
+      await waitForRequests(agent, 32, () => submit(agent, 'Abort AGY after two requests.'))
+      await nextTick()
+      agent.cancel({ kind: 'user' })
+      await agent.whenIdle()
       const events = session.snapshotEvents()
-      assert.equal(events.findLast(event => event.type === 'turn/end')?.data.reason.kind, 'completed')
-      assert.equal(ctx.sessionProjections.snapshot(session, ['acpReportedCost']).values.acpReportedCost.liveRequests, undefined)
-      assert.deepEqual(events.filter(event => event.type === 'plugin:dsh-acp/request-usage').map(event => event.data.requestId),
-        ['codex:codex-parent:parent'])
-      const billed = await meter.getSessionBilling({ sessionId: session.id, displayCurrency: 'USD' })
-      assert.equal(billed.totalCalls, 1)
-      assert.ok(Math.abs(billed.cost - estimatedAmount) < 1e-10)
+      const end = events.findLast(event => event.type === 'turn/end')
+      assert.equal(end?.data.reason.kind, 'aborted')
+      const attempt = events.find(event => event.type === 'assistant/attempt')
+      assert.ok(attempt)
+      assert.equal(attemptUsage(attempt)?.totalTokens, 32)
+      assert.deepEqual(events.filter(event => event.type === 'plugin:dsh-acp/request-usage')
+        .map(({ data }) => [data.requestId, data.usage.totalTokens]), [
+        ['agy-headless:same-conversation:1', 11], ['agy-headless:same-conversation:3', 21],
+      ])
+      const expected = [[30, 2]]
+      const amount = await assertBilling(meter, session.id, expected)
+      await recordTurnBilling(session, end, expected, amount)
+      await ctx.sessions.flush(session)
       await running.dispose()
     }
+
+    if (agyAgent) {
+      const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: agy })
+      const { agent } = running
+      await waitForRequests(agent, 11, () => submit(agent, 'Withdraw AGY request usage.'))
+      const cleared = waitForProjection(agent, value => !value.liveRequests, () => {})
+      await writeFile(join(directory, 'withdraw-agy-usage'), '')
+      await cleared
+      await nextTick()
+      agent.cancel({ kind: 'user' })
+      await agent.whenIdle()
+      const events = agent.session.snapshotEvents()
+      assert.equal(events.findLast(event => event.type === 'turn/end')?.data.reason.kind, 'aborted')
+      const attempt = events.find(event => event.type === 'assistant/attempt')
+      assert.ok(attempt)
+      assert.equal(attemptUsage(attempt)?.totalTokens, 0)
+      assert.equal(events.some(event => event.type === 'plugin:dsh-acp/request-usage'), false)
+      await running.dispose()
+    }
+
+    const contextOnly = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: noUsage })
+    const beforeAbort = await waitForProjection(contextOnly.agent, value => value.cost?.amount === 0.045 && value.cost,
+      () => submit(contextOnly.agent, 'Abort with cumulative usage only.'))
+    assert.deepEqual(beforeAbort, { amount: 0.045, currency: 'USD' })
+    contextOnly.agent.cancel({ kind: 'user' })
+    await contextOnly.agent.whenIdle()
+    const contextEvents = contextOnly.agent.session.snapshotEvents()
+    const contextEnd = contextEvents.findLast(event => event.type === 'turn/end')
+    assert.equal(contextEnd?.data.reason.kind, 'aborted')
+    assert.equal(contextEvents.some(event => event.type === 'plugin:dsh-acp/request-usage'
+      || (event.type === 'assistant/message' && event.data.usage)
+      || (event.type === 'assistant/attempt' && attemptUsage(event))), false)
+    await assertBilling(meter, contextOnly.agent.session.id, [])
+    await contextOnly.dispose()
 
     await ctx.sessions.flush(handle.agent.session)
     await handle.dispose()
@@ -240,6 +423,12 @@ test('DSH cost details account for each reported ACP turn once', {
     assert.deepEqual(restoredReview.agent.session.snapshotEvents()
       .filter(event => event.type === 'plugin:dsh-acp/request-usage').map(event => event.data), requests)
     await restoredReview.dispose()
+    for (const { sessionId, expected, startSeq, endSeq, turnCost } of restoredBilling) {
+      const replayed = await ctx.agents.resume({ resumeSessionId: sessionId })
+      await assertBilling(restarted, sessionId, expected)
+      assert.deepEqual(await restarted.getTurnCost(sessionId, startSeq, endSeq, 'USD'), turnCost)
+      await replayed.dispose()
+    }
   } finally {
     try {
       if (ctx) await ctx.fiber.dispose()

@@ -1,6 +1,7 @@
 import type { SessionUpdate, Usage } from '@agentclientprotocol/sdk'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
+import type { BackendRequestUsage } from '../acp/backend.js'
 
 export const reportedCostSchema = z.object({ amount: z.number().nonnegative(), currency: z.string().min(1) })
 export type ReportedCost = z.infer<typeof reportedCostSchema>
@@ -38,7 +39,54 @@ export function turnUsage(usage: Usage | null | undefined): TokenUsage | undefin
     ...(usage.totalTokens === total ? { totalTokens: total } : {}),
     ...(count(usage.cachedReadTokens) ? { cacheReadTokens: reads } : {}),
     ...(count(usage.cachedWriteTokens) ? { cacheWriteTokens: writes } : {}),
-    ...(count(usage.thoughtTokens) ? { reasoningTokens: usage.thoughtTokens } : {}),
+    // DSH includes reasoning in the output count.
+    ...(count(usage.thoughtTokens) ? { reasoningTokens: Math.min(usage.thoughtTokens, usage.outputTokens) } : {}),
+  }
+}
+
+export function completedRequestUsage(observed: readonly BackendRequestUsage[]) {
+  const ids = new Set<string>()
+  const requests: Array<{ request: BackendRequestUsage; usage: TokenUsage }> = []
+  let total: TokenUsage | undefined
+  for (const request of observed) {
+    const usage = turnUsage(request.usage)
+    if (!request.requestId || ids.has(request.requestId) || usage?.totalTokens === undefined) return
+    ids.add(request.requestId)
+    total = combinePromptUsage(total, usage)
+    requests.push({ request, usage })
+  }
+  if (total?.totalTokens === undefined || !Number.isSafeInteger(total.totalTokens)) return
+  const { totalTokens } = total
+  const model = requests[0].request.responseModel
+  const responseModel = requests.every(({ request }) => request.responseModel === model) ? model : undefined
+  return { requests, total: { ...total, totalTokens }, responseModel }
+}
+
+export function subtractPromptUsage(current?: TokenUsage, committed?: TokenUsage): TokenUsage | undefined {
+  if (!current) return
+  const outputTokens = Math.max(0, current.outputTokens - (committed?.outputTokens ?? 0))
+  const reasoningDelta = (current.reasoningTokens ?? 0) - (committed?.reasoningTokens ?? 0)
+  const reasoningTokens = Math.min(outputTokens, Math.max(0, reasoningDelta))
+  if (!committed) return current.reasoningTokens === undefined ? current : { ...current, reasoningTokens }
+
+  const input = current.inputTokens - committed.inputTokens
+  const read = (current.cacheReadTokens ?? 0) - (committed.cacheReadTokens ?? 0)
+  const write = (current.cacheWriteTokens ?? 0) - (committed.cacheWriteTokens ?? 0)
+
+  // Settle input and output independently so corrections only affect their own group.
+  const inputBudget = Math.max(0, input + read + write)
+  const remainingTotal = inputBudget + outputTokens
+  if (remainingTotal === 0) return
+
+  const inputTokens = Math.min(Math.max(0, input), inputBudget)
+  const cacheReadTokens = Math.min(Math.max(0, read), inputBudget - inputTokens)
+  const cacheWriteTokens = Math.min(Math.max(0, write), inputBudget - inputTokens - cacheReadTokens)
+  return {
+    inputTokens, outputTokens,
+    ...(current.totalTokens !== undefined && { totalTokens: remainingTotal }),
+    ...(current.cacheReadTokens !== undefined && { cacheReadTokens }),
+    ...(current.cacheWriteTokens !== undefined && { cacheWriteTokens }),
+    ...(current.reasoningTokens !== undefined && { reasoningTokens }),
   }
 }
 
