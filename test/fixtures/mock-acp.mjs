@@ -146,10 +146,14 @@ async function reportToolActivity() {
     status: 'failed', rawOutput: { error: 'Fixture edit was rejected' },
   })
 
+  const args = { value: backend }
   update({
     sessionUpdate: 'tool_call', toolCallId: 'bridged-echo', kind: 'other', status: 'in_progress',
-    rawInput: { value: backend },
-    ...(backend === 'codex' ? { title: 'mcp.dsh.fixture_echo' } : { title: 'Echo fixture', name: 'mcp_dsh_fixture_echo' }),
+    ...(backend === 'codex' ? {
+      title: 'mcp.dsh.fixture_echo', rawInput: { server: 'dsh', tool: 'fixture_echo', arguments: args },
+    } : {
+      title: 'Echo fixture', name: 'mcp_dsh_fixture_echo', rawInput: args,
+    }),
   })
   const echo = mcpServers.some(server => server.name === 'dsh') ? await fixtureTool(backend) : backend
   update({ sessionUpdate: 'tool_call_update', toolCallId: 'bridged-echo', status: 'completed', rawOutput: echo })

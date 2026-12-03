@@ -424,6 +424,7 @@ test('stock DSH records live ACP tool activity without executing it', hostTestOp
 
   const cases = [
     { id: 'codex', backend: 'codex', bridge: true },
+    { id: 'codex-unbridged', backend: 'codex', bridge: false },
     { id: 'agy', backend: 'agy', bridge: true },
     { id: 'agy-unbridged', backend: 'agy', bridge: false },
   ]
@@ -531,7 +532,11 @@ test('stock DSH records live ACP tool activity without executing it', hostTestOp
       ])
       assert.equal(edit.inputDetails?.filePath, path)
       assert.deepEqual([editFailed.status, editFailed.output], ['failed', { error: 'Fixture edit was rejected' }])
-      if (!bridge) assert.deepEqual([echo.name, echo.status, echoDone.status], ['mcp_dsh_fixture_echo', 'in_progress', 'completed'])
+      if (!bridge) {
+        const expectedTool = backend === 'codex' ? 'mcp.dsh.fixture_echo' : 'mcp_dsh_fixture_echo'
+        assert.deepEqual([echo.name ?? echo.title, echo.status, echoDone.status], [expectedTool, 'in_progress', 'completed'])
+        assert.equal(activity[6].data.mirrored, backend === 'codex' ? false : undefined)
+      }
 
       await ctx.sessions.flush(session)
       const persisted = await ctx.sessionPersistence.open(session.id, 'read')

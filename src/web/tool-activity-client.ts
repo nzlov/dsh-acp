@@ -4,7 +4,7 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { childHistoryKeySchema } from '../acp/child-session.js'
-import { acpToolCompatibility, collectAcpToolActivities } from '../acp/tool-compat.js'
+import { acpToolCompatibility, collectAcpToolActivities, sameJson, wrappedMcpArguments } from '../acp/tool-compat.js'
 import { toolActivityRecord } from '../tools/tool-activity-record.js'
 import type { BackendToolActivity } from '../tools/tool-activity.js'
 
@@ -22,7 +22,8 @@ interface LiveActivity {
   turn: number
   first: EventStamp
   latest: EventStamp
-  mirrored: boolean
+  mirrored?: boolean
+  evidence?: Readonly<ReplayEvidence>
 }
 
 type TextBlock = { type: 'text'; text: string }
@@ -63,7 +64,8 @@ function recordedActivity(event: SessionEventLike) {
   const turn = data?.turn
   const activity = object(data?.activity)
   if (!id || typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn < 0 || !activity || !text(activity.id)) return
-  return { id, turn, activity: activity as Record<string, unknown> & BackendToolActivity, mirrored: data?.mirrored === true }
+  const mirrored = typeof data?.mirrored === 'boolean' ? data.mirrored : undefined
+  return { id, turn, activity: activity as Record<string, unknown> & BackendToolActivity, mirrored }
 }
 
 function replayUpdates(event: SessionEventLike): readonly unknown[] | undefined {
@@ -206,11 +208,15 @@ export const liveToolActivityDefinition: ConversationNodeDefinitionInput<LiveAct
       return record ? { id: record.id, role: 'start' } : null
     },
   },
-  start(_context, match) {
+  start(_context, match, reader) {
     const record = recordedActivity(match.event)
     if (!record) return undefined
     const first = stamp(match)
-    return { activity: record.activity, turn: record.turn, first, latest: first, mirrored: record.mirrored }
+    return {
+      activity: record.activity, turn: record.turn, first, latest: first,
+      mirrored: record.mirrored,
+      evidence: record.mirrored === undefined ? reader.previous<ReplayEvidence>(replayEvidenceKind)?.state : undefined,
+    }
   },
   update({ state }, match) {
     const record = recordedActivity(match.event)
@@ -219,17 +225,20 @@ export const liveToolActivityDefinition: ConversationNodeDefinitionInput<LiveAct
     return {
       turn: record.turn, first: state?.first ?? latest, latest,
       activity: { ...state?.activity, ...record.activity },
-      mirrored: record.mirrored || state?.mirrored === true,
+      mirrored: state?.mirrored === true ? true : record.mirrored ?? state?.mirrored,
+      evidence: record.mirrored === undefined ? state?.evidence : undefined,
     }
   },
   buildViewNode(context) {
     const state = context.state
     if (!state) return null
-    if (state.mirrored) {
+    const location = locationOf(context)
+    const evidence = state.mirrored === undefined ? evidenceForTurn(state.turn, state.evidence, location) : undefined
+    const mirrorSeq = evidence && reconcileReplay(evidence).mirroredAt.get(context.id)
+    if (state.mirrored || (mirrorSeq !== undefined && mirrorSeq <= state.latest.seq)) {
       const previous = context.current.get('chat')
       return previous ? { ...previous, visibility: 'hidden' } : null
     }
-    const location = locationOf(context)
     const root = projectActivity(
       state.activity, `dsh-acp:${context.id}`, state.turn,
       location.kind === 'step' ? location.step.step : 0, state.first, state.latest, closedAt(location),
@@ -245,15 +254,22 @@ interface NativeCall {
   seq: number
 }
 
-interface ReplayReply {
+interface ReplayRecord {
+  activity: BackendToolActivity
+  readyAt?: number
+}
+
+interface ReplayBatch {
   seq: number
   activities: BackendToolActivity[]
+  recordId?: string
 }
 
 interface ReplayEvidence {
   turn: number
   calls: readonly NativeCall[]
-  replies: readonly ReplayReply[]
+  replies: readonly ReplayBatch[]
+  records: ReadonlyMap<string, ReplayRecord | 'decided'>
 }
 
 function eventCoordinate(event: SessionEventLike, key: 'turn' | 'step'): number | undefined {
@@ -273,15 +289,85 @@ function readNativeCall(event: SessionEventLike): NativeCall | undefined {
   }
 }
 
-function readReplayReply(event: SessionEventLike): ReplayReply {
-  return { seq: event.seq, activities: collectAcpToolActivities(replayUpdates(event) ?? []) }
+function takeNativeCall(activity: BackendToolActivity, calls: NativeCall[]): boolean {
+  const index = acpToolCompatibility.findMcpToolCall(activity, 'dsh', calls)
+  if (index < 0) return false
+  calls.splice(index, 1)
+  return true
 }
 
 function updateReplayEvidence(state: ReplayEvidence, event: SessionEventLike): ReplayEvidence {
-  if (event.type === 'assistant/message') return { ...state, replies: [...state.replies, readReplayReply(event)] }
-  if (event.type !== 'tool/call') return state
-  const call = readNativeCall(event)
-  return call ? { ...state, calls: [...state.calls, call] } : state
+  if (event.type === 'tool/call') {
+    const call = readNativeCall(event)
+    return call ? { ...state, calls: [...state.calls, call] } : state
+  }
+  if (event.type === 'assistant/message') {
+    const activities = collectAcpToolActivities(replayUpdates(event) ?? [])
+    return { ...state, replies: [...state.replies, { activities, seq: event.seq }] }
+  }
+  const record = event.type === toolActivityRecord ? recordedActivity(event) : undefined
+  if (!record) return state
+  const previous = state.records.get(record.id)
+  if (previous === 'decided') return state
+  if (record.mirrored !== undefined) {
+    return { ...state, records: new Map(state.records).set(record.id, 'decided') }
+  }
+
+  // Use the settled identity. A later correction can change which native call it matches.
+  const { id, name, title, status, input } = { ...previous?.activity, ...record.activity }
+  const sameInput = previous !== undefined && sameJson(previous.activity.input, input)
+  if (sameInput && previous.activity.name === name && previous.activity.title === title
+    && previous.activity.status === status) return state
+  const activity = { id, name, title, status, input }
+  const finished = status === 'completed' || status === 'failed'
+  const readyAt = finished && wrappedMcpArguments(activity, 'dsh')
+    ? (sameInput ? previous.readyAt ?? event.seq : event.seq)
+    : undefined
+  return { ...state, records: new Map(state.records).set(record.id, { activity, readyAt }) }
+}
+
+interface ReplayMatches {
+  replies: ReadonlyMap<number, BackendToolActivity[]>
+  mirroredAt: ReadonlyMap<string, number>
+}
+
+const replayMatches = new WeakMap<Readonly<ReplayEvidence>, ReplayMatches>()
+
+function reconcileReplay(evidence: Readonly<ReplayEvidence>): ReplayMatches {
+  const cached = replayMatches.get(evidence)
+  if (cached) return cached
+
+  const batches = [...evidence.replies]
+  for (const [recordId, record] of evidence.records) {
+    if (record !== 'decided' && record.readyAt !== undefined) {
+      batches.push({ seq: record.readyAt, recordId, activities: [record.activity] })
+    }
+  }
+  batches.sort((first, second) => first.seq - second.seq)
+  const calls: NativeCall[] = []
+  const replies = new Map<number, BackendToolActivity[]>()
+  const mirroredAt = new Map<string, number>()
+  // Both replay formats draw from the same preceding native calls.
+  let next = 0
+  for (const batch of batches) {
+    while (next < evidence.calls.length && evidence.calls[next].seq < batch.seq) calls.push(evidence.calls[next++])
+    const unmatched = batch.activities.filter(activity => !takeNativeCall(activity, calls))
+    if (batch.recordId === undefined) replies.set(batch.seq, unmatched)
+    else if (unmatched.length === 0) mirroredAt.set(batch.recordId, batch.seq)
+  }
+  const matches = { replies, mirroredAt }
+  replayMatches.set(evidence, matches)
+  return matches
+}
+
+function evidenceForTurn(
+  turn: number, previous: Readonly<ReplayEvidence> | undefined, location: ConversationLocation,
+): Readonly<ReplayEvidence> | undefined {
+  if (previous?.turn === turn) return previous
+  // Prepending the initial activity can put its start before the first loaded evidence.
+  if ((location.kind === 'turn' || location.kind === 'step') && location.turn.turn === turn) {
+    return location.turn.data?.get<ReplayEvidence>(replayEvidenceKind)
+  }
 }
 
 function matchReplayEvidence(event: SessionEventLike) {
@@ -295,34 +381,19 @@ export const replayToolEvidenceDefinition: ConversationNodeDefinitionInput<Repla
     'turn/start': matchReplayEvidence,
     'tool/call': matchReplayEvidence,
     'assistant/message': event => replayUpdates(event) ? matchReplayEvidence(event) : null,
+    [toolActivityRecord]: event => recordedActivity(event) ? matchReplayEvidence(event) : null,
   },
   start(context, { event }) {
-    return updateReplayEvidence({ turn: Number(context.id), calls: [], replies: [] }, event)
+    return updateReplayEvidence({
+      turn: Number(context.id), calls: [], replies: [], records: new Map(),
+    }, event)
   },
   update: ({ state }, { event }) => updateReplayEvidence(state, event),
-}
-
-function unmatchedActivities(event: SessionEventLike, reader: ConversationContextReader): BackendToolActivity[] {
-  const evidence = reader.previous<ReplayEvidence>(replayEvidenceKind)?.state
-  const reply = evidence?.replies.find(reply => reply.seq === event.seq) ?? readReplayReply(event)
-  if (!evidence || evidence.turn !== eventCoordinate(event, 'turn') || !evidence.calls.length) return reply.activities
-
-  // The ACP reply can include calls dispatched in its earlier DSH steps.
-  // Consume each recorded native call at most once across this Turn.
-  const calls = [...evidence.calls]
-  const unmatched = (reply: ReplayReply) => reply.activities.filter(activity => {
-    const index = calls.findIndex(call =>
-      call.seq < reply.seq && acpToolCompatibility.matchesMcpToolCall(activity, 'dsh', call.name, call.args),
-    )
-    if (index < 0) return true
-    calls.splice(index, 1)
-    return false
-  })
-  for (const earlier of evidence.replies) {
-    if (earlier.seq >= reply.seq) break
-    unmatched(earlier)
-  }
-  return unmatched(reply)
+  buildLocationData({ state }, scope, previous) {
+    if (scope !== 'turn' || !state) return null
+    if (previous?.value === state) return previous
+    return { kind: 'turn', turn: state.turn, key: replayEvidenceKind, value: state }
+  },
 }
 
 function historicalToolTree(
@@ -331,7 +402,9 @@ function historicalToolTree(
   const event = stamp(match)
   const turn = eventCoordinate(match.event, 'turn') ?? 0
   const step = eventCoordinate(match.event, 'step') ?? 0
-  const subCalls = unmatchedActivities(match.event, reader)
+  const evidence = reader.previous<ReplayEvidence>(replayEvidenceKind)?.state
+  const unmatched = evidence?.turn === turn ? reconcileReplay(evidence).replies.get(event.seq) : undefined
+  const subCalls = (unmatched ?? collectAcpToolActivities(replayUpdates(match.event) ?? []))
     .map(activity => projectActivity(activity, `dsh-acp:${context.id}:${activity.id}`, turn, step, event, event, event))
   if (subCalls.length === 1) return subCalls[0]
   if (subCalls.length === 0) return null

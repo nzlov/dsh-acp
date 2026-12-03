@@ -74,6 +74,7 @@ declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
 
   interface TurnLocation extends LocationBoundary {
     readonly turn: number
+    readonly data: { get<Value>(key: string): Readonly<Value> | undefined }
   }
 
   interface StepLocation extends LocationBoundary {
@@ -143,12 +144,25 @@ declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
     previous<State>(kind: string): { readonly state: Readonly<State> } | undefined
   }
 
+  type ConversationLocationDataScope = 'turn' | 'step'
+
+  interface ConversationLocationData {
+    readonly kind: ConversationLocationDataScope
+    readonly turn: number
+    readonly step?: number
+    readonly key: string
+    readonly value: unknown
+  }
+
   export interface ConversationNodeDefinitionInput<State> {
     readonly kind: string
     readonly target?: string
     readonly match: Readonly<Record<string, (event: SessionEventLike) => { id: string; role: 'start' | 'update' } | null>>
     start(context: ConversationNodeContext<State>, match: ConversationStartMatch, reader: ConversationContextReader): State
     update(context: ConversationNodeContext<State> & { readonly state: State }, match: ConversationMatch): State
+    buildLocationData?(
+      context: ConversationNodeContext<State>, scope: ConversationLocationDataScope, previous: ConversationLocationData | null,
+    ): ConversationLocationData | null
     buildViewNode?(context: ConversationNodeContext<State>): ConversationViewNode | null
   }
 

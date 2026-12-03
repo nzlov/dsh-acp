@@ -21,9 +21,12 @@ export interface BackendToolActivity {
   locations?: { path: string; line?: number }[]
 }
 
+type NativeCall = { name: string; args: Record<string, unknown> }
+
 export interface BackendToolCompatibility {
   isMcpToolActivity(activity: BackendToolActivity, server: string): boolean
   matchesMcpToolCall(activity: BackendToolActivity, server: string, name: string, args: Record<string, unknown>): boolean
+  findMcpToolCall(activity: BackendToolActivity, server: string, calls: readonly NativeCall[]): number
 }
 
 export interface ToolActivityObserver {
@@ -31,8 +34,6 @@ export interface ToolActivityObserver {
   nativeCall(name: string, args: Record<string, unknown>): void
   finishPrompt(): void
 }
-
-type NativeCall = { name: string; args: Record<string, unknown> }
 
 export function trackToolActivity(
   compatibility: BackendToolCompatibility, bridge: string | undefined,
@@ -45,7 +46,7 @@ export function trackToolActivity(
 
   const match = (activity: BackendToolActivity) => {
     if (!bridge) return false
-    const index = nativeCalls.findIndex(({ name, args }) => compatibility.matchesMcpToolCall(activity, bridge, name, args))
+    const index = compatibility.findMcpToolCall(activity, bridge, nativeCalls)
     if (index < 0) return false
     nativeCalls.splice(index, 1)
     activities.delete(activity.id)

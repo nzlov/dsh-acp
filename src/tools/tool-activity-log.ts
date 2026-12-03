@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Session } from '@deepseek-ai/dsh-session'
+import { wrappedMcpArguments } from '../acp/tool-compat.js'
 import { resolvePluginRecordWriter } from '../dsh/plugin-records.js'
 import { toolActivityRecord, type DshToolActivityRecord } from './tool-activity-record.js'
 import { trackToolActivity, type BackendToolCompatibility } from './tool-activity.js'
@@ -25,9 +26,10 @@ export async function openToolActivityLog(
         const { logUri: _logUri, workspaceUris: _workspaceUris, ...reference } = block
         return reference
       })
+      const bridgeMirror = mirrored ?? (wrappedMcpArguments(activity, bridge ?? 'dsh') ? false : undefined)
       append(session, toolActivityRecord, {
         id: `${prefix}:${prompt}:${activity.id}`, turn, activity: { ...activity, ...(content && { content }) },
-        ...(mirrored && { mirrored }),
+        ...(bridgeMirror !== undefined && { mirrored: bridgeMirror }),
       })
     } catch (error) {
       if (!failed) ctx.logger.warn('dsh-acp: 无法记录 ACP 工具过程', error)

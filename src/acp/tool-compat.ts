@@ -184,7 +184,15 @@ function isMcpToolActivity(activity: BackendToolActivity, server: string): boole
   return mcpToolName(activity, server) !== undefined
 }
 
-function sameJson(left: unknown, right: unknown): boolean {
+export function wrappedMcpArguments(activity: BackendToolActivity, server: string): Record<string, unknown> | undefined {
+  const input = record(activity.input)
+  const name = mcpToolName(activity, server)
+  if (!input || !name || input.server !== server || input.tool !== name) return
+  if (!Object.hasOwn(input, 'server') || !Object.hasOwn(input, 'tool') || !Object.hasOwn(input, 'arguments')) return
+  return record(input.arguments)
+}
+
+export function sameJson(left: unknown, right: unknown): boolean {
   if (left === right) return true
   if (Array.isArray(left) || Array.isArray(right)) {
     return Array.isArray(left) && Array.isArray(right)
@@ -198,20 +206,36 @@ function sameJson(left: unknown, right: unknown): boolean {
     && keys.every(key => Object.hasOwn(second, key) && sameJson(first[key], second[key]))
 }
 
-function matchesMcpToolCall(
-  activity: BackendToolActivity, server: string, name: string, args: Record<string, unknown>,
-): boolean {
-  if (mcpToolName(activity, server) !== name) return false
+const findMcpToolCall: BackendToolCompatibility['findMcpToolCall'] = (activity, server, calls) => {
+  const name = mcpToolName(activity, server)
+  if (!name) return -1
+  if (activity.input === undefined) {
+    return calls.findIndex(call => call.name === name && Object.keys(call.args).length === 0)
+  }
   const input = record(activity.input)
-  if (!input) return activity.input === undefined && Object.keys(args).length === 0
-  if (sameJson(input, args)) return true
+  if (!input) return -1
+
+  // A tool can declare server, tool and arguments as its own parameters.
+  const exact = calls.findIndex(call => call.name === name && sameJson(input, call.args))
+  if (exact >= 0) return exact
+
+  const wrapped = wrappedMcpArguments(activity, server)
   // Some ACP agents attach a display summary before forwarding MCP arguments.
-  if (!Object.hasOwn(input, 'toolSummary') || Object.hasOwn(args, 'toolSummary')) return false
-  const { toolSummary: _summary, ...forwarded } = input
-  return sameJson(forwarded, args)
+  let forwarded: Record<string, unknown> | undefined
+  if (Object.hasOwn(input, 'toolSummary')) {
+    const { toolSummary: _summary, ...args } = input
+    forwarded = args
+  }
+  return calls.findIndex(call => call.name === name && (
+    (wrapped !== undefined && sameJson(wrapped, call.args))
+    || (forwarded !== undefined && !Object.hasOwn(call.args, 'toolSummary') && sameJson(forwarded, call.args))
+  ))
 }
 
 export const acpToolCompatibility: BackendToolCompatibility = {
   isMcpToolActivity,
-  matchesMcpToolCall,
+  matchesMcpToolCall(activity, server, name, args) {
+    return findMcpToolCall(activity, server, [{ name, args }]) >= 0
+  },
+  findMcpToolCall,
 }

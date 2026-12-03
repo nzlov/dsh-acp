@@ -97,6 +97,78 @@ test('hides the existing ACP card when late identity proves it mirrors a native 
   assert.equal(project(liveToolActivityDefinition, [mirror]), null)
 })
 
+test('reconciles old wrapped MCP activity records against preceding native calls once each', () => {
+  const args = { code: 'return await tools.read({ file_path: "notes.md" })', description: 'Read notes' }
+  const call = nativeCall(10, 'run_code', args)
+  const duplicate = (seq, id, overrides = {}) => record(seq, id, {
+    title: 'mcp.dsh.run_code', kind: 'execute', status: 'completed',
+    input: { server: 'dsh', tool: 'run_code', arguments: args, ...overrides },
+  })
+  const first = duplicate(12, 'first')
+  const patch = duplicate(13, 'first')
+  const secondCall = nativeCall(14, 'run_code', args)
+  const second = duplicate(15, 'second')
+  const extra = duplicate(16, 'extra')
+  const evidence = withEvidence(call, first, patch, secondCall, second, extra)
+
+  const withoutNativeEvidence = project(liveToolActivityDefinition, [first])
+  assert.equal(withoutNativeEvidence.visibility, 'visible')
+  const current = new Map([['chat', withoutNativeEvidence]])
+  assert.equal(project(liveToolActivityDefinition, [first, patch], open, evidence, current).visibility, 'hidden')
+  assert.equal(project(liveToolActivityDefinition, [second], open, evidence), null)
+  assert.equal(project(liveToolActivityDefinition, [extra], open, evidence).visibility, 'visible')
+
+  const otherArgs = duplicate(12, 'other-args', { arguments: { ...args, code: 'return 0' } })
+  const otherTurn = nativeCall(10, 'run_code', args)
+  otherTurn.data.turn = 1
+  const futureCall = nativeCall(18, 'run_code', args)
+  const checked = duplicate(12, 'checked')
+  checked.data.mirrored = false
+  assert.equal(project(liveToolActivityDefinition, [otherArgs], open, withEvidence(call, otherArgs)).visibility, 'visible')
+  assert.equal(project(liveToolActivityDefinition, [first], open, withEvidence(otherTurn)).visibility, 'visible')
+  assert.equal(project(liveToolActivityDefinition, [first], open, withEvidence(first, futureCall)).visibility, 'visible')
+  assert.equal(project(liveToolActivityDefinition, [checked], open, withEvidence(call)).visibility, 'visible')
+})
+
+test('refolds a visible old activity when later patches identify its bridged call', () => {
+  const args = { code: 'return 1', description: 'Return a number' }
+  const start = record(10, 'old-bridge', { title: 'Running tool', status: 'in_progress' })
+  const call = nativeCall(11, 'run_code', args)
+  const identity = record(12, 'old-bridge', { title: 'mcp.dsh.run_code' })
+  const done = record(13, 'old-bridge', {
+    input: { server: 'dsh', tool: 'run_code', arguments: args }, status: 'completed',
+  })
+  const visible = project(liveToolActivityDefinition, [start, identity], open, withEvidence(call, identity))
+  assert.equal(visible.visibility, 'visible')
+  const current = new Map([['chat', visible]])
+  const evidence = withEvidence(call, identity, done)
+  assert.equal(project(liveToolActivityDefinition, [start, identity, done], open, evidence, current).visibility, 'hidden')
+  assert.equal(project(liveToolActivityDefinition, [identity, done], open, evidence), null)
+
+  const location = { ...open, turn: { ...turn, data: { get: key => evidence.previous(key)?.state } } }
+  assert.equal(project(liveToolActivityDefinition, [start, identity, done], location, undefined, current).visibility, 'hidden')
+})
+
+test('matches settled legacy arguments and releases the native call when the record is corrected', () => {
+  const args = { code: 'return 1' }
+  const input = { server: 'dsh', tool: 'run_code', arguments: args }
+  const start = record(10, 'bridge', { title: 'mcp.dsh.run_code', input, status: 'in_progress' })
+  const call = nativeCall(11, 'run_code', args)
+  const done = record(12, 'bridge', { status: 'completed' })
+  assert.equal(project(liveToolActivityDefinition, [start, done], open, withEvidence(start, call, done)), null)
+
+  const correction = record(13, 'bridge', { input: { ...input, arguments: { code: 'return 2' } } })
+  const keep = record(13, 'bridge', {})
+  keep.data.mirrored = false
+  const renamed = record(13, 'bridge', { title: 'Another tool' })
+  const next = record(14, 'next', { title: start.data.activity.title, input, status: 'completed' })
+  for (const patch of [correction, keep, renamed]) {
+    const evidence = withEvidence(start, call, done, patch, next)
+    assert.equal(project(liveToolActivityDefinition, [start, done, patch], open, evidence).visibility, 'visible')
+    assert.equal(project(liveToolActivityDefinition, [next], open, evidence), null)
+  }
+})
+
 test('shows backend-owned session references inside the existing delegation card', () => {
   const start = record(10, 'delegation', { name: 'invoke_subagent', status: 'in_progress' })
   const done = record(11, 'delegation', {

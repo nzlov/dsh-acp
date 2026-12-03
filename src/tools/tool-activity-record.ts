@@ -6,5 +6,6 @@ export interface DshToolActivityRecord {
   id: string
   turn: number
   activity: BackendToolActivity
-  mirrored?: true
+  /** False retains a wrapped MCP activity emitted by the current observer. */
+  mirrored?: boolean
 }
