@@ -1,7 +1,0 @@
-url: https://github.com/nzlov/dsh-acp
-name: nzlov/dsh-acp
-category: model
-description:
-  en: Adds Codex, Antigravity, and other ACP agents as model providers for native DeepSeek Harness sessions.
-  zh: 将 Codex、Antigravity 和其他 ACP 智能体接入 DeepSeek Harness 原生会话的模型选择器。
-icon: https://raw.githubusercontent.com/nzlov/dsh-acp/main/assets/icon-180.png
