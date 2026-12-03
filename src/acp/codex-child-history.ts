@@ -1,7 +1,7 @@
-import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { z } from 'zod'
 import type { BackendChildHistoryEntry, BackendChildSessionData } from './child-session.js'
+import { spawnCommand } from './command-launch.js'
 
 const identity = z.string().min(1).max(512)
 const maxHistoryBytes = 32 * 1024 * 1024
@@ -56,7 +56,7 @@ class AppServerError extends Error {
 }
 
 function startHistoryReader(options: CodexChildHistoryOptions, signal: AbortSignal) {
-  const child = spawn(options.command, [
+  const child = spawnCommand(options.command, [
     ...options.args, 'app-server', '--stdio',
     '-c', 'analytics.enabled=false', '-c', 'check_for_update_on_startup=false',
     '-c', 'mcp_servers={}', '-c', 'features.apps=false', '-c', 'features.plugins=false',

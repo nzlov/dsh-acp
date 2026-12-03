@@ -19,7 +19,7 @@ async function fixture(t, { mismatch = false, routeAllowsSkip = true, cancelled 
   await writeFile(command, '#!' + process.execPath + '\nvoid (' + peer.toString() + ')()', { mode: 0o700 })
   const backend = new StdioBackend({
     id: 'agy', command, args: routeAllowsSkip ? ['acp', '--dangerously-skip-permissions'] : ['acp'],
-    tools: false, contextWindows: {},
+    contextWindows: {},
     env: { AGY_TEST_TRACE: tracePath, AGY_TEST_MISMATCH: String(mismatch), AGY_TEST_CANCELLED: String(cancelled) },
   }, 3_000, 'acp-agy')
   const session = await backend.open({ cwd, collectRequestUsage: true }, t.signal)

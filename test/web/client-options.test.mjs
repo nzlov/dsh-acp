@@ -5,7 +5,7 @@ import vm from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { quotaSelectionChanged } from '../../lib/dsh/options-remote.js'
 
-async function loadClientModule(react = {}) {
+async function loadClientModule(reactOverrides = {}) {
   const source = await readFile(new URL('../../lib/client.js', import.meta.url), 'utf8')
   let loaded
   const fakeRequire = id => {
@@ -16,7 +16,7 @@ async function loadClientModule(react = {}) {
         useId: () => 'id',
         useRef: init => ({ current: init }),
         useState: init => [typeof init === 'function' ? init() : init, () => {}],
-        ...react,
+        ...reactOverrides,
       }
     }
     if (id === 'react/jsx-runtime') {
@@ -64,13 +64,11 @@ async function loadClientModule(react = {}) {
   return loaded
 }
 
-test('client formats AGY cropped mode and Codex collaboration_mode in Chinese and English', async () => {
-  const client = await loadClientModule()
+async function registerClient(client, remote = {}) {
   let dictionaries
-  const registeredSlots = []
-  let renderCost
+  const slots = new Map()
   const ctx = {
-    remote: { async $mount() { return () => {} } },
+    remote: { async $mount() { return () => {} }, ...remote },
     locale: {
       register(_name, dicts) {
         dictionaries = dicts
@@ -83,8 +81,7 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
         return () => {}
       },
       register(entry, component) {
-        registeredSlots.push(entry)
-        if (entry.id === 'dsh-acp-reported-cost') renderCost = component
+        slots.set(entry.id, { entry, component })
         return () => {}
       },
     },
@@ -94,6 +91,13 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
     },
   }
   await client.apply(ctx)
+  return { slots, dictionaries }
+}
+
+test('client formats AGY cropped mode and Codex collaboration_mode in Chinese and English', async () => {
+  const client = await loadClientModule()
+  const { dictionaries, slots } = await registerClient(client)
+  const renderCost = slots.get('dsh-acp-reported-cost').component
   const zh = key => dictionaries.zh[key]
   const en = key => dictionaries.en[key]
 
@@ -131,7 +135,7 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
   assert.equal(client.currentOptionName({ ...codexMode, currentValue: 'plan' }, zh), '计划')
 
   // Quota slot is registered to the left of the ACP options slot in conversation.input.right.
-  const rightSlots = registeredSlots.filter(entry => entry.name === 'conversation.input.right')
+  const rightSlots = [...slots.values()].map(({ entry }) => entry).filter(entry => entry.name === 'conversation.input.right')
   const quotaEntry = rightSlots.find(entry => entry.id === 'dsh-acp-quota')
   const optionsEntry = rightSlots.find(entry => entry.id === 'dsh-acp')
   assert.ok(quotaEntry, 'expected dsh-acp-quota slot entry')
@@ -691,4 +695,70 @@ test('same-provider selection settlement rechecks immediately and unsupported qu
   assert.equal(requests.length, 4)
   await answer(requests.at(-1), quotaView(agy.provider, 83, timestamp + 1))
   assert.equal(quotaTrigger(slot)['aria-label'], 'Gemini quota · 5h 83%')
+})
+
+test('OptionsSlot calls list only for ACP selections and remounts on model switches', async () => {
+  let effects = []
+  const client = await loadClientModule({ useEffect(effect) { effects.push(effect) } })
+  const calls = []
+  const { slots } = await registerClient(client, {
+    acpOptions: {
+      async list(agentId, signal) {
+        calls.push({ agentId, signal })
+        return { ok: true, value: null }
+      },
+    },
+  })
+  const { entry, component: OptionsSlot } = slots.get('dsh-acp')
+  const sessionId = 'session-1'
+  const context = {
+    ...entry.inject(sessionId),
+    sessionId,
+    useAccess: () => true,
+    t: key => key,
+  }
+  const render = projection => OptionsSlot({ ...context, useProjection: () => projection })
+  const acp = (provider, model) => ({ next: { provider, model } })
+  const native = acp('deepseek', 'deepseek-chat')
+  let mountedKey
+  let dispose = () => {}
+
+  function select(projection) {
+    const child = render(projection)
+    if (child?.key === mountedKey) return
+    dispose()
+    mountedKey = child?.key
+    dispose = () => {}
+    if (!child) return
+    effects = []
+    child.type(child.props)
+    const cleanups = effects.map(effect => effect())
+    dispose = () => cleanups.forEach(cleanup => cleanup?.())
+  }
+
+  assert.equal(render(undefined), null)
+  assert.equal(render({ next: null }), null)
+  assert.equal(render(native), null)
+  select(undefined)
+  select(native)
+  assert.equal(calls.length, 0)
+
+  select(acp('acp-codex', 'codex-default'))
+  select(acp('acp-codex', 'codex-default'))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].agentId, sessionId)
+  assert.equal(calls[0].signal.aborted, false)
+
+  select(acp('acp-codex', 'another-model'))
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].signal.aborted, true)
+  select(native)
+  select({ next: null })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].signal.aborted, true)
+
+  select(acp('acp-agy', 'gemini'))
+  assert.equal(calls.length, 3)
+  dispose()
+  assert.equal(calls[2].signal.aborted, true)
 })

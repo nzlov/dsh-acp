@@ -16,7 +16,7 @@ dsh-acp 将 ACP 智能体接入 DSH 原生会话。集成以 DSH、ACP 和目标
 - `src/dsh/` 对接 DSH 原生命令与远程服务。
 - `src/web/` 提供 Web 界面。
 
-测试按职责放入 `test/acp/`、`test/session/`、`test/web/`、`test/usage/` 和 `test/integration/`，测试夹具放入 `test/fixtures/`。
+测试按职责放入 `test/acp/`、`test/dsh/`、`test/session/`、`test/web/`、`test/usage/` 和 `test/integration/`，测试夹具放入 `test/fixtures/`。
 
 `npm run check` 构建并运行测试。设置 `DSH_ACP_TEST_HOST` 为已安装 DSH 的 `package.json` 路径可启用宿主联调。费用联调还读取 `DSH_ACP_TEST_COST_METER` 指向的费用插件 `package.json`。
 

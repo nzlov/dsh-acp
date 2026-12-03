@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import test from 'node:test'
+import { useDshHost } from '../fixtures/dsh-host.mjs'
+
+const hostLocation = process.env.DSH_ACP_TEST_HOST
+const fixture = new URL('../fixtures/mock-acp.mjs', import.meta.url)
+const options = {
+  skip: !hostLocation && 'Set DSH_ACP_TEST_HOST to the installed DSH package.json',
+  timeout: 20_000,
+}
+
+async function boot(t, { emptyPath = false, beforeStart } = {}) {
+  const stock = useDshHost(hostLocation)
+  const { Context } = await stock('cordis')
+  const ACP = await import('../../lib/index.js')
+  const ctx = new Context()
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-settings-'))
+  const previousPath = process.env.PATH
+  process.env.PATH = emptyPath ? '' : directory
+  t.after(async () => {
+    try {
+      await ctx.fiber.dispose()
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH
+      else process.env.PATH = previousPath
+      await rm(directory, { force: true, recursive: true })
+    }
+  })
+  await beforeStart?.(directory)
+  for (const [name, config] of [
+    ['dsh-storage'],
+    ['dsh-storage-json', { root: join(directory, 'storage') }],
+    ['dsh-storage-domain', { backend: 'json' }],
+    ['dsh-typert-registry'],
+    ['dsh-session'],
+    ['dsh-session-projection'],
+    ['dsh-system-prompt'],
+    ['dsh-llm'],
+    ['dsh-tools'],
+    ['dsh-agent'],
+    ['dsh-agent-loop'],
+    ['dsh-credentials-local', { path: join(directory, 'credentials.yml'), watch: false }],
+    ['dsh-host-webserver', { host: '127.0.0.1', port: 0 }],
+    ['dsh-client-connection'],
+    ['dsh-api-remote-access'],
+    ['dsh-api-gateway'],
+  ]) {
+    const plugin = await stock(name)
+    await ctx.plugin(plugin.default ?? plugin, config ?? {}).await()
+  }
+  ctx.provide('sessionController', {})
+  ctx.webServer.register({
+    kind: 'exact', path: '/',
+    handler(req, res) {
+      if (ctx.connection.authorizeIndex(req, res)) res.end('ACP settings fixture')
+    },
+  })
+  const installAcp = () => ctx.plugin(ACP, { agents: [] }).await()
+  const acp = await installAcp()
+  const origin = ctx.webServer.getOrigin()
+  const auth = await fetch(ctx.connection.authenticatedUrl(origin), { redirect: 'manual' })
+  assert.equal(auth.status, 303)
+  const cookie = auth.headers.get('set-cookie').split(';', 1)[0]
+
+  async function remote(method, args = {}) {
+    const rpcId = randomUUID()
+    const response = await fetch(new URL('/api/' + method, origin), {
+      method: 'POST', headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ type: 'client-request', method, rpcId, payload: { args } }),
+    })
+    const body = await response.text()
+    assert.equal(response.status, 200, method + ': ' + body)
+    const envelope = JSON.parse(body)
+    assert.equal(envelope.rpcId, rpcId)
+    assert.equal(envelope.result.ok, true, method + ': ' + JSON.stringify(envelope.result))
+    return envelope.result.value
+  }
+
+  const providers = () => ctx.llm.listProviders().map(provider => provider.id)
+  return { acp, ctx, directory, installAcp, remote, providers }
+}
+
+async function installFakeAcp(directory) {
+  const binary = join(directory, 'claude-agent-acp')
+  const script = `#!${process.execPath}
+process.argv.splice(2, 0, process.argv[2] ?? 'discovered', ${JSON.stringify(directory)})
+void import(${JSON.stringify(fixture.href)})
+`
+  await writeFile(binary, script, { mode: 0o700 })
+  return binary
+}
+
+function builtin(view, id = 'claude') {
+  const item = view.items.find(candidate => candidate.id === id)
+  assert.equal(item?.source, 'builtin')
+  return item
+}
+
+test('zero ACP routes keep the settings, options, and quota HTTP endpoints available', options, async t => {
+  const { ctx, directory, remote, providers } = await boot(t, { emptyPath: true })
+  assert.deepEqual(providers(), [])
+  const view = await remote('acpSettings/list')
+  assert.equal(view.autoDiscoveryActive, true)
+  assert.ok(view.items.length > 0)
+  assert.ok(view.items.every(item => item.source === 'builtin' && !item.detected && !item.enabled))
+
+  const { agent } = await ctx.agents.create({ meta: { cwd: directory } })
+  for (const provider of ['acp-removed', 'acp-claude']) {
+    agent.model.select({ provider, model: 'old-model' })
+    assert.equal(agent.model.current().provider, provider)
+    assert.equal(await remote('acpOptions/list', { agentId: agent.id }), null)
+    assert.equal(await remote('acpQuota/get', { agentId: agent.id, refresh: true }), null)
+  }
+})
+
+const executableOptions = { ...options, skip: options.skip || process.platform === 'win32' && 'POSIX executable fixture' }
+
+test('an empty agents list registers a detected client before startup completes', executableOptions, async t => {
+  const { ctx, directory, remote, providers } = await boot(t, { beforeStart: installFakeAcp })
+  assert.deepEqual(providers(), ['acp-claude'])
+  const view = await remote('acpSettings/list')
+  assert.equal(view.autoDiscoveryActive, true)
+  const item = builtin(view)
+  assert.equal(item.detected, true)
+  assert.equal(item.enabled, true)
+  assert.equal(item.resolvedPath, join(directory, 'claude-agent-acp'))
+  assert.deepEqual((await ctx.llm.listModels('acp-claude')).map(model => model.id), ['discovered-model'])
+})
+
+test('ACP settings rescan and mutations replace live routes across zero providers', executableOptions, async t => {
+  const { acp, ctx, directory, installAcp, remote, providers } = await boot(t)
+  assert.deepEqual(providers(), [])
+  assert.equal(builtin(await remote('acpSettings/list')).detected, false)
+  const binary = await installFakeAcp(directory)
+  assert.equal(builtin(await remote('acpSettings/rescan')).enabled, true)
+  assert.deepEqual(providers(), ['acp-claude'])
+
+  const { agent } = await ctx.agents.create({ meta: { cwd: directory } })
+  const agentId = agent.id
+  agent.model.select({ provider: 'acp-claude', model: 'discovered-model' })
+  assert.ok(await remote('acpOptions/list', { agentId }))
+
+  const entry = { source: 'builtin', id: 'claude' }
+  const disabled = builtin(await remote('acpSettings/save', { input: { ...entry, enabled: false } }))
+  assert.equal(disabled.enabled, false)
+  assert.equal(disabled.hasOverride, true)
+  assert.deepEqual(providers(), [])
+  assert.equal(await remote('acpOptions/list', { agentId }), null)
+  assert.equal(await remote('acpQuota/get', { agentId, refresh: false }), null)
+  assert.equal(builtin(await remote('acpSettings/rescan')).enabled, false)
+  assert.deepEqual(providers(), [])
+
+  const enabled = builtin(await remote('acpSettings/save', { input: { ...entry, enabled: true, args: ['tuned'] } }))
+  assert.equal(enabled.enabled, true)
+  assert.deepEqual(enabled.args, ['tuned'])
+  assert.deepEqual(providers(), ['acp-claude'])
+  assert.deepEqual((await ctx.llm.listModels('acp-claude')).map(model => model.id), ['tuned-model'])
+  agent.model.select({ provider: 'acp-claude', model: 'tuned-model' })
+  assert.equal((await remote('acpOptions/list', { agentId })).model, 'tuned-model')
+
+  const restored = builtin(await remote('acpSettings/remove', { id: 'claude' }))
+  assert.equal(restored.hasOverride, false)
+  assert.deepEqual(restored.args, [])
+  assert.deepEqual((await ctx.llm.listModels('acp-claude')).map(model => model.id), ['discovered-model'])
+
+  const custom = {
+    source: 'custom', id: 'local', enabled: true, command: process.execPath,
+    args: [fileURLToPath(fixture), 'custom', directory],
+  }
+  const added = await remote('acpSettings/save', { input: custom })
+  assert.equal(added.items.find(item => item.id === 'local')?.source, 'custom')
+  assert.deepEqual(providers(), ['acp-claude', 'acp-local'])
+  assert.deepEqual((await ctx.llm.listModels('acp-local')).map(model => model.id), ['custom-model'])
+
+  await rm(binary)
+  const [scanned, removed] = await Promise.all([
+    remote('acpSettings/rescan'),
+    remote('acpSettings/remove', { id: 'local' }),
+  ])
+  assert.equal(builtin(scanned).detected, false)
+  assert.ok(removed.items.every(item => item.id !== 'local'))
+  const final = await remote('acpSettings/list')
+  assert.equal(builtin(final).detected, false)
+  assert.ok(final.items.every(item => item.id !== 'local'))
+  assert.deepEqual(providers(), [])
+
+  const { LlmAdapter } = await useDshHost(hostLocation)('dsh-llm')
+  const occupied = ctx.llm.registerAdapter(['acp-local'], new LlmAdapter())
+  try {
+    await assert.rejects(remote('acpSettings/save', { input: custom }), /acpSettings\/save/)
+    assert.ok((await remote('acpSettings/list')).items.every(item => item.id !== 'local'))
+    agent.model.select({ provider: 'acp-local', model: 'custom-model' })
+    assert.equal(await remote('acpOptions/list', { agentId }), null)
+  } finally {
+    occupied()
+  }
+  assert.deepEqual(providers(), [])
+
+  await remote('acpSettings/save', { input: custom })
+  assert.deepEqual(providers(), ['acp-local'])
+  await acp.dispose()
+  assert.deepEqual(providers(), [])
+  await installAcp()
+  assert.deepEqual(providers(), ['acp-local'])
+  assert.deepEqual((await remote('acpSettings/list')).items.find(item => item.id === 'local')?.args, custom.args)
+})

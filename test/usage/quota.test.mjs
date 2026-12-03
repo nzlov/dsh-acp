@@ -124,7 +124,7 @@ test('AgyQuotaCache coalesces concurrent fetches, respects TTL, refresh, and in-
     return makeView(100 - current * 10)
   }, 60_000, () => clock)
 
-  const config = { id: 'agy', command: 'agy', args: ['acp'], env: {}, tools: true, contextWindows: {} }
+  const config = { id: 'agy', command: 'agy', args: ['acp'], env: {}, contextWindows: {} }
   const p1 = cache.get('acp-agy', config)
   const p2 = cache.get('acp-agy', config)
   releaseFirst()
@@ -177,7 +177,6 @@ test('readAgyQuota runs the configured agy executable with --print /usage --outp
       command: fakeAgy,
       args: ['acp', '--dangerously-skip-permissions'],
       env: {},
-      tools: true,
       contextWindows: {},
     }, 'acp-agy', 10_000)
     assert.equal(view.groups.length, 2)
@@ -218,7 +217,7 @@ test('acpQuota/get accepts a named optional provider and forwards it before the 
 
 test('AcpQuotaController binds reads and quota results to the authoritative session selection or host default', async () => {
   const ctx = new Context()
-  const agyConfig = { id: 'agy', command: '/usr/local/bin/agy', args: ['acp'], env: {}, tools: true, contextWindows: {} }
+  const agyConfig = { id: 'agy', command: '/usr/local/bin/agy', args: ['acp'], env: {}, contextWindows: {} }
   const otherView = { provider: 'acp-other', fetchedAt: 1_764_640_000_000, groups: [] }
   let agyReads = 0
   const otherReads = []

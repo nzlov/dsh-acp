@@ -52,7 +52,7 @@ test('AGY child history and charges are durable, separate from the parent, and s
     await install('dsh-tool-executor-native')
     if (withAdapter) {
       await ctx.plugin(ACP, { agents: [{ id: 'agy', command: binary, args: ['acp', '--dangerously-skip-permissions'],
-        env: { HOME: directory }, cwd: directory, tools: false }] }).await()
+        env: { HOME: directory }, cwd: directory }] }).await()
     }
   }
 
@@ -82,7 +82,7 @@ test('AGY child history and charges are durable, separate from the parent, and s
   const { StdioBackend } = await import('../../lib/acp/stdio.js')
   const backend = new StdioBackend({
     id: 'agy', command: binary, args: ['acp', '--dangerously-skip-permissions'], env: { HOME: directory },
-    cwd: directory, tools: false, contextWindows: {},
+    cwd: directory, contextWindows: {},
   }, 3_000, route.provider)
   // Typert is optional in this harness, so mount the production store and query the service directly.
   let service
@@ -173,7 +173,7 @@ async function verifyCodexChild(t, traceOnly) {
     async apply(scope) { store = await openChildSessionStore(scope) },
   }).await()
   const backend = new StdioBackend({
-    id: 'codex', command: binary, args: [], cwd: directory, tools: false, contextWindows: {},
+    id: 'codex', command: binary, args: [], cwd: directory, contextWindows: {},
     env: { CODEX_PATH: undefined, CODEX_ROLLOUT_TRACE_ROOT: undefined, ACP_TEST_TRACE_ONLY: traceOnly ? '1' : undefined },
   }, 3_000, 'acp-codex')
   const session = await backend.open({ cwd: directory, collectRequestUsage: true }, t.signal)

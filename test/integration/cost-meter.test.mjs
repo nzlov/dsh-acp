@@ -50,7 +50,7 @@ test('DSH cost details account for each reported ACP turn once', {
     let nativeTool
     const agyAgent = process.platform === 'win32' ? undefined : {
       id: 'agy-headless', command: join(directory, 'agy'), args: ['acp', '--dangerously-skip-permissions'],
-      cwd: directory, tools: false,
+      cwd: directory,
       env: { AGY_TEST_TRACE: join(directory, 'agy-trace') },
     }
     if (agyAgent) {
@@ -81,23 +81,10 @@ test('DSH cost details account for each reported ACP turn once', {
       await install('dsh-tool-executor-native')
       await install('dsh-agent')
       await install('dsh-agent-loop')
-      ctx.tools.register(defineTool({
-        name: 'fixture_wait_billing',
-        description: 'Hold a native tool while ACP reports model usage.',
-        parameters: {},
-        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-        async execute() {
-          const gate = nativeTool
-          assert.ok(gate)
-          gate.started.resolve()
-          await gate.release.promise
-          return 'Done.'
-        },
-      }))
       await ctx.plugin(costMeter).await()
       const agents = ['codex', 'codex-alias', 'late-usage'].map(id => ({
         id, command: process.execPath, args: [fixture, id === 'codex-alias' ? 'codex' : id, directory, 'billing'],
-        cwd: directory, tools: false,
+        cwd: directory,
       }))
       await ctx.plugin(ACP, { agents: [...agents, ...[liveAgent, agyAgent].filter(Boolean)] }).await()
       return ctx.get('costMeter')
@@ -260,6 +247,19 @@ test('DSH cost details account for each reported ACP turn once', {
     const firstRequest = [93, 17]
     const secondRequest = [120, 40]
     if (liveAgent) {
+      const unregisterNativeTool = ctx.tools.register(defineTool({
+        name: 'fixture_wait_billing',
+        description: 'Hold a native tool while ACP reports model usage.',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        async execute() {
+          const gate = nativeTool
+          assert.ok(gate)
+          gate.started.resolve()
+          await gate.release.promise
+          return 'Done.'
+        },
+      }))
       for (const [text, abortAt] of [
         ['Use the native tool.', undefined],
         ['Abort Codex while the native tool waits.', 'tool'],
@@ -350,6 +350,7 @@ test('DSH cost details account for each reported ACP turn once', {
         await ctx.sessions.flush(session)
         await running.dispose()
       }
+      unregisterNativeTool()
     }
 
     if (agyAgent) {

@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { BackendToolActivity } from '../tools/tool-activity.js'
 import type { BackendRequestUsage } from './backend.js'
@@ -10,8 +8,8 @@ import type { BackendChildHistoryEntry, BackendChildRequestUsage, BackendChildSe
 import {
   codexChildThreadId, codexItemEntry, codexTurnEntry, readCodexChildHistory,
 } from './codex-child-history.js'
+import { execFileCommand } from './command-launch.js'
 
-const run = promisify(execFile)
 const reduceTimeout = 2_000
 const liveReadInterval = 1_000
 const maxTraceBytes = 32 * 1024 * 1024
@@ -510,7 +508,7 @@ class TraceCollector implements CodexRequestUsageCollector {
 
     const output = join(this.root, `state-${++this.nextOutput}.json`)
     try {
-      await run(this.reducer.command, [...this.reducer.args, 'debug', 'trace-reduce', bundle, '-o', output], {
+      await execFileCommand(this.reducer.command, [...this.reducer.args, 'debug', 'trace-reduce', bundle, '-o', output], {
         cwd: this.cwd, env: this.env, signal, timeout: reduceTimeout, maxBuffer: 128 * 1024, windowsHide: true,
       })
       if ((await stat(output)).size > maxTraceBytes) throw new Error('Codex trace state is too large')

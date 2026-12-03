@@ -1,9 +1,6 @@
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import type { AgentConfig } from '../config.js'
+import { execFileCommand } from './command-launch.js'
 import { acpProcessEnv } from './process-env.js'
-
-const run = promisify(execFile)
 
 /** Read the model catalog shipped with the executable used by Codex ACP. */
 export async function readCodexContextWindows(
@@ -12,7 +9,7 @@ export async function readCodexContextWindows(
   signal?.throwIfAborted()
   const env = acpProcessEnv(config.env)
   try {
-    const { stdout } = await run(env.CODEX_PATH ?? 'codex', ['debug', 'models', '--bundled'], {
+    const { stdout } = await execFileCommand(env.CODEX_PATH ?? 'codex', ['debug', 'models', '--bundled'], {
       cwd: config.cwd,
       env,
       signal,

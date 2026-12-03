@@ -7,7 +7,7 @@ function createBackend(continuation, permissionOptions) {
     id: 'fixture',
     command: process.execPath,
     args: ['--input-type=module', '--eval', `await (${serve.toString()})('${continuation}')`],
-    env: {}, tools: false, contextWindows: {}, permissionOptions,
+    env: {}, contextWindows: {}, permissionOptions,
   }, 5_000, 'acp-fixture')
 }
 

@@ -1,11 +1,15 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { AdapterRegistrationHandle } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { BackendQuota } from './acp/backend.js'
 import { Config } from './config.js'
+import { openAcpAgentConfigStore } from './dsh/agent-config-store.js'
 import { installAcpCommands } from './dsh/commands.js'
 import { AcpOptionsController } from './dsh/options-controller.js'
 import { optionRemote } from './dsh/options-remote.js'
 import { AcpQuotaController } from './dsh/quota-controller.js'
+import { AcpSettingsController } from './dsh/settings-controller.js'
+import { acpSettingsRemoteDescriptor } from './dsh/settings-remote.js'
 import { AcpChildSessionController } from './dsh/child-session-controller.js'
 import { childSessionRemote } from './dsh/child-session-remote.js'
 import { installSubagentStop } from './dsh/subagent-stop.js'
@@ -21,10 +25,19 @@ export { Config }
 export const name = 'dsh-acp'
 export const inject = ['llm', 'agents', 'sessions']
 
-export function apply(ctx: Context, config: Config): void {
-  const adapter = new AcpAdapter(ctx, config)
-  if (adapter.routes.size === 0) return
-  ctx.llm.registerAdapter([...adapter.routes.keys()], adapter)
+export async function apply(ctx: Context, config: Config): Promise<void> {
+  const hasStorage = ctx.get('storageDomain') !== undefined
+  const adapter = new AcpAdapter(ctx, hasStorage ? { ...config, agents: [] } : config)
+  let registrationHandle: AdapterRegistrationHandle | undefined
+  function syncLlmProviders(activeProviders: string[]) {
+    if (registrationHandle) registrationHandle.replace(activeProviders)
+    else if (activeProviders.length > 0) registrationHandle = ctx.llm.registerAdapter(activeProviders, adapter)
+  }
+  ctx.effect(() => async () => {
+    registrationHandle?.()
+    await adapter.router.dispose()
+  }, 'dsh-acp: release providers and active turns')
+  if (!hasStorage) syncLlmProviders([...adapter.routes.keys()])
   ctx.inject(['subagents'], scope => {
     installSubagentStop(scope, provider => adapter.routes.has(provider))
   })
@@ -43,7 +56,11 @@ export function apply(ctx: Context, config: Config): void {
     if (source !== 'startup') adapter.restoreContextWindows(agent)
     return undefined
   })
-  ctx.inject(['storageDomain'], async scope => {
+  const managed = ctx.inject(['storageDomain'], async scope => {
+    const agentConfigStore = await openAcpAgentConfigStore(scope)
+    await scope.plugin(AcpSettingsController, {
+      configAgents: config.agents, store: agentConfigStore, adapter, syncLlmProviders,
+    }).await()
     const store = await openContinuationStore(scope)
     scope.effect(() => {
       adapter.continuationStore = store
@@ -95,10 +112,10 @@ export function apply(ctx: Context, config: Config): void {
       })
     })
   })
-  ctx.inject(['typert', 'sessionController'], remoteScope => {
+  ctx.inject(['typert'], remoteScope => {
     const manifest = {
       package: 'dsh-acp', face: 'host' as const, schemas: [], model: { services: [], events: [], objects: [] },
-      invocations: [...optionRemote.descriptors, ...childSessionRemote.descriptors],
+      invocations: [...optionRemote.descriptors, ...childSessionRemote.descriptors, ...acpSettingsRemoteDescriptor.descriptors],
     }
     const registry = remoteScope.typert as typeof remoteScope.typert & { register(contribution: typeof manifest): void }
     registry.register(manifest)
@@ -135,5 +152,5 @@ export function apply(ctx: Context, config: Config): void {
     void adapter.router.discardIdle(session.id)
     void adapter.router.stop(session.id)
   })
-  ctx.effect(() => () => adapter.router.dispose(), 'dsh-acp: release active turns')
+  if (hasStorage) await managed.await()
 }

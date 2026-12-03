@@ -200,7 +200,6 @@ async function boot(t, id, permissionOptions) {
     command,
     args,
     cwd: directory,
-    tools: false,
     ...(permissionOptions && { permissionOptions }),
   }] }).await()
   await new Promise(resolve => ctx.inject(['acpOptions'], () => resolve()))

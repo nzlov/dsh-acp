@@ -1,4 +1,4 @@
-import { basename } from 'node:path'
+import { win32 } from 'node:path'
 import type { ApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import type { AgentConfig } from '../config.js'
 
@@ -16,7 +16,7 @@ export function permissionKey({ sandbox, approval, autoReview }: HostPermissions
 }
 
 export function isAgy({ command, args }: AgentConfig): boolean {
-  return ['agy', 'agy.exe'].includes(basename(command).toLowerCase()) && args[0] === 'acp'
+  return /^agy(?:\.(?:com|exe|cmd|bat))?$/i.test(win32.basename(command)) && args[0] === 'acp'
 }
 
 export function isAgyPermissionFlag(argument: string): boolean {

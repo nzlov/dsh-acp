@@ -12,6 +12,10 @@ const collect = async stream => {
   return chunks
 }
 
+function agentConfig(id = 'fixture', overrides = {}) {
+  return { id, command: process.execPath, args: [], env: {}, contextWindows: {}, ...overrides }
+}
+
 function fixture(backend) {
   const sessionId = 'dsh-session'
   const events = []
@@ -40,7 +44,7 @@ function fixture(backend) {
     },
   }
   const adapter = new AcpAdapter(context, {
-    agents: [{ id: 'fixture', command: process.execPath, args: [], env: {}, tools: false, contextWindows: {} }],
+    agents: [agentConfig()], startupTimeoutMs: 30_000,
   })
   adapter.routes.get(provider).backend = backend
   return { adapter, session, agent, request: { ...selection, sessionId } }
@@ -103,3 +107,101 @@ test('rebuilds a full ACP session to deliver a child notification admitted durin
   assert.ok(prompts[1][0].text.includes(input.content[0].text))
   assert.equal(prompts[1].filter(block => block.text === input.content[0].text).length, 0)
 })
+
+test('registers routes from an empty adapter and replaces only changed configurations', async () => {
+  const adapter = new AcpAdapter({}, { agents: [], startupTimeoutMs: 30_000 })
+  assert.equal(adapter.routes.size, 0)
+  await assert.rejects(adapter.listModels(provider), /未知 ACP 路由/)
+  const original = agentConfig()
+  assert.deepEqual(await adapter.updateAgents([original]), [provider])
+  const first = adapter.routes.get(provider)
+  first.observedWindows.set(model, { size: 4_096, time: 1 })
+
+  assert.deepEqual(await adapter.updateAgents([agentConfig('fixture', { cwd: undefined }), agentConfig('second')]), [provider, 'acp-second'])
+  assert.equal(adapter.routes.get(provider), first)
+  await assert.rejects(adapter.updateAgents([original, original]), /重复的 ACP 路由/)
+  assert.equal(adapter.routes.size, 2)
+
+  const edited = agentConfig('fixture', { args: ['--different'] })
+  assert.deepEqual(await adapter.updateAgents([edited]), [provider])
+  const replacement = adapter.routes.get(provider)
+  assert.notEqual(replacement.backend, first.backend)
+  assert.equal(replacement.observedWindows.size, 0)
+  replacement.backend.models = async () => [{ id: 'new-model' }]
+  assert.deepEqual(await adapter.listModels(provider), [{ provider, id: 'new-model' }])
+  assert.deepEqual(await adapter.updateAgents([]), [])
+  await assert.rejects(adapter.listModels(provider), /未知 ACP 路由/)
+})
+
+test('closes idle sessions of retired routes and leaves unchanged route sessions available', async () => {
+  let closed = 0
+  const peer = remote('idle-acp-session', async () => ({ stopReason: 'end_turn' }))
+  peer.reusable = true
+  peer.clearCommandObserver = () => {}
+  peer.close = async () => { closed++ }
+  const { adapter, session, request } = fixture({
+    fingerprint: 'fixture', toolCompatibility: {}, cachedContextWindow: () => undefined,
+    async open() { return peer },
+  })
+  const input = user('first', 'Keep the session available.')
+  session.append('turn/start', { turn: 1 })
+  session.append('user/message', input)
+  try {
+    const chunks = await collect(adapter.stream({ ...request, messages: [input] }))
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    assert.equal(adapter.router.backendSession(session.id, provider, peer.id), peer)
+    await adapter.updateAgents([agentConfig(), agentConfig('second')])
+    assert.equal(closed, 0)
+    await adapter.updateAgents([agentConfig('fixture', { contextWindows: { fixture: 8_192 } })])
+    assert.equal(closed, 1)
+    assert.equal(adapter.router.backendSession(session.id, provider, peer.id), undefined)
+  } finally {
+    await adapter.router.dispose()
+  }
+})
+
+for (const [label, agents] of [
+  ['replaced', [agentConfig('fixture', { args: ['--new'] })]],
+  ['removed', []],
+]) {
+  test(`finishes a running tool step after its route is ${label}`, async () => {
+    let closed = 0
+    const peer = remote('running-acp-session', async () => {
+      const result = await adapter.router.get(session.id).dispatch('fixture_native', {})
+      assert.deepEqual(result.content, [{ type: 'text', text: 'finished' }])
+      return { stopReason: 'end_turn' }
+    })
+    peer.reusable = true
+    peer.clearCommandObserver = () => {}
+    peer.close = async () => { closed++ }
+    const { adapter, session, request } = fixture({
+      fingerprint: 'fixture', toolCompatibility: {}, cachedContextWindow: () => undefined,
+      async open(location) {
+        assert.equal(location.mcpServers[0].name, 'dsh')
+        return peer
+      },
+    })
+    const input = user('first', 'Call the native tool.')
+    const tools = [{ name: 'fixture_native', parameters: {} }]
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', input)
+    try {
+      const first = await collect(adapter.stream({ ...request, tools, messages: [input] }))
+      assert.equal(first.at(-1).reason.kind, 'tool-calls')
+      const call = first.find(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call').block
+      await adapter.updateAgents(agents)
+      assert.equal(closed, 0)
+      const tool = {
+        id: 'result', role: 'tool', source: { kind: 'tool', callId: call.id },
+        content: [{ type: 'text', text: 'finished' }],
+      }
+      const second = await collect(adapter.stream({ ...request, tools, messages: [input, tool] }))
+      assert.equal(second.at(-1).reason.kind, 'stop', JSON.stringify(second.at(-1)))
+      assert.equal(second.at(-1).replayState.response.binding.remoteSessionId, peer.id)
+      assert.equal(closed, 1)
+      assert.equal(adapter.router.backendSession(session.id, provider, peer.id), undefined)
+    } finally {
+      await adapter.router.dispose()
+    }
+  })
+}

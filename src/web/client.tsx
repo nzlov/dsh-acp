@@ -4,7 +4,7 @@ import {
   IconChevronDownOutlineRegular, IconGaugeOutlineRegular, IconRefreshOutlineRegular,
   MenuSurface, Switch, Tooltip, useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
+import type { TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
 import type { ReportedCost } from '../usage/tokens.js'
@@ -12,6 +12,8 @@ import type { AcpCostView } from '../usage/live-usage.js'
 import type { AcpOption, OptionChange, OptionValue, OptionView } from '../options/options.js'
 import { childSessionRemote } from '../dsh/child-session-remote.js'
 import { optionRemote, quotaSelectionChanged } from '../dsh/options-remote.js'
+import { ACP_SETTINGS_REMOTE_NAME, acpSettingsListResponseSchema, acpSettingsRemoteDescriptor } from '../dsh/settings-remote.js'
+import { AcpSettingsSection, type AcpSettingsActions } from './settings-section.js'
 import { registerChildSessions } from './child-sessions.js'
 import { liveToolActivityDefinition, replayToolActivityDefinition, replayToolEvidenceDefinition } from './tool-activity-client.js'
 import type { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -23,6 +25,9 @@ import menuStyles from './options-menu.css'
 
 const slot = 'conversation.input.right'
 const costSlot = 'conversation.composer.dock'
+const settingsSlot = 'settings.section'
+const settingsIconSlot = 'settings.section.icon'
+const settingsRemoveEndpoint = 'acpSettings/remove'
 const namespace = 'dsh-acp.options'
 const quotaRefreshAgeMs = 60_000
 const quotaSelectionRetryDelays = [200, 600, 1500]
@@ -194,11 +199,26 @@ interface CostSlotProps {
   t: Translator
 }
 
+type ClientResult<T> = { ok: true; value: T } | { ok: false; error: { message: string } }
+
 interface ClientContext extends Context {
   remote: TypertClientRemote
+  connection: {
+    rpc: {
+      call(channel: '/api', endpoint: string, payload: { args: { id: string } }, signal: AbortSignal): Promise<ClientResult<unknown>>
+    }
+  }
   locale: { register(name: string, dictionaries: Record<string, typeof en>): () => void }
   slots: {
-    inject(name: typeof slot | typeof costSlot, register: () => (() => void)): () => void
+    inject(name: typeof slot | typeof costSlot | typeof settingsSlot | typeof settingsIconSlot, register: () => (() => void)): () => void
+    register(entry: {
+      name: typeof settingsSlot
+      id: string
+      order: number
+      label(): string
+      inject(): { actions: AcpSettingsActions }
+    }, component: ComponentType<{ actions: AcpSettingsActions }>): () => void
+    register(entry: { name: typeof settingsIconSlot; id: string }, component: ComponentType<{ size: number }>): () => void
     register(entry: {
       name: typeof slot
       id: string
@@ -222,12 +242,18 @@ interface ClientContext extends Context {
   }
 }
 
-export const inject = ['slots', 'locale', 'remote']
+export const inject = ['slots', 'locale', 'remote', 'connection']
 
 export async function apply(context: Context): Promise<void> {
   const ctx = context as ClientContext
+  // DSH 0.2.2-rc.5 reserves remove on its Remote namespace service. Use the Connection RPC for that endpoint.
+  const settingsRemove = acpSettingsRemoteDescriptor.methods[settingsRemoveEndpoint]
   const dispose = await ctx.remote.$mount({
-    package: optionRemote.package, descriptors: [...optionRemote.descriptors, ...childSessionRemote.descriptors],
+    package: optionRemote.package,
+    descriptors: [
+      ...optionRemote.descriptors, ...childSessionRemote.descriptors,
+      ...acpSettingsRemoteDescriptor.descriptors.filter(descriptor => descriptor !== settingsRemove),
+    ],
   })
   ctx.effect(() => dispose, 'dsh-acp: browser remote')
   ctx.effect(() => ctx.locale.register(namespace, { en, zh }), 'dsh-acp: options labels')
@@ -246,10 +272,35 @@ export async function apply(context: Context): Promise<void> {
   ctx.inject(['remote.acpOptions'], scope => registerOptions(scope as ClientContext))
   const modelDirectories = observeModelDirectories(ctx)
   ctx.inject(['remote.acpQuota'], scope => registerQuota(scope as ClientContext, modelDirectories))
+  ctx.inject([`remote.${ACP_SETTINGS_REMOTE_NAME}`], scope => registerAcpSettings(scope as ClientContext))
   ctx.inject(['sidebarRight', 'sidebarRightTabs', 'remote.acpChildSession'], registerChildSessions)
   ctx.slots.inject(costSlot, () => ctx.slots.register({
     name: costSlot, id: 'dsh-acp-reported-cost', locale: namespace, order: 10,
   }, ReportedCostSlot))
+}
+
+function registerAcpSettings(ctx: ClientContext): void {
+  const methods = acpSettingsRemoteDescriptor.methods
+  const actions: AcpSettingsActions = {
+    list: signal => unwrapRemote(methods['acpSettings/list'].invoke(ctx.remote, {}, signal)),
+    rescan: signal => unwrapRemote(methods['acpSettings/rescan'].invoke(ctx.remote, {}, signal)),
+    save: (input, signal) => unwrapRemote(methods['acpSettings/save'].invoke(ctx.remote, { input }, signal)),
+    remove: async (id, signal) => {
+      const result = await unwrapRemote(ctx.connection.rpc.call('/api', settingsRemoveEndpoint, { args: { id } }, signal))
+      return acpSettingsListResponseSchema.parse(result)
+    },
+  }
+  ctx.slots.inject(settingsSlot, () => ctx.slots.register({
+    name: settingsSlot, id: 'acp', order: 15, label: () => 'ACP', inject: () => ({ actions }),
+  }, AcpSettingsSection))
+  ctx.slots.inject(settingsIconSlot, () => ctx.slots.register({ name: settingsIconSlot, id: 'acp' },
+    ({ size }) => <IconGaugeOutlineRegular size={size} aria-hidden />))
+}
+
+async function unwrapRemote<T>(response: Promise<ClientResult<T>>): Promise<T> {
+  const result = await response
+  if (!result.ok) throw new Error(result.error.message)
+  return result.value
 }
 
 function ReportedCostSlot({ useProjection, t }: CostSlotProps) {
@@ -271,14 +322,9 @@ function registerOptions(ctx: ClientContext): void {
   ctx.slots.inject(slot, () => ctx.slots.register({
     name: slot, id: 'dsh-acp', order: 0, locale: namespace,
     inject(sessionId) {
-      const unwrap = async (response: Promise<RemoteResult<OptionView | null>>) => {
-        const result = await response
-        if (!result.ok) throw new Error(result.error.message)
-        return result.value
-      }
       return {
-        list: async signal => unwrap(optionRemote.methods['acpOptions/list'].invoke(ctx.remote, { agentId: sessionId }, signal)),
-        select: async (change, signal) => unwrap(optionRemote.methods['acpOptions/select'].invoke(ctx.remote, { agentId: sessionId, change }, signal)),
+        list: async signal => unwrapRemote(optionRemote.methods['acpOptions/list'].invoke(ctx.remote, { agentId: sessionId }, signal)),
+        select: async (change, signal) => unwrapRemote(optionRemote.methods['acpOptions/select'].invoke(ctx.remote, { agentId: sessionId, change }, signal)),
       }
     },
   }, OptionsSlot))
@@ -308,8 +354,8 @@ function OptionsSlot({ sessionId, useProjection, useAccess, t, list, select }: S
   const readable = useAccess('acpOptions/list') !== false
   const selectable = useAccess('acpOptions/select') !== false
   const canPrompt = useAccess('session/prompt') !== false
-  if (!readable || (selected && !selected.provider.startsWith('acp-'))) return null
-  return <OptionsControls key={JSON.stringify([sessionId, selected?.provider, selected?.model])}
+  if (!readable || !selected || !selected.provider.startsWith('acp-')) return null
+  return <OptionsControls key={JSON.stringify([sessionId, selected.provider, selected.model])}
     t={t} list={list} select={select} writable={selectable && canPrompt} />
 }
 

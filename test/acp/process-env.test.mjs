@@ -56,7 +56,7 @@ test('AGY quota and Codex catalog launch with the filtered route environment', {
   await writeFile(command, '#!/usr/bin/env node\nvoid (' + serveAuxiliary.toString() + ')()', { mode: 0o700 })
   const config = {
     id: 'fixture', cwd, command, args: [], env: { HOME: '/route-home', CUSTOM_PROVIDER_TOKEN: 'explicit' },
-    tools: false, contextWindows: {},
+    contextWindows: {},
   }
 
   const quota = await readAgyQuota(config, 'acp-agy', 3_000, t.signal)

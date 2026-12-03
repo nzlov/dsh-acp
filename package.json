@@ -44,7 +44,7 @@
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('lib', { recursive: true, force: true })\" && tsc -p tsconfig.json && node scripts/build-client.mjs",
     "prepack": "npm run build",
-    "test": "node --test \"test/{acp,session,web,usage,integration}/*.test.mjs\"",
+    "test": "node --test \"test/{acp,dsh,session,web,usage,integration}/*.test.mjs\"",
     "check": "npm run build && npm test"
   },
   "dependencies": {

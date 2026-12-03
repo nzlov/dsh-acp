@@ -1,6 +1,7 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { z } from 'zod'
+import { spawnCommand } from './command-launch.js'
 
 const closeGraceMs = 250
 const nonempty = z.string().min(1)
@@ -110,7 +111,7 @@ export class AgyHeadlessTransport {
     command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal,
   ): Promise<AgyHeadlessTransport> {
     signal.throwIfAborted()
-    const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    const child = spawnCommand(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
     const transport = new AgyHeadlessTransport(child)
     const abort = () => { void transport.stop(signal.reason) }
     signal.addEventListener('abort', abort, { once: true })

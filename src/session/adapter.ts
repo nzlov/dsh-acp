@@ -14,7 +14,7 @@ import {
 import { StdioBackend } from '../acp/stdio.js'
 import type { installAcpCommands } from '../dsh/commands.js'
 import type { AgentBackend, BackendPromptResponse, BackendSession } from '../acp/backend.js'
-import type { Config, AgentConfig } from '../config.js'
+import { normalizeAgentConfig, type Config, type AgentConfig } from '../config.js'
 import type { ContinuationCheckpoint, ContinuationState, ContinuationStore } from './continuation-store.js'
 import { buildContinuationPrompt, continuationInputs, isCompactionCheckpoint, latestContextUsage, nextPromptInputs, HistoryPrefix, prefixHash, resumeFrom, toAcpImage, traceOf, type AcpTrace, type Continuation, type ReadImage } from './history.js'
 import { HostHistory } from './host-history.js'
@@ -36,6 +36,36 @@ interface Route {
   config: AgentConfig
   backend: AgentBackend
   observedWindows: Map<string, { size: number; time: number }>
+}
+
+class AcpSessionRouter extends SessionRouter {
+  private readonly warmRoutes = new Map<string, { provider: string; turn: number | undefined; session: BackendSession }>()
+
+  override keep(id: string, run: ActiveTurn): void {
+    const session = run.session
+    super.keep(id, run)
+    if (session && !run.session) this.warmRoutes.set(id, { provider: run.provider, turn: run.number, session })
+  }
+
+  override async take(id: string, key: string, previousId: string | undefined) {
+    const cached = await super.take(id, key, previousId)
+    if (cached && this.warmRoutes.get(id)?.session === cached.session) this.warmRoutes.delete(id)
+    return cached
+  }
+
+  override discardIdle(id: string, turn?: number): Promise<void> {
+    const route = this.warmRoutes.get(id)
+    if (route && (turn === undefined || turn === route.turn)) this.warmRoutes.delete(id)
+    return super.discardIdle(id, turn)
+  }
+
+  async discardProviders(providers: ReadonlySet<string>): Promise<void> {
+    const closing = []
+    for (const [id, { provider }] of this.warmRoutes) {
+      if (providers.has(provider)) closing.push(this.discardIdle(id))
+    }
+    await Promise.all(closing)
+  }
 }
 
 interface HostStep {
@@ -98,26 +128,56 @@ function initialDelegationId(agent: Agent): string | undefined {
 export class AcpAdapter extends LlmAdapter {
   childSessionStore?: ChildSessionStore
   readonly routes = new Map<string, Route>()
-  readonly router = new SessionRouter()
+  readonly router = new AcpSessionRouter()
   optionStore?: OptionStore
   continuationStore?: ContinuationStore
   restartRecovery?: RestartRecovery
   updateCommands?: ReturnType<typeof installAcpCommands>
+  private readonly turnRoutes = new WeakMap<ActiveTurn, Route>()
   private readonly continuations = new WeakMap<Agent['session'], ContinuationState>()
   private readonly prefixes = new WeakMap<Agent['session'], HistoryPrefix>()
   private readonly hostHistory = new WeakMap<Agent['session'], HostHistory>()
 
   constructor(private readonly ctx: Context, private readonly config: Config) {
     super()
-    for (const agent of config.agents) {
-      const route = `acp-${agent.id}`
-      if (this.routes.has(route)) throw new Error(`重复的 ACP 路由 ${route}`)
-      this.routes.set(route, {
-        config: agent,
-        backend: new StdioBackend(agent, config.startupTimeoutMs, route),
-        observedWindows: new Map(),
-      })
+    for (const [provider, route] of this.buildRoutes(config.agents)) this.routes.set(provider, route)
+  }
+
+  private buildRoutes(agents: readonly AgentConfig[]): Map<string, Route> {
+    const next = new Map<string, Route>()
+    for (const agent of agents) {
+      const provider = `acp-${agent.id}`
+      if (next.has(provider)) throw new Error(`重复的 ACP 路由 ${provider}`)
+      const current = this.routes.get(provider)
+      const config = normalizeAgentConfig(agent)
+      if (current && isDeepStrictEqual(current.config, config)) {
+        next.set(provider, current)
+      } else {
+        const snapshot = structuredClone(config)
+        next.set(provider, {
+          config: snapshot,
+          backend: new StdioBackend(snapshot, this.config.startupTimeoutMs, provider),
+          observedWindows: new Map(),
+        })
+      }
     }
+    return next
+  }
+
+  async updateAgents(agents: readonly AgentConfig[]): Promise<string[]> {
+    const next = this.buildRoutes(agents)
+    const retired = new Set<string>()
+    for (const [provider, route] of this.routes) {
+      if (route !== next.get(provider)) {
+        retired.add(provider)
+        route.backend.quota?.invalidate()
+      }
+    }
+    // HostHistory keeps a reference to the live route map.
+    this.routes.clear()
+    for (const [provider, route] of next) this.routes.set(provider, route)
+    await this.router.discardProviders(retired)
+    return [...this.routes.keys()]
   }
 
   override async listModels(provider: string): Promise<LlmModelInfo[]> {
@@ -149,6 +209,11 @@ export class AcpAdapter extends LlmAdapter {
     const route = this.routes.get(provider)
     if (!route) throw new Error(`未知 ACP 路由 ${provider}`)
     return route
+  }
+
+  private runningTurn(id: string | undefined, turn: number | undefined, request: GenerateOptions): ActiveTurn | undefined {
+    const run = this.router.get(id)
+    if (run && run.number === turn && matchesRoute(run, request) && run.effort === request.reasoningEffort) return run
   }
 
   private permissions(agent: Agent | undefined): HostPermissions | undefined {
@@ -302,7 +367,8 @@ export class AcpAdapter extends LlmAdapter {
       this.hostHistory.set(session, history)
     }
     const saved = this.continuations.get(session) ?? this.continuationStore?.read(agent.id)
-    const route = this.routes.get(request.provider)
+    const run = this.runningTurn(agent.id, lastTurn, request)
+    const route = run ? this.turnRoutes.get(run) : this.routes.get(request.provider)
     const rejectionScope = JSON.stringify([
       request.provider, request.model, route?.backend.fingerprint,
       route?.config.maxPromptTextCharacters, route?.config.maxPromptRequestBytes,
@@ -328,7 +394,7 @@ export class AcpAdapter extends LlmAdapter {
   }
 
   private async compactIfNeeded(
-    host: HostStep | undefined, run: ActiveTurn, capacity: number | undefined, used: number, tokens: number,
+    route: Route, host: HostStep | undefined, run: ActiveTurn, capacity: number | undefined, used: number, tokens: number,
     onResponse: (response: BackendPromptResponse) => void,
   ): Promise<boolean> {
     if (capacity === undefined || used + tokens <= capacity) return true
@@ -347,7 +413,7 @@ export class AcpAdapter extends LlmAdapter {
       appendUsage(host.agent.session, {
         provider, model, ...(updated ? { context: updated } : { contextReset: true }),
       })
-      if (updated) this.rememberContextWindow(this.route(provider), model, updated.size, Date.now())
+      if (updated) this.rememberContextWindow(route, model, updated.size, Date.now())
     }
     const checkpoint = host?.checkpoint
     if (host && checkpoint?.remoteSessionId === session.id && checkpoint.model === run.model) {
@@ -624,7 +690,11 @@ export class AcpAdapter extends LlmAdapter {
     try {
       signal.throwIfAborted()
       this.validateControls(request)
-      const route = this.route(request.provider)
+      const previousTurn = this.router.get(id)
+      run = this.runningTurn(id, host?.turn, request)
+      if (previousTurn && previousTurn !== run) await this.router.release(id, previousTurn)
+      // DSH can resume a tool step after its provider has been replaced or removed.
+      const route = (run && this.turnRoutes.get(run)) ?? this.route(request.provider)
       const logUsage = host?.step !== undefined
         ? await openRequestUsageLog(this.ctx, host.agent.session, request, host.turn, host.step) : undefined
       const accounted = new Set<string>()
@@ -653,18 +723,13 @@ export class AcpAdapter extends LlmAdapter {
         settledUsage = combinePromptUsage(settledUsage, usage)
       }
       const accountCompaction = (response: BackendPromptResponse) => accountUsage(response, 'compaction')
-      run = this.router.get(id)
-      if (run && (run.number !== host?.turn || run.provider !== request.provider
-        || run.model !== request.model || run.effort !== request.reasoningEffort)) {
-        await this.router.release(id, run)
-        run = undefined
-      }
       if (!run) {
         const cwd = host?.agent.session.header.cwd ?? route.config.cwd ?? process.cwd()
         const binding = id ? { dshSessionId: id, cwd, backend: route.backend.fingerprint } : undefined
         run = new ActiveTurn(request.provider, request.model, request.reasoningEffort, host?.turn, signal, this.config.turnTimeoutMs, binding)
         this.router.set(id, run)
         run.flushRequestUsage = flushRequestUsage
+        this.turnRoutes.set(run, route)
         const saved = host?.checkpoint
         const restart = host?.restart
         let previous: ReturnType<typeof resumeFrom>
@@ -688,7 +753,7 @@ export class AcpAdapter extends LlmAdapter {
         const owner = host?.agent ?? (request.sessionId && this.ctx.agents.get(request.sessionId))
         const permissions = this.permissions(owner || undefined)
         const tools = request.tools ?? []
-        const wantsBridge = Boolean(host && route.config.tools && tools.length)
+        const wantsBridge = Boolean(host && tools.length)
         const active = run
         const dispatch = (name: string, args: Record<string, unknown>) => active.dispatch(name, args)
         let cached
@@ -738,7 +803,7 @@ export class AcpAdapter extends LlmAdapter {
             ? saved?.usage ?? (checkpointTrace && latestContextUsage(checkpointTrace))
             : undefined
           const sample = session.contextUsage() ?? active.previousUsage
-          if (!prepared.explicitCompact && !await this.compactIfNeeded(host, active, sample?.size ?? configuredWindow,
+          if (!prepared.explicitCompact && !await this.compactIfNeeded(route, host, active, sample?.size ?? configuredWindow,
             sample?.used ?? 0, estimatedInputTokens(prepared.prompt), accountCompaction)) {
             await session.close()
             session = await this.openSession(route, host, active, request, cwd)
@@ -857,7 +922,7 @@ export class AcpAdapter extends LlmAdapter {
           }, capacity)
           if (prepared.prompt.length) {
             if (!prepared.explicitCompact && !await this.compactIfNeeded(
-              host, run, capacity, sample?.used ?? 0, estimatedInputTokens(prepared.prompt), accountCompaction,
+              route, host, run, capacity, sample?.used ?? 0, estimatedInputTokens(prepared.prompt), accountCompaction,
             )) {
               await session.close()
               const cwd = active.binding?.cwd ?? host.agent.session.header.cwd ?? route.config.cwd ?? process.cwd()
@@ -894,7 +959,8 @@ export class AcpAdapter extends LlmAdapter {
             },
           }),
         }
-        if (id !== undefined && run.submitted && event.response.stopReason === 'end_turn') this.router.keep(id, run)
+        if (id !== undefined && run.submitted && event.response.stopReason === 'end_turn'
+          && this.routes.get(request.provider) === route) this.router.keep(id, run)
         yield { type: 'finish', reason: finishReason(event.response), replayState: { response: trace } }
         return
       }

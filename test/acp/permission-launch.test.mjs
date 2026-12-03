@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,7 +15,7 @@ test('AGY model, option and command probes use a sandbox without auto-approval',
   const command = join(cwd, 'agy')
   await writeFile(command, '#!' + process.execPath + '\nvoid (' + serveProbe.toString() + ')()', { mode: 0o700 })
   const backend = new StdioBackend({
-    id: 'agy', command, cwd, tools: false, contextWindows: {},
+    id: 'agy', command, cwd, contextWindows: {},
     args: [
       'acp', '--disable-telemetry', '--sandbox=false', '--dangerously-skip-permissions',
       '--', 'positional', '--dangerously-skip-permissions=true',
@@ -66,7 +67,7 @@ async function serveProbe() {
 }
 
 test('AGY launch flags follow each DSH permission snapshot', () => {
-  const base = { id: 'agy', command: '/bin/agy', args: ['acp', '--disable-telemetry'], tools: true, env: {} }
+  const base = { id: 'agy', command: '/bin/agy', args: ['acp', '--disable-telemetry'], env: {} }
   const full = { ...base, args: [...base.args, '--sandbox', '--dangerously-skip-permissions'] }
   assert.deepEqual(launchArgs(full, { sandbox: 'danger-full-access', approval: 'never' }),
     [...base.args, '--sandbox=false', '--dangerously-skip-permissions'])
@@ -91,4 +92,34 @@ test('AGY launch flags follow each DSH permission snapshot', () => {
   assert.equal(agyPermissionMode({ sandbox: 'danger-full-access', approval: 'never' }, agyModes), 'default')
   assert.equal(agyPermissionMode(delegatedAuto, agyModes), 'auto')
   assert.equal(agyPermissionMode({ sandbox: 'workspace-write', approval: 'ask', autoReview: true }, ['standard', 'plan']), 'standard')
+})
+
+test('recognizes AGY and Codex launchers with Windows shim suffixes and paths', () => {
+  const permissions = { sandbox: 'workspace-write', approval: 'ask' }
+  for (const command of ['C:\\Program Files\\ACP\\AGY.CMD', 'C:/bin/agy.BaT', 'agy.exe']) {
+    const config = { id: 'agy', command, args: ['acp'], env: {} }
+    assert.deepEqual(launchArgs(config, permissions), ['acp', '--sandbox', '--dangerously-skip-permissions=false'])
+    assert.deepEqual(launchArgs({ ...config, args: ['--print'] }, permissions), ['--print'])
+    assert.ok(new StdioBackend(config, 500, 'acp-agy').quota)
+  }
+
+  const packageArg = '@agentclientprotocol/codex-acp@1.2.3'
+  for (const [command, args] of [
+    ['C:\\Program Files\\ACP\\CODEX-ACP.CMD', []],
+    ['C:/bin/codex-acp.BaT', []],
+    ['C:\\bin\\NPX.CMD', ['--yes', packageArg]],
+    ['C:/bin/npx.BaT', [packageArg]],
+  ]) {
+    const backend = new StdioBackend({ id: 'codex', command, args, env: {} }, 500, 'acp-codex')
+    assert.equal(backend.isCodexLauncher(args), true)
+    if (/npx/i.test(command)) assert.equal(backend.isCodexLauncher(['codex-acp']), false)
+  }
+})
+
+test('backend fingerprints retain the historical tool-enabled identity', () => {
+  const config = { id: 'fixture', command: 'fixture', args: ['acp'], env: { B: 'two', A: 'one' } }
+  const expected = createHash('sha256').update(JSON.stringify([
+    config.id, config.command, config.args, [['A', 'one'], ['B', 'two']], true,
+  ])).digest('hex')
+  assert.equal(new StdioBackend(config, 500, 'acp-fixture').fingerprint, expected)
 })

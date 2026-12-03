@@ -12,9 +12,23 @@ dsh plugin --profile web add @nzlov/dsh-acp
 
 从源码打包时，依次运行 `npm ci` 和 `npm pack`，再把命令中的包名换成生成的 `.tgz` 文件的绝对路径。安装后可在 Web 侧栏的「插件 → 已安装」管理它。
 
+请先在本机安装要使用的 ACP 程序，按对应底座的流程完成登录，并确保命令在 DSH 进程可见的 `PATH` 中。Windows 支持 `.cmd` 和 `.bat` shim。
+
+Web profile 启动后，若 `agents` 为空，插件会从 `PATH` 扫描以下五类底座，自动将检测到的底座可用模型注册到 DSH 原生模型选择器。
+
+- Codex 使用 `@agentclientprotocol/codex-acp` 提供的 `codex-acp`。
+- Antigravity 使用 `agy acp`。
+- Claude 使用 `claude-agent-acp` 或 `claude-code-acp`。
+- OpenCode 使用 `opencode acp`。
+- Pi 使用 `pi-acp` 或 `openma-pi-acp`。
+
 ## 配置
 
-在该 profile 的 `cordis.patch.yml` 中覆盖 `dsh-acp` 条目的配置。
+在 DSH Web「设置 → ACP」查看扫描结果、重新扫描、启用或停用单个程序、编辑命令及参数，也可以添加自定义 ACP 程序。保存后即时生效。
+
+### 手动配置
+
+在 Web profile 的 `$DSH_HOME/profiles/web/cordis.patch.yml` 中覆盖 `dsh-acp` 条目的配置。`DSH_HOME` 默认为 `~/.dsh`，对应路径是 `~/.dsh/profiles/web/cordis.patch.yml`。插件包内的 [cordis.patch.yml](./cordis.patch.yml) 提供默认配置，DSH 随后应用 profile 补丁。
 
 ```yaml
 - id: dsh-acp
@@ -22,16 +36,18 @@ dsh plugin --profile web add @nzlov/dsh-acp
     agents:
       - id: codex
         command: codex-acp
-        tools: false
       - id: agy
         command: agy
-        args: [acp, --sandbox]
-        tools: false
+        args: [acp]
 ```
 
-Codex 路由使用 `@agentclientprotocol/codex-acp` 提供的 `codex-acp` 命令，Antigravity 路由使用 `agy`。先用底座的登录流程完成认证，再在原生模型目录里选择 `acp-codex` 或 `acp-agy` 的模型。建议在当前回合结束后切换。已开始的请求使用当时选定的底座。底座注册项还支持 `args`、`env`、探测用 `cwd`、按模型定义的 `contextWindows` 和原生工具开关 `tools`。实际对话进程使用 DSH 会话工作区。可用 `startupTimeoutMs` 和 `turnTimeoutMs` 配置初始化和回合时限。
+设置非空的 `agents` 列表后，未列入的扫描项可在设置页单独启用。在原生模型选择器里可选择 `acp-codex`、`acp-agy` 等提供方的模型。建议在当前回合结束后切换。已开始的请求使用当时选定的底座。
 
-底座子进程继承启动和读取本机登录配置所需的环境。通过环境变量向底座提供 API 凭证或其他自定义设置时，在对应路由的 `env` 中配置。需要让底座通过 MCP 调用 DSH 原生工具时，将该路由的 `tools` 设为 `true`。
+底座注册项还支持 `env`、探测用 `cwd` 和按模型定义的 `contextWindows`。实际对话进程使用 DSH 会话工作区。可用 `startupTimeoutMs` 和 `turnTimeoutMs` 配置初始化和回合时限。
+
+底座子进程继承启动和读取本机登录配置所需的环境。通过环境变量向底座提供 API 凭证或其他自定义设置时，在对应底座的 `env` 中配置。原生 DSH 工具桥接始终启用，有可用的原生工具时会通过 `dsh` MCP 提供给底座。旧配置中的 `tools: false` 会自动忽略。
+
+### 模型与会话选项
 
 模型和推理档位来自底座公布的 ACP 会话选项。未公布模型选项的底座通过「底座默认模型」使用自己的默认设置。ACP v1 路由会明确拒绝无法应用的 `temperature`、`maxTokens` 和 `stop` 请求控制。标题和压缩等辅助请求使用单独的底座会话，需满足同样的请求能力。
 
@@ -59,27 +75,34 @@ DSH 已占用的名字保留给原生命令。例如，同时有两种压缩命�
 
 Codex 和 AGY 发出的 ACP 审批仍由 DSH 处理。DSH 的 `ask` 请求确认，`never` 拒绝审批请求。底座自身的配置、命令规则及受管理权限也会参与执行判断。AGY 的模型和选项探测始终启用终端沙箱和审批。
 
-其他底座可用 `permissionOptions` 为各 `沙箱模式:审批策略` 组合映射到底座公布的选项。DSH Auto review 可用 `auto:ask` 或 `auto:never` 匹配。也可用它指定 Codex 的自定义权限 profile。选项 ID 和取值应以底座实际公布的配置为准。例如，某底座用 `execution` 和 `confirm` 分别控制执行范围和审批时，可以配置：
+Claude、OpenCode、Pi 和自定义程序等通用底座在 DSH 默认的受限权限下，需要配置 `permissionOptions`，将当前 `沙箱模式:审批策略` 映射到底座公布的选项。选项值支持字符串和布尔值。DSH Auto review 可用 `auto:ask` 或 `auto:never` 匹配。`permissionOptions` 也可用于指定 Codex 的自定义权限 profile。
+
+下面假定自定义程序 `my-agent-acp` 用 `execution` 和 `confirm` 分别控制执行范围和审批。请按底座实际公布的选项 ID 和取值修改。已有 `agents` 列表时，将示例底座条目加入该列表。
 
 ```yaml
-permissionOptions:
-  'read-only:ask':
-    execution: read
-    confirm: true
+- id: dsh-acp
+  config:
+    agents:
+      - id: my-agent
+        command: my-agent-acp
+        permissionOptions:
+          'read-only:ask':
+            execution: read
+            confirm: true
 ```
 
-插件优先用 `session/set_config_option`，仅公布旧版 `modes` 时可为 `mode` 使用 `session/set_mode`。缺少限制权限的映射或底座未接受设置时，本轮在发送输入前返回错误。未配置映射的通用底座在「完全权限」下沿用自己的权限配置，仍可向 DSH 发起单次审批请求。
+插件优先用 `session/set_config_option`，仅公布旧版 `modes` 时可为 `mode` 使用 `session/set_mode`。缺少限制权限的映射或底座未接受设置时，本轮在发送输入前返回错误。未配置映射的通用底座在「完全权限」（`danger-full-access:never`）下沿用自己的权限配置，仍可向 DSH 发起单次审批请求。
 
 ### 原生上下文指示器
 
-对于 DSH `0.2.2-rc.5`，在同一份 profile 配置中添加以下条目。`name` 指向插件构建产物。
+对于 DSH `0.2.2-rc.5`，在同一份 Web profile 补丁中添加以下条目。从本地源码目录开发时，`name` 也可使用构建后的 `lib/token-meter.js` 的绝对路径。
 
 ```yaml
 - id: token-meter
   disabled: true
 - insert:
     - id: token-meter-acp
-      name: /absolute/path/to/dsh-acp/lib/token-meter.js
+      name: '@nzlov/dsh-acp/token-meter'
 ```
 
 该入口调用当前安装的 DSH Token Meter，把 ACP 占用量接入 `contextPressure`。原生状态栏和弹窗显示底座上报的占用量与窗口，同一底座和模型的工具续步或回合中断期间也会沿用最近一次采样。嵌入式宿主可通过 `hostPackage` 提供 DSH 的 `package.json` 绝对路径。

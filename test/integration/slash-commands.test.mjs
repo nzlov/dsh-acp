@@ -50,7 +50,7 @@ test('stock DSH discovers, updates and executes the current ACP session’s slas
   }).await()
   const ACP = await import('../../lib/index.js')
   await ctx.plugin(ACP, { agents: ['slash-a', 'slash-b'].map(id => ({
-    id, command: process.execPath, args: [fixture, id, directory], cwd: directory, tools: false,
+    id, command: process.execPath, args: [fixture, id, directory], cwd: directory,
   })) }).await()
 
   const shared = { provider: 'acp-slash-a', model: 'shared-model' }

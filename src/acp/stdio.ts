@@ -1,6 +1,5 @@
-import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { basename } from 'node:path'
+import { win32 } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
@@ -20,6 +19,7 @@ import { AgyQuotaCache } from './agy-quota.js'
 import { readCodexContextWindows } from './codex-catalog.js'
 import { readCodexChildHistory, type CodexChildHistoryOptions } from './codex-child-history.js'
 import type { BackendChildSessionReference } from './child-session.js'
+import { spawnCommand } from './command-launch.js'
 import {
   createCodexRequestUsage, observeCodexRequestUsage, type CodexRequestUsageCollector, type CodexTracedChildSession,
 } from './codex-request-usage.js'
@@ -111,7 +111,7 @@ class StdioPeer {
   private onSessionUpdate?: () => void
   private readonly requestNamespace = randomUUID()
   private nextRequestId = 0
-  readonly child: ReturnType<typeof spawn>
+  readonly child: ReturnType<typeof spawnCommand>
   readonly exited: Promise<void>
   beforeTraceClose?: () => Promise<void>
 
@@ -119,7 +119,7 @@ class StdioPeer {
     config: AgentConfig, cwd: string, args: string[], env: NodeJS.ProcessEnv,
     readonly requestUsage?: CodexRequestUsageCollector,
   ) {
-    const child = spawn(config.command, args, {
+    const child = spawnCommand(config.command, args, {
       cwd,
       env: requestUsage?.env ?? env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -788,8 +788,9 @@ export class StdioBackend implements AgentBackend {
     // AGY's permission flags affect the process policy, not the identity of its saved sessions.
     const agy = isAgy(config)
     const args = agy ? config.args.filter(argument => !isAgyPermissionFlag(argument)) : config.args
+    // Keep the historical fingerprint for agents with the native tool bridge enabled.
     this.fingerprint = createHash('sha256').update(JSON.stringify([
-      config.id, config.command, args, Object.entries(config.env).sort(), config.tools,
+      config.id, config.command, args, Object.entries(config.env).sort(), true,
     ])).digest('hex')
     if (agy) {
       const quota = new AgyQuotaCache(startupTimeoutMs)
@@ -913,9 +914,9 @@ export class StdioBackend implements AgentBackend {
   }
 
   private isCodexLauncher(args: readonly string[]): boolean {
-    const command = basename(this.config.command).toLowerCase()
-    return /^codex-acp(?:\.(?:exe|cmd|js|mjs))?$/.test(command)
-      || /^npx(?:\.cmd)?$/.test(command) && args.some(arg => /^@agentclientprotocol\/codex-acp(?:@[^\s]+)?$/.test(arg))
+    const command = win32.basename(this.config.command).toLowerCase()
+    return /^codex-acp(?:\.(?:com|exe|cmd|bat|js|mjs))?$/.test(command)
+      || /^npx(?:\.(?:com|exe|cmd|bat))?$/.test(command) && args.some(arg => /^@agentclientprotocol\/codex-acp(?:@[^\s]+)?$/.test(arg))
   }
 
   readChildSession(parentId: string, reference: BackendChildSessionReference, cwd: string, signal: AbortSignal) {

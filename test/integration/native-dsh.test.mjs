@@ -44,7 +44,7 @@ test('stock DSH dispatches quota requests only to the selected ACP provider', ho
   const agy = { provider: 'acp-agy', model: 'agy-model' }
   const secondary = { provider: 'acp-agy-secondary', model: 'agy-model' }
   const codex = { provider: 'acp-codex', model: 'codex-model' }
-  const agents = [{ id: 'codex', command: process.execPath, args: [fixture, 'codex', directory], tools: false }]
+  const agents = [{ id: 'codex', command: process.execPath, args: [fixture, 'codex', directory] }]
   for (const [id, percent] of [['agy', 71], ['agy-secondary', 43]]) {
     const binDir = join(directory, id)
     await mkdir(binDir)
@@ -64,7 +64,7 @@ test('stock DSH dispatches quota requests only to the selected ACP provider', ho
       '} else { process.exitCode = 1 }',
       '',
     ].join('\n'), { mode: 0o755 })
-    agents.push({ id, command, args: ['acp'], cwd: directory, tools: false })
+    agents.push({ id, command, args: ['acp'], cwd: directory })
   }
   await ctx.plugin(ACP, { agents }).await()
 
@@ -537,7 +537,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
   }
 })
 
-test('stock DSH records live ACP tool activity without executing it', hostTestOptions, async t => {
+test('stock DSH records ACP tool activity and bridges native calls with legacy configuration', hostTestOptions, async t => {
   const stock = useDshHost(hostLocation)
   const ACP = await import('../../lib/index.js')
   const { Context } = await stock('cordis')
@@ -565,22 +565,23 @@ test('stock DSH records live ACP tool activity without executing it', hostTestOp
     { id: 'codex-unbridged', backend: 'codex', bridge: false },
     { id: 'agy', backend: 'agy', bridge: true },
     { id: 'agy-unbridged', backend: 'agy', bridge: false },
+    { id: 'agy-legacy', backend: 'agy', bridge: true, legacy: { tools: false } },
   ]
   const executions = []
-  const releaseEcho = new Map(cases.filter(({ bridge }) => bridge).map(({ backend }) => [backend, Promise.withResolvers()]))
-  ctx.tools.register(defineTool({
+  let releaseEcho
+  const nativeTools = [defineTool({
     name: 'fixture_echo',
     description: 'Echo the fixture value after the live log is observed.',
     parameters: { value: { type: 'string', required: true } },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     async execute({ value }) {
       executions.push(value)
-      await releaseEcho.get(value)?.promise
+      await releaseEcho.promise
       return value
     },
-  }))
+  })]
   for (const [name, args] of [['bash', ['command']], ['edit', ['path', 'oldText', 'newText']]]) {
-    ctx.tools.register(defineTool({
+    nativeTools.push(defineTool({
       name,
       description: 'Detect ACP tool activity incorrectly routed to a DSH tool.',
       parameters: Object.fromEntries(args.map(arg => [arg, { type: 'string', required: true }])),
@@ -591,14 +592,18 @@ test('stock DSH records live ACP tool activity without executing it', hostTestOp
       },
     }))
   }
-  await ctx.plugin(ACP, { agents: cases.map(({ id, backend, bridge }) => ({
-    id, command: process.execPath, args: [fixture, backend, directory], cwd: directory, tools: bridge,
+  await ctx.plugin(ACP, { agents: cases.map(({ id, backend, legacy }) => ({
+    id, command: process.execPath, args: [fixture, backend, directory], cwd: directory, ...legacy,
   })) }).await()
 
   const readActivity = events => events.filter(event => event.type === 'plugin:dsh-acp/tool-activity')
   const path = join(directory, 'activity.txt')
   for (const { id, backend, bridge } of cases) {
     await t.test(id, async subtest => {
+      releaseEcho = Promise.withResolvers()
+      if (bridge) {
+        for (const tool of nativeTools) subtest.after(ctx.tools.register(tool))
+      }
       const handle = await ctx.agents.create({
         meta: { cwd: directory }, agentOptions: { provider: 'acp-' + id, model: backend + '-model' },
       })
@@ -623,7 +628,7 @@ test('stock DSH records live ACP tool activity without executing it', hostTestOp
           assert.ok(!live.some(event => isReply(event) || event.type === 'tool/result' || event.type === 'turn/end'))
         }
       } finally {
-        releaseEcho.get(backend)?.resolve()
+        releaseEcho.resolve()
         await agent.whenIdle()
       }
 
@@ -732,7 +737,7 @@ test('stock DSH restores ACP reasoning by backend and model across sessions and 
       await ctx.plugin(plugin.default ?? plugin, config ?? {}).await()
     }
     const acpFiber = ctx.plugin(ACP, { agents: ['agy', 'other'].map(id => ({
-      id, command: process.execPath, args: [fixture, 'agy', directory], cwd: directory, tools: false,
+      id, command: process.execPath, args: [fixture, 'agy', directory], cwd: directory,
     })) })
     await acpFiber.await()
     return acpFiber
@@ -874,11 +879,11 @@ async function createCompactFixture(t, { persist = false, usageOnlyOnFill = fals
   }
   await ctx.plugin(ACP, { agents: [
     {
-      id: 'compact', command: process.execPath, cwd: directory, tools: false,
+      id: 'compact', command: process.execPath, cwd: directory,
       args: [fixture, 'compact', directory, ...(usageOnlyOnFill ? ['usage-only-on-fill'] : [])],
       maxPromptTextCharacters: 1_024, maxPromptRequestBytes: 2_048,
     },
-    { id: 'agy', command: process.execPath, args: [fixture, 'agy', directory], cwd: directory, tools: false },
+    { id: 'agy', command: process.execPath, args: [fixture, 'agy', directory], cwd: directory },
   ] }).await()
   const handle = await ctx.agents.create({
     meta: { cwd: directory }, agentOptions: { provider: 'acp-compact', model: 'compact-model' },
