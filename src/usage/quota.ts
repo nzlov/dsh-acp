@@ -163,10 +163,20 @@ export function parseAgyUsageOutput(stdout: string, provider: string, now = Date
   }
 }
 
+function hasGeminiBucket(group: QuotaGroup): boolean {
+  return group.buckets.some(bucket => /^gemini(?:[-_]|$)/i.test(bucket.id))
+}
+
+function hasGeminiName(group: QuotaGroup): boolean {
+  return /gemini/i.test(group.name)
+}
+
+export function isGeminiQuotaGroup(group: QuotaGroup): boolean {
+  return hasGeminiBucket(group) || hasGeminiName(group)
+}
+
 export function findGeminiSummary(view: QuotaView): GeminiQuotaSummary {
-  const group = view.groups.find(candidate => candidate.buckets.some(bucket => /^gemini(?:[-_]|$)/i.test(bucket.id)))
-    ?? view.groups.find(candidate => /gemini/i.test(candidate.name))
-    ?? view.groups[0]
+  const group = view.groups.find(hasGeminiBucket) ?? view.groups.find(hasGeminiName) ?? view.groups[0]
   if (!group) return {}
   return {
     group,

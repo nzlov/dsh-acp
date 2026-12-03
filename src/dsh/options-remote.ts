@@ -6,6 +6,14 @@ import { z, type ZodType } from 'zod'
 import { optionChangeSchema, optionViewSchema, type OptionChange, type OptionView } from '../options/options.js'
 import { quotaViewSchema, type QuotaView } from '../usage/quota.js'
 
+export const quotaSelectionChanged = 'dsh-acp/quota-selection-changed'
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface RemoteErrorDetailsMap {
+    [quotaSelectionChanged]: undefined
+  }
+}
+
 function codec(typeSymbol: string, schema: ZodType) {
   return { mode: 'strict' as const, typeSymbol, create: () => schema }
 }
@@ -18,6 +26,7 @@ const agent: TypertRemoteParameterSpec = {
 const change = codec('dsh-acp#OptionChange', optionChangeSchema.strict())
 const result = codec('dsh-acp#OptionView', optionViewSchema.nullable())
 const refreshFlag = codec('dsh-acp#RefreshQuota', z.boolean())
+const quotaProvider = codec('dsh-acp#QuotaProvider', z.string().regex(/\S/))
 const quotaResult = codec('dsh-acp#QuotaView', quotaViewSchema.nullable())
 const method = {
   service: 'acpOptions',
@@ -42,11 +51,15 @@ export const optionRemote = createTypertRemoteInfo({
     },
     'acpQuota/get': {
       ...quotaMethod,
-      parameters: [agent, { name: 'refresh', source: 'json', codec: refreshFlag, strictCodec: refreshFlag }],
+      parameters: [
+        agent,
+        { name: 'refresh', source: 'json', codec: refreshFlag, strictCodec: refreshFlag },
+        { name: 'provider', source: 'json', acceptsUndefined: true, codec: quotaProvider, strictCodec: quotaProvider },
+      ],
     },
   },
 }, z) as TypertRemoteInfo<{
   'acpOptions/list': TypertRemoteMethod<{ agentId: string }, OptionView | null>
   'acpOptions/select': TypertRemoteMethod<{ agentId: string; change: OptionChange }, OptionView | null>
-  'acpQuota/get': TypertRemoteMethod<{ agentId: string; refresh: boolean }, QuotaView | null>
+  'acpQuota/get': TypertRemoteMethod<{ agentId: string; refresh: boolean; provider?: string }, QuotaView | null>
 }>

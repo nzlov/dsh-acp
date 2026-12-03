@@ -5,18 +5,18 @@ import {
   MenuSurface, Switch, Tooltip, useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
-import { useCallback, useEffect, useId, useRef, useState, type ComponentType } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
 import type { ReportedCost } from '../usage/tokens.js'
 import type { AcpCostView } from '../usage/live-usage.js'
 import type { AcpOption, OptionChange, OptionValue, OptionView } from '../options/options.js'
 import { childSessionRemote } from '../dsh/child-session-remote.js'
-import { optionRemote } from '../dsh/options-remote.js'
+import { optionRemote, quotaSelectionChanged } from '../dsh/options-remote.js'
 import { registerChildSessions } from './child-sessions.js'
 import { liveToolActivityDefinition, replayToolActivityDefinition, replayToolEvidenceDefinition } from './tool-activity-client.js'
 import type { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {
-  findGeminiSummary, isFiveHourBucket, isWeeklyBucket, quotaTone,
+  findGeminiSummary, isFiveHourBucket, isGeminiQuotaGroup, isWeeklyBucket, quotaTone,
   type QuotaBucket, type QuotaTone, type QuotaView,
 } from '../usage/quota.js'
 import menuStyles from './options-menu.css'
@@ -25,7 +25,43 @@ const slot = 'conversation.input.right'
 const costSlot = 'conversation.composer.dock'
 const namespace = 'dsh-acp.options'
 const quotaRefreshAgeMs = 60_000
-const lastQuotaByProvider = new Map<string, QuotaView>()
+const quotaSelectionRetryDelays = [200, 600, 1500]
+interface QuotaCacheEntry {
+  request: number
+  view: QuotaView | null
+}
+
+const lastQuotaByProvider = new Map<string, QuotaCacheEntry>()
+// Keep unresolved sessions gated when their quota slot is recreated.
+const unconfirmedQuotaSessionLimit = 128
+const unconfirmedQuotaSessions = new Set<string>()
+let hasEvictedQuotaSession = false
+const quotaCacheListeners = new Set<() => void>()
+let quotaRequest = 0
+
+function markQuotaUnconfirmed(quotaKey: string): void {
+  unconfirmedQuotaSessions.delete(quotaKey)
+  unconfirmedQuotaSessions.add(quotaKey)
+  if (unconfirmedQuotaSessions.size > unconfirmedQuotaSessionLimit) {
+    unconfirmedQuotaSessions.delete(unconfirmedQuotaSessions.values().next().value!)
+    hasEvictedQuotaSession = true
+  }
+}
+
+function subscribeQuotaCache(listener: () => void): () => void {
+  quotaCacheListeners.add(listener)
+  return () => { quotaCacheListeners.delete(listener) }
+}
+
+function storeQuota(provider: string, request: number, view: QuotaView | null): void {
+  const cached = lastQuotaByProvider.get(provider)
+  if (cached && cached.request > request) return
+  const previous = cached?.view
+  const freshest = view && previous?.provider === provider && previous.fetchedAt >= view.fetchedAt ? previous : view
+  // Retain the request number for null results so older reads cannot repopulate a cleared entry.
+  lastQuotaByProvider.set(provider, { request, view: freshest })
+  for (const listener of quotaCacheListeners) listener()
+}
 
 const en = {
   settings: 'Options', retry: 'Retry',
@@ -89,7 +125,46 @@ interface ConfigActions {
 }
 
 interface QuotaActions {
-  get(refresh: boolean, signal: AbortSignal): Promise<QuotaView | null>
+  get(provider: string, refresh: boolean, signal: AbortSignal): Promise<QuotaView | null | typeof quotaSelectionChanged>
+}
+
+interface ModelDirectoryState {
+  current: { provider: string; model: string } | null
+  pending: { provider: string } | null
+}
+
+interface ObservableSnapshot<T> {
+  getSnapshot(): T
+  subscribe(listener: () => void): () => void
+}
+
+type ModelDirectoryStore = ObservableSnapshot<ModelDirectoryState>
+
+interface ModelDirectories {
+  directoryFor(sessionId: string): { store: ModelDirectoryStore }
+}
+
+function observeModelDirectories(ctx: Context): ObservableSnapshot<ModelDirectories | undefined> {
+  let directories: ModelDirectories | undefined
+  const listeners = new Set<() => void>()
+  function set(next: ModelDirectories | undefined) {
+    directories = next
+    for (const listener of listeners) listener()
+  }
+  ctx.inject(['modelDirectories'], scope => {
+    const service = scope.get('modelDirectories') as ModelDirectories
+    scope.effect(() => {
+      set(service)
+      return () => { if (directories === service) set(undefined) }
+    }, 'dsh-acp: observe model directories')
+  })
+  return {
+    getSnapshot: () => directories,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
 }
 
 interface SessionStateSlice {
@@ -106,6 +181,7 @@ interface SlotProps extends ConfigActions {
 }
 
 interface QuotaSlotProps extends QuotaActions {
+  modelDirectories: ObservableSnapshot<ModelDirectories | undefined>
   sessionId: string
   useProjection(key: 'modelSelection'): ModelSelectionProjection | undefined
   useAccess(action: string): boolean | undefined
@@ -135,7 +211,7 @@ interface ClientContext extends Context {
       id: string
       order?: number
       locale: string
-      inject(sessionId: string): QuotaActions
+      inject(sessionId: string): QuotaActions & Pick<QuotaSlotProps, 'modelDirectories'>
     }, component: ComponentType<QuotaSlotProps>): () => void
     register(entry: {
       name: typeof costSlot
@@ -168,7 +244,8 @@ export async function apply(context: Context): Promise<void> {
     conversation?.events.register(replayToolActivityDefinition)
   })
   ctx.inject(['remote.acpOptions'], scope => registerOptions(scope as ClientContext))
-  ctx.inject(['remote.acpQuota'], scope => registerQuota(scope as ClientContext))
+  const modelDirectories = observeModelDirectories(ctx)
+  ctx.inject(['remote.acpQuota'], scope => registerQuota(scope as ClientContext, modelDirectories))
   ctx.inject(['sidebarRight', 'sidebarRightTabs', 'remote.acpChildSession'], registerChildSessions)
   ctx.slots.inject(costSlot, () => ctx.slots.register({
     name: costSlot, id: 'dsh-acp-reported-cost', locale: namespace, order: 10,
@@ -207,14 +284,18 @@ function registerOptions(ctx: ClientContext): void {
   }, OptionsSlot))
 }
 
-function registerQuota(ctx: ClientContext): void {
+function registerQuota(ctx: ClientContext, modelDirectories: QuotaSlotProps['modelDirectories']): void {
   ctx.slots.inject(slot, () => ctx.slots.register({
     name: slot, id: 'dsh-acp-quota', order: -10, locale: namespace,
     inject(sessionId) {
       return {
-        get: async (refresh, signal) => {
-          const result = await optionRemote.methods['acpQuota/get'].invoke(ctx.remote, { agentId: sessionId, refresh }, signal)
-          if (!result.ok) throw new Error(result.error.message)
+        modelDirectories,
+        get: async (provider, refresh, signal) => {
+          const result = await optionRemote.methods['acpQuota/get'].invoke(ctx.remote, { agentId: sessionId, refresh, provider }, signal)
+          if (!result.ok) {
+            if (result.error.code === quotaSelectionChanged) return quotaSelectionChanged
+            throw new Error(result.error.message)
+          }
           return result.value
         },
       }
@@ -232,13 +313,26 @@ function OptionsSlot({ sessionId, useProjection, useAccess, t, list, select }: S
     t={t} list={list} select={select} writable={selectable && canPrompt} />
 }
 
-function QuotaSlot({ sessionId, useProjection, useAccess, useSession, t, get }: QuotaSlotProps) {
-  const selected = useProjection('modelSelection')?.next
+function QuotaSlot({ sessionId, modelDirectories, useProjection, useAccess, useSession, t, get }: QuotaSlotProps) {
+  const directories = useSyncExternalStore(modelDirectories.subscribe, modelDirectories.getSnapshot)
+  const directory = useMemo(() => directories?.directoryFor(sessionId).store, [directories, sessionId])
+  const projected = useProjection('modelSelection')?.next
+  const projectedProvider = projected?.provider
+  const model = useSyncExternalStore(
+    useCallback(listener => directory?.subscribe(listener) ?? (() => {}), [directory]),
+    useCallback(() => directory?.getSnapshot(), [directory]),
+  )
+  const provider = directory ? model?.current?.provider : projectedProvider
   const readable = useAccess('acpQuota/get') !== false
   const running = useSession?.(state => state.running) ?? false
-  if (!readable || !selected || !selected.provider.startsWith('acp-')) return null
-  return <QuotaControls key={JSON.stringify([sessionId, selected.provider])}
-    provider={selected.provider} running={running} t={t} get={get} />
+  if (!readable || !provider?.startsWith('acp-')) return null
+  if (model?.pending && model.pending.provider !== provider) return null
+  if (projectedProvider !== undefined && projectedProvider !== provider) return null
+  const selectionKey = JSON.stringify([projectedProvider, projected?.model, model?.current?.model, Boolean(model?.pending)])
+  const quotaKey = JSON.stringify([sessionId, provider])
+  return <QuotaControls key={quotaKey}
+    provider={provider} quotaKey={quotaKey} selectionKey={selectionKey} directory={directory}
+    running={running} t={t} get={get} />
 }
 
 export function choiceName(optionId: string, { id, name }: { id: string; name: string }, t: Translator): string {
@@ -282,9 +376,10 @@ export function formatQuotaSummary(view: QuotaView, t: Translator): string {
 }
 
 export function formatQuotaTooltip(view: QuotaView, t: Translator): string {
-  const { fiveHour, weekly } = findGeminiSummary(view)
-  if (!fiveHour && !weekly) return t('quotaTitle')
-  return `${t('quotaTooltipPrefix')} · ${formatQuotaSummary(view, t)}`
+  const { group } = findGeminiSummary(view)
+  if (!group) return t('quotaTitle')
+  const label = isGeminiQuotaGroup(group) ? t('quotaTooltipPrefix') : quotaGroupName(group.name, t)
+  return group.buckets.length > 0 ? `${label} · ${formatQuotaSummary(view, t)}` : label
 }
 
 export function formatQuotaReset(resetTime: string, now: number, t: Translator): string {
@@ -337,14 +432,25 @@ function formatUpdatedClock(timestamp: number): string {
   return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(timestamp))
 }
 
-function QuotaControls({ provider, running, t, get }: QuotaActions & { provider: string; running: boolean; t: Translator }) {
-  const [view, setView] = useState<QuotaView | null>(() => lastQuotaByProvider.get(provider) ?? null)
-  const [supported, setSupported] = useState<boolean | undefined>(() => lastQuotaByProvider.has(provider) ? true : undefined)
+function QuotaControls({ provider, quotaKey, selectionKey, directory, running, t, get }: QuotaActions & {
+  provider: string
+  quotaKey: string
+  selectionKey: string
+  directory: ModelDirectoryStore | undefined
+  running: boolean
+  t: Translator
+}) {
+  const cached = useSyncExternalStore(subscribeQuotaCache, useCallback(() => lastQuotaByProvider.get(provider), [provider]))
+  // Once unconfirmed entries have been evicted, new slots need their own RPC before showing cached quota.
+  const [mismatched, setMismatched] = useState(() => hasEvictedQuotaSession || unconfirmedQuotaSessions.has(quotaKey))
+  const view = !mismatched && cached?.view?.provider === provider ? cached.view : undefined
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string>()
+  const [failure, setFailure] = useState<{ request: number; message: string }>()
+  const error = failure && failure.request > (cached?.request ?? 0) ? failure.message : undefined
   const [open, setOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())
   const inflight = useRef<AbortController>()
+  const retryTimer = useRef<ReturnType<typeof setTimeout>>()
   const wasRunning = useRef(running)
   const root = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -353,70 +459,75 @@ function QuotaControls({ provider, running, t, get }: QuotaActions & { provider:
   const anchorName = `--dsh-acp-quota-${panelId.replaceAll(':', '')}`
   useDismissOnOutsidePointer(root, open, setOpen, panel)
 
-  const load = useCallback((refresh: boolean) => {
+  const load = useCallback(function loadQuota(refresh: boolean, attempt = 0) {
+    clearTimeout(retryTimer.current)
     inflight.current?.abort()
     const controller = new AbortController()
     inflight.current = controller
     setLoading(true)
-    if (refresh) setError(undefined)
-    void get(refresh, controller.signal).then(
-      value => {
-        if (controller.signal.aborted) return
-        if (value === null) {
-          lastQuotaByProvider.delete(provider)
-          setSupported(false)
-          setView(null)
-          setError(undefined)
+    if (refresh) setFailure(undefined)
+    const request = ++quotaRequest
+    void get(provider, refresh, controller.signal).then(
+      next => {
+        if (controller.signal.aborted || inflight.current !== controller) return
+        setFailure(undefined)
+        if (next === quotaSelectionChanged || (next && next.provider !== provider)) {
+          markQuotaUnconfirmed(quotaKey)
+          setMismatched(true)
           setOpen(false)
-        } else {
-          lastQuotaByProvider.set(provider, value)
-          setSupported(true)
-          setView(value)
-          setError(undefined)
-          setNow(Date.now())
+          const delay = quotaSelectionRetryDelays[attempt]
+          if (delay !== undefined) retryTimer.current = setTimeout(() => loadQuota(false, attempt + 1), delay)
+          return
         }
+        unconfirmedQuotaSessions.delete(quotaKey)
+        if (next !== null) setMismatched(false)
+        storeQuota(provider, request, next)
+        setNow(Date.now())
       },
       reason => {
-        if (controller.signal.aborted) return
-        setSupported(true)
-        setError(reason instanceof Error ? reason.message : String(reason))
+        if (controller.signal.aborted || inflight.current !== controller) return
+        setFailure({ request, message: reason instanceof Error ? reason.message : String(reason) })
       },
     ).finally(() => {
       if (inflight.current === controller) inflight.current = undefined
       if (!controller.signal.aborted) setLoading(false)
     })
-  }, [get, provider])
+  }, [get, provider, quotaKey])
 
-  useEffect(() => {
+  // Selection can settle on a different model of the same provider.
+  useLayoutEffect(() => {
     load(false)
-    return () => { inflight.current?.abort() }
-  }, [load])
+    return () => {
+      clearTimeout(retryTimer.current)
+      inflight.current?.abort()
+    }
+  }, [load, selectionKey, directory])
 
   useEffect(() => {
-    if (wasRunning.current && !running && supported !== false) {
-      load(false)
-    }
+    if (wasRunning.current && !running && (cached?.view !== null || mismatched)) load(false)
     wasRunning.current = running
-  }, [running, supported, load])
+  }, [running, cached, mismatched, load])
+
+  const visible = Boolean(view || error)
+  useEffect(() => {
+    if (!visible) setOpen(false)
+  }, [visible])
 
   useEffect(() => {
     if (!open) return
     panel.current?.focus()
     setNow(Date.now())
-    if (!view || Date.now() - view.fetchedAt >= quotaRefreshAgeMs) {
-      load(false)
-    }
     const timer = setInterval(() => setNow(Date.now()), 60_000)
     return () => clearInterval(timer)
-  }, [open, view, load])
+  }, [open])
 
-  if (supported === false) return null
-  if (!view && !error) return null
+  if (!visible) return null
 
   const summary = view ? formatQuotaSummary(view, t) : t('quotaUnavailable')
   const { fiveHour, weekly } = view ? findGeminiSummary(view) : {}
-  const tone: QuotaTone = view ? summaryTone(view) : 'warning'
-  const tooltip = view ? formatQuotaTooltip(view, t) : (error ?? t('quotaUnavailable'))
+  const tone = view ? summaryTone(view) : 'warning'
+  const description = view ? formatQuotaTooltip(view, t) : summary
+  const tooltip = error ? `${description} · ${error}` : description
   const refreshLabel = loading
     ? t('quotaLoading')
     : view ? `${t('refresh')} · ${t('quotaUpdatedAt')} ${formatUpdatedClock(view.fetchedAt)}` : t('refresh')
@@ -449,10 +560,13 @@ function QuotaControls({ provider, running, t, get }: QuotaActions & { provider:
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        onClick={() => setOpen(value => !value)}
+        onClick={() => {
+          if (!open && !loading && view && Date.now() - view.fetchedAt >= quotaRefreshAgeMs) load(false)
+          setOpen(!open)
+        }}
       >
         <IconGaugeOutlineRegular size={14} className="dsh-acp-quota-icon" aria-hidden />
-        {view && (fiveHour || weekly)
+        {fiveHour || weekly
           ? <span className="dsh-acp-quota-readings">
             {fiveHour && <span className="dsh-acp-quota-reading" data-tone={quotaTone(fiveHour.remainingPercent)}>
               <span className="dsh-acp-quota-unit">{t('quotaShort5h')}</span>

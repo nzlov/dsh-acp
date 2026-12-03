@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
+import { Context } from '@deepseek-ai/cordis'
+import { quotaSelectionChanged } from '../../lib/dsh/options-remote.js'
 
-async function loadClientModule() {
+async function loadClientModule(react = {}) {
   const source = await readFile(new URL('../../lib/client.js', import.meta.url), 'utf8')
   let loaded
   const fakeRequire = id => {
@@ -14,10 +16,11 @@ async function loadClientModule() {
         useId: () => 'id',
         useRef: init => ({ current: init }),
         useState: init => [typeof init === 'function' ? init() : init, () => {}],
+        ...react,
       }
     }
     if (id === 'react/jsx-runtime') {
-      const element = (type, props) => ({ type, props })
+      const element = (type, props, key) => ({ type, props, key })
       return { jsx: element, jsxs: element }
     }
     if (id === 'react-dom') return { createPortal: node => node }
@@ -52,6 +55,8 @@ async function loadClientModule() {
     Math,
     Number,
     String,
+    setTimeout,
+    clearTimeout,
     clearInterval,
     setInterval,
   }
@@ -84,7 +89,9 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
       },
     },
     effect(fn) { fn() },
-    inject(deps, callback) { if (!deps.includes('sidebarRight')) callback(ctx) },
+    inject(deps, callback) {
+      if (!deps.includes('sidebarRight') && !deps.includes('modelDirectories')) callback(ctx)
+    },
   }
   await client.apply(ctx)
   const zh = key => dictionaries.zh[key]
@@ -204,4 +211,484 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
   assert.equal(live.props.children, `本次请求已完成调用 2 · 350 tokens · 估算费用 ${new Intl.NumberFormat().format(0.012)} USD`)
   assert.equal(renderCost({ useProjection: () => ({ cost: { amount: 1, currency: 'credits' } }), t: en }).props.children,
     'Agent-reported session cost 1 credits')
+})
+
+function createQuotaRenderer() {
+  let active
+  const hook = () => active.hooks[active.index++] ??= {}
+  const same = (a, b) => a?.length === b.length && b.every((value, index) => Object.is(a[index], value))
+  function effect(run, deps) {
+    const state = hook()
+    if (same(state.deps, deps)) return
+    state.deps = deps
+    active.effects.push(() => {
+      state.cleanup?.()
+      state.cleanup = run()
+    })
+  }
+  const react = {
+    useMemo(factory, deps) {
+      const state = hook()
+      if (!same(state.deps, deps)) Object.assign(state, { value: factory(), deps })
+      return state.value
+    },
+    useEffect: effect,
+    useLayoutEffect: effect,
+    useCallback(fn, deps) {
+      const state = hook()
+      if (!same(state.deps, deps)) Object.assign(state, { value: fn, deps })
+      return state.value
+    },
+    useRef(init) {
+      const state = hook()
+      return state.ref ??= { current: init }
+    },
+    useState(init) {
+      const state = hook()
+      if (!state.set) {
+        const { invalidate } = active
+        state.value = typeof init === 'function' ? init() : init
+        state.set = update => {
+          const next = typeof update === 'function' ? update(state.value) : update
+          if (!Object.is(state.value, next)) {
+            state.value = next
+            invalidate()
+          }
+        }
+      }
+      return [state.value, state.set]
+    },
+    useSyncExternalStore(subscribe, getSnapshot) {
+      const { invalidate } = active
+      effect(() => subscribe(invalidate), [subscribe])
+      return getSnapshot()
+    },
+  }
+
+  function mount(component, props) {
+    let dirty = true
+    let mounted = true
+    let tree
+    let child
+    const instance = key => ({ key, hooks: [], effects: [], invalidate: () => { dirty = true } })
+    const root = instance()
+    const cleanup = component => component?.hooks.forEach(hook => hook.cleanup?.())
+    function render(state, renderComponent, props) {
+      active = state
+      state.index = 0
+      return renderComponent(props)
+    }
+    function redraw() {
+      while (dirty) {
+        dirty = false
+        const node = render(root, component, props)
+        if (node?.key !== child?.key) {
+          cleanup(child)
+          child = node && instance(node.key)
+        }
+        tree = node ? render(child, node.type, node.props) : null
+        for (const state of [root, child]) state?.effects.splice(0).forEach(run => run())
+      }
+      return tree
+    }
+    redraw()
+    return {
+      redraw,
+      projectionChanged: root.invalidate,
+      unmount() {
+        if (!mounted) return
+        mounted = false
+        cleanup(child)
+        cleanup(root)
+      },
+    }
+  }
+  return { react, mount }
+}
+
+function modelDirectory(current) {
+  let snapshot = { current, pending: null }
+  const listeners = new Set()
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    set(current, pending = null) {
+      snapshot = { current, pending }
+      for (const listener of listeners) listener()
+    },
+  }
+}
+
+async function quotaClient(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const renderer = createQuotaRenderer()
+  const client = await loadClientModule(renderer.react)
+  const stores = new Map()
+  const cordis = new Context()
+  t.after(() => cordis.fiber.dispose())
+  const requests = []
+  let directoriesScope
+  let quota
+  let en
+  const ctx = {
+    remote: {
+      async $mount() { return () => {} },
+      acpQuota: {
+        get(sessionId, refresh, provider, signal) {
+          const response = Promise.withResolvers()
+          requests.push({ sessionId, refresh, provider, signal, ...response })
+          return response.promise
+        },
+      },
+    },
+    locale: { register(_name, dictionaries) { en = dictionaries.en } },
+    slots: {
+      inject(_name, register) { register() },
+      register(entry, component) { if (entry.id === 'dsh-acp-quota') quota = { entry, component } },
+    },
+    effect(fn) { fn() },
+    inject(deps, callback) {
+      if (deps.includes('modelDirectories')) directoriesScope = cordis.inject(deps, callback)
+      else if (!deps.includes('sidebarRight')) callback(ctx)
+    },
+  }
+  await client.apply(ctx)
+  return {
+    requests,
+    async provideDirectories() {
+      const dispose = cordis.provide('modelDirectories', { directoryFor: sessionId => ({ store: stores.get(sessionId) }) })
+      await directoriesScope
+      return dispose
+    },
+    mount(sessionId, initial = null, directory) {
+      if (directory) stores.set(sessionId, directory)
+      let next = initial
+      let running = false
+      const slot = renderer.mount(quota.component, {
+        ...quota.entry.inject(sessionId), sessionId,
+        useProjection: () => ({ next }),
+        useAccess: () => true,
+        useSession: selector => selector({ running }),
+        t: key => en[key],
+      })
+      t.after(slot.unmount)
+      return {
+        redraw: slot.redraw,
+        unmount: slot.unmount,
+        setRunning(value) {
+          running = value
+          slot.projectionChanged()
+        },
+        project(selection) {
+          next = selection
+          slot.projectionChanged()
+        },
+      }
+    },
+  }
+}
+
+const model = provider => ({ provider, model: 'fixture' })
+const agy = model('acp-agy')
+const other = model('acp-other')
+const codex = model('acp-codex')
+const native = model('deepseek')
+const timestamp = Date.now()
+function quotaView(provider, percent, fetchedAt = timestamp) {
+  return {
+    provider, fetchedAt,
+    groups: [{
+      name: provider === agy.provider ? 'Gemini Models' : 'Team Models',
+      buckets: [{ id: '5h', name: 'Five-hour limit', window: '5h', remainingFraction: percent / 100, remainingPercent: percent }],
+    }],
+  }
+}
+
+async function answer(request, value) {
+  request.resolve({ ok: true, value })
+  await new Promise(setImmediate)
+}
+
+async function failQuota(request, code, message) {
+  request.resolve({ ok: false, error: { code, message } })
+  await new Promise(setImmediate)
+}
+
+function quotaTrigger(slot) {
+  const tooltip = slot.redraw()?.props.children[0]
+  const button = tooltip?.props.children
+  if (button) assert.equal(tooltip.props.label, button.props['aria-label'])
+  return button?.props
+}
+
+test('quota follows the host default, hides through pending provider switches, and reloads on projection convergence', async t => {
+  const { mount, provideDirectories, requests } = await quotaClient(t)
+  await provideDirectories()
+  const directory = modelDirectory(agy)
+  const blank = mount('default', null, directory)
+  const initial = requests.at(-1)
+  assert.equal(initial.provider, agy.provider)
+  await answer(initial, quotaView(agy.provider, 71))
+  assert.equal(quotaTrigger(blank)['aria-label'], 'Gemini quota · 5h 71%')
+
+  const slot = mount('converging', null, directory)
+  await failQuota(requests.at(-1), quotaSelectionChanged, 'The host selection is catching up')
+  assert.equal(quotaTrigger(slot), undefined)
+  assert.equal(quotaTrigger(blank)['aria-label'], 'Gemini quota · 5h 71%')
+  slot.project(agy)
+  assert.equal(quotaTrigger(slot), undefined)
+  assert.equal(requests.length, 3)
+  await answer(requests.at(-1), quotaView(agy.provider, 71))
+  assert.equal(quotaTrigger(slot)['aria-label'], 'Gemini quota · 5h 71%')
+
+  directory.set(agy, other)
+  assert.equal(quotaTrigger(slot), undefined)
+  assert.equal(quotaTrigger(blank), undefined)
+  assert.equal(requests.length, 3)
+  directory.set(other, other)
+  assert.equal(quotaTrigger(slot), undefined)
+  slot.project(other)
+  directory.set(other)
+  assert.equal(quotaTrigger(slot), undefined)
+  assert.equal(requests.at(-1).provider, other.provider)
+  await answer(requests.at(-1), quotaView(other.provider, 43))
+  assert.equal(quotaTrigger(slot)['aria-label'], 'Team Models · 5h 43%')
+})
+
+test('quota hides for unsupported ACP and native selections and ignores stale or mismatched responses', async t => {
+  const { mount, requests } = await quotaClient(t)
+  const slot = mount('switch', agy)
+  await answer(requests.at(-1), quotaView(agy.provider, 81))
+  assert.equal(quotaTrigger(slot)['aria-label'], 'Gemini quota · 5h 81%')
+
+  slot.project(other)
+  assert.equal(quotaTrigger(slot), undefined)
+  const old = requests.at(-1)
+  assert.equal(old.provider, other.provider)
+  slot.project(codex)
+  assert.equal(quotaTrigger(slot), undefined)
+  assert.equal(old.signal.aborted, true)
+  assert.equal(requests.at(-1).provider, codex.provider)
+  await answer(requests.at(-1), quotaView(agy.provider, 12))
+  assert.equal(quotaTrigger(slot), undefined)
+  await answer(old, quotaView(other.provider, 31))
+  assert.equal(quotaTrigger(slot), undefined)
+
+  const count = requests.length
+  slot.project(native)
+  assert.equal(quotaTrigger(slot), undefined)
+  t.mock.timers.tick(10_000)
+  assert.equal(requests.length, count)
+  slot.project(codex)
+  assert.equal(quotaTrigger(slot), undefined)
+  await answer(requests.at(-1), null)
+  assert.equal(quotaTrigger(slot), undefined)
+  slot.project(other)
+  assert.equal(quotaTrigger(slot), undefined)
+  await answer(requests.at(-1), quotaView(other.provider, 41))
+  assert.equal(quotaTrigger(slot)['aria-label'], 'Team Models · 5h 41%')
+  slot.project(agy)
+  assert.equal(quotaTrigger(slot)['aria-label'], 'Gemini quota · 5h 81%')
+  slot.project(native)
+  assert.equal(quotaTrigger(slot), undefined)
+  slot.project(other)
+  assert.equal(quotaTrigger(slot)['aria-label'], 'Team Models · 5h 41%')
+})
+
+test('same-provider requests preserve newer cache entries, including unsupported results', async t => {
+  const { mount, requests } = await quotaClient(t)
+  const first = mount('first', agy)
+  const old = requests.at(-1)
+  const noQuota = mount('no-quota', agy)
+  const oldNull = requests.at(-1)
+  const second = mount('second', agy)
+  await answer(requests.at(-1), quotaView(agy.provider, 77, timestamp + 1))
+  await answer(oldNull, null)
+  assert.equal(quotaTrigger(noQuota)['aria-label'], 'Gemini quota · 5h 77%')
+  await answer(old, quotaView(agy.provider, 20))
+  assert.equal(quotaTrigger(first)['aria-label'], 'Gemini quota · 5h 77%')
+  assert.equal(quotaTrigger(second)['aria-label'], 'Gemini quota · 5h 77%')
+
+  const cached = mount('cached', agy)
+  assert.equal(quotaTrigger(cached)['aria-label'], 'Gemini quota · 5h 77%')
+  await failQuota(requests.at(-1), 'dsh-acp/quota-unavailable', 'Temporarily unavailable')
+  assert.equal(quotaTrigger(cached)['aria-label'], 'Gemini quota · 5h 77% · Temporarily unavailable')
+
+  mount('old-pending', agy)
+  const older = requests.at(-1)
+  cached.project(other)
+  assert.equal(quotaTrigger(cached), undefined)
+  cached.project(agy)
+  assert.equal(quotaTrigger(cached)['aria-label'], 'Gemini quota · 5h 77%')
+  await answer(requests.at(-1), null)
+  assert.equal(quotaTrigger(cached), undefined)
+  await answer(older, quotaView(agy.provider, 80, timestamp + 2))
+  assert.equal(quotaTrigger(first), undefined)
+  assert.equal(quotaTrigger(mount('after-null', agy)), undefined)
+  await answer(requests.at(-1), quotaView(agy.provider, 90, timestamp + 3))
+  assert.equal(quotaTrigger(first)['aria-label'], 'Gemini quota · 5h 90%')
+  assert.equal(quotaTrigger(cached)['aria-label'], 'Gemini quota · 5h 90%')
+  mount('refresh-with-old-data', agy)
+  await answer(requests.at(-1), quotaView(agy.provider, 91, timestamp + 2))
+  assert.equal(quotaTrigger(first)['aria-label'], 'Gemini quota · 5h 90%')
+})
+
+test('an existing quota slot follows late Cordis model directories and returns to its projection on unload', async t => {
+  const { mount, provideDirectories, requests } = await quotaClient(t)
+  const directory = modelDirectory(agy)
+  const slot = mount('service-lifecycle', null, directory)
+  assert.equal(quotaTrigger(slot), undefined)
+  assert.equal(requests.length, 0)
+
+  const unload = await provideDirectories()
+  assert.equal(quotaTrigger(slot), undefined)
+  await answer(requests.at(-1), quotaView(agy.provider, 68))
+  assert.equal(quotaTrigger(slot)['aria-label'], 'Gemini quota · 5h 68%')
+  directory.set(agy, other)
+  assert.equal(quotaTrigger(slot), undefined)
+
+  slot.project(agy)
+  await unload()
+  assert.equal(quotaTrigger(slot)['aria-label'], 'Gemini quota · 5h 68%')
+  assert.equal(requests.length, 2)
+})
+
+test('a selection mismatch can retry after a turn and a genuine first failure exposes a retry action', async t => {
+  const { mount, requests } = await quotaClient(t)
+  const slot = mount('retry', agy)
+  await failQuota(requests.at(-1), quotaSelectionChanged, 'The host selection is catching up')
+  assert.equal(quotaTrigger(slot), undefined)
+  slot.setRunning(true)
+  assert.equal(quotaTrigger(slot), undefined)
+  slot.setRunning(false)
+  assert.equal(quotaTrigger(slot), undefined)
+  assert.equal(requests.length, 2)
+
+  await failQuota(requests.at(-1), 'dsh-acp/quota-unavailable', 'Temporarily unavailable')
+  const trigger = quotaTrigger(slot)
+  assert.equal(trigger['aria-label'], 'Quota unavailable · Temporarily unavailable')
+  trigger.onClick()
+  const alert = slot.redraw().props.children[1].props.children[1]
+  assert.equal(alert.props.role, 'alert')
+  alert.props.children[1].props.onClick()
+  assert.equal(requests.at(-1).refresh, true)
+  await answer(requests.at(-1), quotaView(agy.provider, 80))
+  assert.equal(quotaTrigger(slot)['aria-label'], 'Gemini quota · 5h 80%')
+})
+
+test('an idle quota slot retries a selection mismatch without a model update and waits for its own confirmation', async t => {
+  const { mount, provideDirectories, requests } = await quotaClient(t)
+  await provideDirectories()
+  const directory = modelDirectory(agy)
+  const idle = mount('idle', agy, directory)
+  await failQuota(requests.at(-1), quotaSelectionChanged, 'The selection is catching up')
+  assert.equal(quotaTrigger(idle), undefined)
+
+  const otherSession = mount('other-session', agy, modelDirectory(agy))
+  await answer(requests.at(-1), quotaView(agy.provider, 61))
+  assert.equal(quotaTrigger(otherSession)['aria-label'], 'Gemini quota · 5h 61%')
+  assert.equal(quotaTrigger(idle), undefined)
+
+  t.mock.timers.tick(199)
+  assert.equal(requests.length, 2)
+  t.mock.timers.tick(1)
+  assert.equal(requests.length, 3)
+  const retry = requests.at(-1)
+  assert.equal(retry.sessionId, 'idle')
+  assert.equal(retry.provider, agy.provider)
+  assert.equal(retry.refresh, false)
+  await answer(retry, quotaView(agy.provider, 82, timestamp + 1))
+  assert.equal(quotaTrigger(idle)['aria-label'], 'Gemini quota · 5h 82%')
+  t.mock.timers.tick(10_000)
+  assert.equal(requests.length, 3)
+})
+
+test('reopening a mismatched session waits for its own quota response before displaying shared quota', async t => {
+  const { mount, requests } = await quotaClient(t)
+  const original = mount('reopened', agy)
+  await failQuota(requests.at(-1), quotaSelectionChanged, 'The selection is catching up')
+  assert.equal(quotaTrigger(original), undefined)
+  original.unmount()
+
+  const otherSession = mount('other-session', agy)
+  await answer(requests.at(-1), quotaView(agy.provider, 63))
+  assert.equal(quotaTrigger(otherSession)['aria-label'], 'Gemini quota · 5h 63%')
+
+  t.mock.timers.tick(10_000)
+  assert.equal(requests.length, 2)
+  const reopened = mount('reopened', agy)
+  assert.equal(requests.length, 3)
+  assert.equal(requests.at(-1).sessionId, 'reopened')
+  assert.equal(quotaTrigger(reopened), undefined)
+  await answer(requests.at(-1), quotaView(agy.provider, 84, timestamp + 1))
+  assert.equal(quotaTrigger(reopened)['aria-label'], 'Gemini quota · 5h 84%')
+})
+
+test('evicting unconfirmed quota markers still requires a session response on remount', async t => {
+  const { mount, requests } = await quotaClient(t)
+  const confirmed = mount('confirmed', agy)
+  await answer(requests.at(-1), quotaView(agy.provider, 63))
+  for (let index = 0; index < 128; index++) {
+    const slot = mount(`unconfirmed-${index}`, agy)
+    await failQuota(requests.at(-1), quotaSelectionChanged, 'The selection is catching up')
+    slot.unmount()
+  }
+
+  const overflow = mount('overflow', agy)
+  assert.equal(quotaTrigger(overflow)['aria-label'], 'Gemini quota · 5h 63%')
+  await failQuota(requests.at(-1), quotaSelectionChanged, 'The selection is catching up')
+  overflow.unmount()
+
+  const reopened = mount('unconfirmed-0', agy)
+  assert.equal(quotaTrigger(reopened), undefined)
+  await answer(requests.at(-1), quotaView(agy.provider, 86, timestamp + 1))
+  assert.equal(quotaTrigger(reopened)['aria-label'], 'Gemini quota · 5h 86%')
+  assert.equal(quotaTrigger(confirmed)['aria-label'], 'Gemini quota · 5h 86%')
+})
+
+test('a persistent quota selection mismatch stops after three retries and stays hidden', async t => {
+  const { mount, requests } = await quotaClient(t)
+  const slot = mount('still-mismatched', agy)
+  await failQuota(requests[0], quotaSelectionChanged, 'The selection is catching up')
+  for (const [index, delay] of [200, 600, 1500].entries()) {
+    assert.equal(quotaTrigger(slot), undefined)
+    t.mock.timers.tick(delay - 1)
+    assert.equal(requests.length, index + 1)
+    t.mock.timers.tick(1)
+    assert.equal(requests.length, index + 2)
+    await failQuota(requests.at(-1), quotaSelectionChanged, 'The selection is catching up')
+  }
+  t.mock.timers.tick(60_000)
+  assert.equal(requests.length, 4)
+  assert.equal(quotaTrigger(slot), undefined)
+})
+
+test('same-provider selection settlement rechecks immediately and unsupported quota leaves a mismatched slot hidden', async t => {
+  const { mount, provideDirectories, requests } = await quotaClient(t)
+  await provideDirectories()
+  const directory = modelDirectory(agy)
+  directory.set(agy, agy)
+  const slot = mount('pending', agy, directory)
+  await failQuota(requests[0], quotaSelectionChanged, 'The selection is catching up')
+  assert.equal(quotaTrigger(slot), undefined)
+
+  directory.set(agy)
+  assert.equal(quotaTrigger(slot), undefined)
+  assert.equal(requests.length, 2)
+  await answer(requests.at(-1), null)
+  t.mock.timers.tick(10_000)
+  assert.equal(requests.length, 2)
+  assert.equal(quotaTrigger(slot), undefined)
+
+  mount('other-session', agy, modelDirectory(agy))
+  await answer(requests.at(-1), quotaView(agy.provider, 72))
+  assert.equal(quotaTrigger(slot), undefined)
+  directory.set({ ...agy, model: 'confirmed-model' })
+  assert.equal(quotaTrigger(slot), undefined)
+  assert.equal(requests.length, 4)
+  await answer(requests.at(-1), quotaView(agy.provider, 83, timestamp + 1))
+  assert.equal(quotaTrigger(slot)['aria-label'], 'Gemini quota · 5h 83%')
 })

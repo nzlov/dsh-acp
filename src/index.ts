@@ -1,4 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { Session } from '@deepseek-ai/dsh-session'
+import type { BackendQuota } from './acp/backend.js'
 import { Config } from './config.js'
 import { installAcpCommands } from './dsh/commands.js'
 import { AcpOptionsController } from './dsh/options-controller.js'
@@ -104,15 +106,26 @@ export function apply(ctx: Context, config: Config): void {
       quotaFor: provider => adapter.routes.get(provider)?.backend.quota,
     })
   })
+  const turnQuotas = new WeakMap<Session, Set<BackendQuota>>()
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'assistant/message' || event.type === 'assistant/attempt') {
+      // Request context is retained across turns, so only sample it when a request settles.
+      const provider = session.requestContext()?.provider
+      const quota = provider && adapter.routes.get(provider)?.backend.quota
+      if (quota) {
+        const quotas = turnQuotas.get(session) ?? new Set<BackendQuota>()
+        quotas.add(quota)
+        turnQuotas.set(session, quotas)
+      }
+      return
+    }
     if (event.type === 'model/selection' || event.type === 'approval/policy' || String(event.type) === 'permission/preset') {
       void adapter.router.discardIdle(session.id)
       return
     }
     if (event.type !== 'turn/end') return
-    const provider = session.requestContext()?.provider ?? ctx.agents.get(session.id)?.model.current()?.provider
-    const route = provider ? adapter.routes.get(provider) : undefined
-    route?.backend.quota?.invalidate()
+    for (const quota of turnQuotas.get(session) ?? []) quota.invalidate()
+    turnQuotas.delete(session)
     void adapter.restartRecovery?.end(session.id, event.data.turn, event.data.reason)
       .catch(error => ctx.logger.warn('dsh-acp: 无法清理重启恢复记录', error))
     if (event.data.reason.kind !== 'completed') void adapter.router.discardIdle(session.id, event.data.turn)

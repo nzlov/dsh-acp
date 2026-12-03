@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
@@ -13,6 +13,144 @@ const hostTestOptions = {
   skip: !hostLocation && 'Set DSH_ACP_TEST_HOST to the absolute path to the installed DSH package.json',
   timeout: 30_000,
 }
+
+test('stock DSH dispatches quota requests only to the selected ACP provider', hostTestOptions, async t => {
+  const stock = useDshHost(hostLocation)
+  const ACP = await import('../../lib/index.js')
+  const { quotaSelectionChanged } = await import('../../lib/dsh/options-remote.js')
+  const { Context } = await stock('cordis')
+  const { createUserMessage } = await stock('dsh-llm')
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-quota-integration-'))
+  const readsPath = join(directory, 'quota-reads.jsonl')
+  const ctx = new Context()
+  t.after(async () => {
+    await ctx.fiber.dispose()
+    await rm(directory, { force: true, recursive: true })
+  })
+
+  const install = async name => {
+    const plugin = await stock(name)
+    await ctx.plugin(plugin.default ?? plugin).await()
+  }
+  for (const name of [
+    'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm',
+    'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop', 'dsh-typert-registry',
+  ]) await install(name)
+  ctx.provide('sessionController', {})
+  ctx.provide('remoteAccess', {})
+  await install('dsh-api-gateway')
+  ctx.typert.lookups.configure('agent', id => ctx.agents.get(id))
+
+  const agy = { provider: 'acp-agy', model: 'agy-model' }
+  const secondary = { provider: 'acp-agy-secondary', model: 'agy-model' }
+  const codex = { provider: 'acp-codex', model: 'codex-model' }
+  const agents = [{ id: 'codex', command: process.execPath, args: [fixture, 'codex', directory], tools: false }]
+  for (const [id, percent] of [['agy', 71], ['agy-secondary', 43]]) {
+    const binDir = join(directory, id)
+    await mkdir(binDir)
+    const command = join(binDir, 'agy')
+    const payload = { status: 'SUCCESS', command: { data: { groups: [{
+      name: id, buckets: [{ id: '5h', name: 'Five-hour limit', window: '5h', remaining_fraction: percent / 100 }],
+    }] } } }
+    await writeFile(command, [
+      '#!/usr/bin/env node',
+      "import { appendFileSync } from 'node:fs'",
+      "if (process.argv.slice(2).join(' ') === '--print /usage --output-format json') {",
+      `  appendFileSync(${JSON.stringify(readsPath)}, ${JSON.stringify(id + '\n')})`,
+      `  process.stdout.write(${JSON.stringify(JSON.stringify(payload))})`,
+      "} else if (process.argv[2] === 'acp') {",
+      `  process.argv.splice(2, Infinity, 'agy', ${JSON.stringify(directory)})`,
+      `  await import(${JSON.stringify(fixture)})`,
+      '} else { process.exitCode = 1 }',
+      '',
+    ].join('\n'), { mode: 0o755 })
+    agents.push({ id, command, args: ['acp'], cwd: directory, tools: false })
+  }
+  await ctx.plugin(ACP, { agents }).await()
+
+  const { agent: unbound } = await ctx.agents.create({ meta: { cwd: directory } })
+  const peer = { id: 'quota-test', ctx, principal: { kind: 'owner' }, signal: new AbortController().signal }
+  const readQuota = (agent, args) => ctx.typertGateway.invoke({
+    namespace: 'acpQuota', method: 'get', args: { agentId: agent.id, refresh: false, ...args }, peer,
+  })
+  const stale = { code: quotaSelectionChanged }
+  assert.equal(unbound.model.current(), undefined)
+  await assert.rejects(readQuota(unbound, { provider: agy.provider }), stale)
+
+  const { default: AgentDefaultModel } = await stock('dsh-agent-default-model')
+  await ctx.plugin(AgentDefaultModel, agy).await()
+  const defaults = ctx.get('agentDefaultModel')
+  const { agent } = await ctx.agents.create({
+    meta: { cwd: directory },
+    // Web-created blank Agents get these live defaults through their Agent options.
+    agentOptions: {
+      get provider() { return defaults.currentSelection().provider },
+      get model() { return defaults.currentSelection().model },
+    },
+  })
+  const get = (args = {}) => readQuota(agent, args)
+  const assertQuota = async (selection, percent) => {
+    const quota = await get({ provider: selection.provider })
+    assert.equal(quota?.provider, selection.provider)
+    assert.equal(quota.groups[0].buckets[0].remainingPercent, percent)
+    return quota
+  }
+
+  assert.deepEqual(agent.model.current(), agy)
+  assert.equal(ctx.sessionProjections.snapshot(agent.session, ['modelSelection']).values.modelSelection.next, null)
+  for (const provider of ['', '    ', 42, null]) {
+    await assert.rejects(get({ provider }), { code: 'gateway/input-invalid' })
+  }
+  await assert.rejects(get({ provider: secondary.provider, refresh: true }), stale)
+  const initial = await assertQuota(agy, 71)
+  assert.deepEqual(await get(), initial)
+  assert.deepEqual(await readQuota(unbound, { provider: agy.provider }), initial)
+  await assert.rejects(readQuota(unbound, { provider: secondary.provider }), stale)
+
+  agent.model.select(secondary)
+  const other = await assertQuota(secondary, 43)
+  agent.model.select(codex)
+  assert.equal(await get({ provider: codex.provider }), null)
+  await assert.rejects(get({ provider: agy.provider }), stale)
+  assert.equal(await get(), null)
+
+  agent.model.select(agy)
+  agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Use AGY quota fixture' }] }))
+  await agent.whenIdle()
+  const end = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
+  assert.equal(end?.data.reason.kind, 'completed')
+  const updated = await assertQuota(agy, 71)
+  assert.notEqual(updated.fetchedAt, initial.fetchedAt)
+
+  agent.model.select(secondary)
+  const rejectStep = agent.ctx.on('agent/pre-step', () => ({ kind: 'reject' }))
+  agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Block before reaching ACP' }] }))
+  await agent.whenIdle()
+  rejectStep()
+  const blocked = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
+  assert.equal(blocked?.data.reason.kind, 'blocked')
+  agent.model.select(agy)
+  assert.deepEqual(await assertQuota(agy, 71), updated)
+
+  agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'cancel me' }] }))
+  await t.waitFor(async () => {
+    const requests = await readFile(join(directory, 'requests.jsonl'), 'utf8')
+    assert.match(requests, /"cancel me"/)
+  }, { timeout: 5_000 })
+  agent.model.select(secondary)
+  agent.cancel({ kind: 'user' })
+  await agent.whenIdle()
+  const interrupted = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
+  assert.equal(interrupted?.data.reason.kind, 'aborted')
+  assert.deepEqual(await assertQuota(secondary, 43), other)
+  agent.model.select(agy)
+  assert.notEqual((await assertQuota(agy, 71)).fetchedAt, updated.fetchedAt)
+
+  agent.model.select({ provider: 'native-fixture', model: 'native-model' })
+  assert.equal(await get(), null)
+  await assert.rejects(get({ provider: secondary.provider }), stale)
+  assert.deepEqual((await readFile(readsPath, 'utf8')).trim().split('\n'), ['agy', 'agy-secondary', 'agy', 'agy'])
+})
 
 test('stock DSH commits native tool events and preserves one session through ACP switches and restart', hostTestOptions, async () => {
   const stock = useDshHost(hostLocation)

@@ -3,11 +3,12 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
 import { AgyQuotaCache, readAgyQuota } from '../../lib/acp/agy-quota.js'
-import { findGeminiSummary, parseAgyUsageOutput, quotaTone } from '../../lib/usage/quota.js'
-import { useDshHost } from '../fixtures/dsh-host.mjs'
-
-const hostLocation = process.env.DSH_ACP_TEST_HOST
+import { StdioBackend } from '../../lib/acp/stdio.js'
+import { optionRemote, quotaSelectionChanged } from '../../lib/dsh/options-remote.js'
+import { AcpQuotaController } from '../../lib/dsh/quota-controller.js'
+import { findGeminiSummary, isGeminiQuotaGroup, parseAgyUsageOutput, quotaTone } from '../../lib/usage/quota.js'
 
 const sampleAgyJson = JSON.stringify({
   conversation_id: '',
@@ -89,6 +90,10 @@ test('parseAgyUsageOutput normalizes buckets, orders 5h before weekly, strips ep
   assert.equal(summary.group?.name, 'Gemini Models')
   assert.equal(summary.fiveHour?.remainingPercent, 71)
   assert.equal(summary.weekly?.remainingPercent, 79)
+  assert.equal(isGeminiQuotaGroup(summary.group), true)
+  assert.equal(isGeminiQuotaGroup(view.groups[1]), false)
+  assert.equal(isGeminiQuotaGroup({ name: 'Gemini Models', buckets: [] }), true)
+  assert.equal(isGeminiQuotaGroup({ name: 'GeminiModels', buckets: [] }), true)
 
   assert.equal(quotaTone(5), 'critical')
   assert.equal(quotaTone(0), 'critical')
@@ -183,19 +188,42 @@ test('readAgyQuota runs the configured agy executable with --print /usage --outp
   }
 })
 
-test('AcpQuotaController uses the selected backend quota capability and preserves the remote response contract', {
-  skip: !hostLocation && 'Set DSH_ACP_TEST_HOST to the absolute path to the installed DSH package.json',
-}, async () => {
-  const stock = useDshHost(hostLocation)
-  const { Context } = await stock('cordis')
-  const { AcpQuotaController } = await import('../../lib/dsh/quota-controller.js')
-  const { optionRemote } = await import('../../lib/dsh/options-remote.js')
+test('stdio exposes AGY quota only for the AGY ACP launch form', () => {
+  const config = { id: 'alias', command: 'agy', args: ['acp'], env: {}, tools: true, contextWindows: {} }
+  assert.ok(new StdioBackend(config, 5_000, 'acp-alias').quota)
+  assert.equal(new StdioBackend({ ...config, args: ['--help'] }, 5_000, 'acp-alias').quota, undefined)
+  assert.equal(new StdioBackend({ ...config, id: 'agy', command: 'codex-acp' }, 5_000, 'acp-agy').quota, undefined)
+})
 
+test('acpQuota/get accepts a named optional provider and forwards it before the cancellation signal', async () => {
+  const method = optionRemote.methods['acpQuota/get']
+  const signal = new AbortController().signal
+  const base = { agentId: 'session-id', refresh: false }
+  const calls = []
+  const remote = { acpQuota: { async get(...args) { calls.push(args); return { ok: true, value: null } } } }
+  for (const strict of [true, false]) {
+    const schema = method.input({ strict }).create()
+    const bound = { ...base, provider: 'acp-agy' }
+    await method.invoke(remote, schema.parse(bound), signal)
+    await method.invoke(remote, schema.parse(base), signal)
+    for (const provider of ['', '  ', 1, null, []]) {
+      assert.equal(schema.safeParse({ ...base, provider }).success, false)
+    }
+  }
+  assert.deepEqual(calls, [
+    ['session-id', false, 'acp-agy', signal], ['session-id', false, undefined, signal],
+    ['session-id', false, 'acp-agy', signal], ['session-id', false, undefined, signal],
+  ])
+})
+
+test('AcpQuotaController binds reads and quota results to the authoritative session selection or host default', async () => {
   const ctx = new Context()
   const agyConfig = { id: 'agy', command: '/usr/local/bin/agy', args: ['acp'], env: {}, tools: true, contextWindows: {} }
   const otherView = { provider: 'acp-other', fetchedAt: 1_764_640_000_000, groups: [] }
   let agyReads = 0
   const otherReads = []
+  let nextOtherView = otherView
+  let otherGate
   let currentModel = { provider: 'acp-agy', model: 'gemini-4-neon' }
   const fakeAgent = { model: { current: () => currentModel } }
   const cache = new AgyQuotaCache(5_000, async (_config, provider) => {
@@ -212,7 +240,8 @@ test('AcpQuotaController uses the selected backend quota capability and preserve
         signal.throwIfAborted()
         otherReads.push({ refresh, signal })
         if (refresh) throw new Error('Backend failed at file:///private/quota.log with token test-secret')
-        return otherView
+        if (otherGate) await otherGate
+        return nextOtherView
       },
       invalidate() {},
     }],
@@ -224,26 +253,30 @@ test('AcpQuotaController uses the selected backend quota capability and preserve
     })
 
     const ac = new AbortController()
-    const first = await controller.get(fakeAgent, false, ac.signal)
+    const stale = { code: quotaSelectionChanged }
+    const first = await controller.get(fakeAgent, false, 'acp-agy', ac.signal)
     assert.ok(first)
     assert.equal(first.provider, 'acp-agy')
     assert.equal(agyReads, 1)
     const resultCodec = optionRemote.methods['acpQuota/get'].result.create()
     assert.deepEqual(resultCodec.parse(first), first)
 
-    const second = await controller.get(fakeAgent, false, ac.signal)
+    await assert.rejects(controller.get(fakeAgent, false, 'acp-other', ac.signal), stale)
+    assert.equal(otherReads.length, 0)
+    const second = await controller.get(fakeAgent, false, undefined, ac.signal)
     assert.equal(agyReads, 1)
     assert.equal(second?.fetchedAt, first.fetchedAt)
 
-    const refreshed = await controller.get(fakeAgent, true, ac.signal)
+    const refreshed = await controller.get(fakeAgent, true, 'acp-agy', ac.signal)
     assert.equal(agyReads, 2)
     assert.notEqual(refreshed?.fetchedAt, first.fetchedAt)
 
     currentModel = { provider: 'acp-other', model: 'other-model' }
-    const other = await controller.get(fakeAgent, false, ac.signal)
+    await assert.rejects(controller.get(fakeAgent, false, 'acp-agy', ac.signal), stale)
+    const other = await controller.get(fakeAgent, false, 'acp-other', ac.signal)
     assert.deepEqual(other, otherView)
     assert.deepEqual(resultCodec.parse(other), otherView)
-    await assert.rejects(controller.get(fakeAgent, true, ac.signal), {
+    await assert.rejects(controller.get(fakeAgent, true, 'acp-other', ac.signal), {
       code: 'dsh-acp/quota-unavailable',
       message: 'Quota service unavailable',
     })
@@ -252,16 +285,37 @@ test('AcpQuotaController uses the selected backend quota capability and preserve
 
     const abortReason = new Error('Quota request cancelled')
     await assert.rejects(
-      controller.get(fakeAgent, false, AbortSignal.abort(abortReason)),
+      controller.get(fakeAgent, false, 'acp-other', AbortSignal.abort(abortReason)),
       error => error === abortReason,
     )
 
+    nextOtherView = first
+    await assert.rejects(controller.get(fakeAgent, false, 'acp-other', ac.signal), stale)
+    await assert.rejects(controller.get(fakeAgent, false, undefined, ac.signal), stale)
+    nextOtherView = otherView
+
+    const pending = Promise.withResolvers()
+    otherGate = pending.promise
+    const previousSelection = controller.get(fakeAgent, false, 'acp-other', ac.signal)
     currentModel = { provider: 'acp-codex', model: 'gpt-6.2-sol' }
-    assert.equal(await controller.get(fakeAgent, false, ac.signal), null)
+    pending.resolve()
+    await assert.rejects(previousSelection, stale)
+    assert.equal(await controller.get(fakeAgent, false, 'acp-codex', ac.signal), null)
     currentModel = { provider: 'deepseek', model: 'deepseek-chat' }
-    assert.equal(await controller.get(fakeAgent, false, ac.signal), null)
+    assert.equal(await controller.get(fakeAgent, false, undefined, ac.signal), null)
     currentModel = undefined
-    assert.equal(await controller.get(fakeAgent, false, ac.signal), null)
+    await assert.rejects(controller.get(fakeAgent, false, undefined, ac.signal), stale)
+    await assert.rejects(controller.get(fakeAgent, false, 'acp-agy', ac.signal), stale)
+
+    let defaultSelection = { provider: 'deepseek', model: 'deepseek-chat' }
+    ctx.provide('agentDefaultModel', { currentSelection: () => defaultSelection })
+    await assert.rejects(controller.get(fakeAgent, false, 'acp-agy', ac.signal), stale)
+    assert.equal(await controller.get(fakeAgent, false, 'deepseek', ac.signal), null)
+    defaultSelection = { provider: 'acp-agy', model: 'gemini-4-neon' }
+    assert.deepEqual(await controller.get(fakeAgent, false, 'acp-agy', ac.signal), refreshed)
+    await assert.rejects(controller.get(fakeAgent, false, 'acp-other', ac.signal), stale)
+    currentModel = { provider: 'acp-codex', model: 'gpt-6.2-sol' }
+    await assert.rejects(controller.get(fakeAgent, false, 'acp-agy', ac.signal), stale)
     assert.equal(resultCodec.parse(null), null)
     assert.equal(agyReads, 2)
   } finally {
