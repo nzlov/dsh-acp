@@ -681,7 +681,7 @@ class StdioSession implements BackendSession {
     }
   }
 
-  sampleRequestUsage?: () => Promise<void> | undefined
+  sampleRequestUsage?: (ready?: () => boolean) => Promise<void> | undefined
 
   private async promptHeadless(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal): Promise<BackendPromptResponse | undefined> {
     const headless = this.headless

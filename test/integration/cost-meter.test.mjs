@@ -215,15 +215,17 @@ test('DSH cost details account for each reported ACP turn once', {
     }
     const waitForRequests = (agent, tokens, start) => waitForProjection(agent,
       value => value.liveRequests?.tokens === tokens && value.liveRequests.estimatedCost && value.liveRequests, start)
+    const usageRecords = session => session.snapshotEvents()
+      .filter(event => event.type === 'plugin:dsh-acp/request-usage').map(event => event.data)
+    const billedTokens = rows => ['input', 'output', 'cacheRead']
+      .map(bucket => rows.find(row => row.bucket === bucket)?.tokens ?? 0)
     const assertBilling = async (service, sessionId, expected) => {
       const details = await service.getSessionBilling({ sessionId, displayCurrency: 'USD' })
       const { own } = await service.getSessionCost(sessionId)
       assert.equal(details.totalCalls, expected.length)
       assert.equal(own.calls, expected.length)
-      assert.deepEqual(details.calls.map(({ rows }) => {
-        const tokens = bucket => rows.find(row => row.bucket === bucket)?.tokens ?? 0
-        return [tokens('input'), tokens('output'), tokens('cacheRead')]
-      }).sort((left, right) => left[0] - right[0]), expected.map(([input, output, cacheRead = 0]) => [input, output, cacheRead]))
+      assert.deepEqual(details.calls.map(({ rows }) => billedTokens(rows))
+        .sort((left, right) => left[0] - right[0]), expected.map(([input, output, cacheRead = 0]) => [input, output, cacheRead]))
       assert.equal(own.input, expected.reduce((sum, [input]) => sum + input, 0))
       assert.equal(own.output, expected.reduce((sum, [, output]) => sum + output, 0))
       assert.equal(own.cacheRead, expected.reduce((sum, [, , cacheRead = 0]) => sum + cacheRead, 0))
@@ -231,6 +233,26 @@ test('DSH cost details account for each reported ACP turn once', {
       assert.ok(Math.abs(details.cost - cost) < 1e-10, `Unexpected cost: ${details.cost}`)
       return cost
     }
+    const assertTrajectory = async (service, session, expected) => {
+      const query = { sessionId: session.id, displayCurrency: 'USD' }
+      const details = await service.getSessionBilling(query)
+      const trajectory = await service.getSessionTrajectory(query)
+      assert.equal(details.totalCalls, expected.length)
+      assert.equal(trajectory.totalSteps, expected.length)
+      assert.ok(Math.abs(trajectory.cost - details.cost) < 1e-10)
+      assert.deepEqual(trajectory.steps.map(({ turn, step, operationKey, tools, calls, rows }) =>
+        [turn, step, operationKey, tools, calls, billedTokens(rows)]), expected)
+      const byStep = (a, b) => a.turn - b.turn || a.step - b.step
+      assert.deepEqual(details.calls.toSorted(byStep).map(({ turn, step, rows }) => [turn, step, billedTokens(rows)]),
+        expected.map(([turn, step, , , , tokens]) => [turn, step, tokens]))
+    }
+    const registerFixtureTool = (name, parameter) => ctx.tools.register(defineTool({
+      name,
+      description: 'Return the argument from the billing fixture.',
+      parameters: { [parameter]: { type: 'string' } },
+      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+      async execute(args) { return args[parameter] },
+    }))
     const attemptUsage = event => event.data.stream?.findLast(frame => frame.chunk?.type === 'usage')?.chunk.usage
     const restoredBilling = []
     const recordTurnBilling = async (session, end, expected, cost, resumed = false) => {
@@ -260,6 +282,37 @@ test('DSH cost details account for each reported ACP turn once', {
           return 'Done.'
         },
       }))
+      await t.test('Codex read, command and final reply are billed on separate steps', async () => {
+        const unregisterRead = registerFixtureTool('read', 'file_path')
+        const unregisterBash = registerFixtureTool('bash', 'command')
+        const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: live })
+        const { session } = running.agent
+        try {
+          await prompt(running.agent, 'Bill read, command and final reply.')
+          await assertBilling(meter, session.id, [[10, 2], [20, 4], [30, 6]])
+          await assertTrajectory(meter, session, [
+            [1, 1, 'read', ['read'], 1, [10, 2, 0]],
+            [1, 2, 'command', ['bash'], 1, [20, 4, 0]],
+            [1, 3, 'model', [], 1, [30, 6, 0]],
+          ])
+          assert.deepEqual(usageRecords(session).map(({ turn, step, requestId, tools, usage }) =>
+            [turn, step, requestId, tools, usage.totalTokens]), [
+            [1, 1, 'codex:codex-parent:bridge-1', [{ id: 'bridge-1', kind: 'read' }], 12],
+            [1, 2, 'codex:codex-parent:bridge-2', [{ id: 'bridge-2', kind: 'execute' }], 24],
+            [1, 3, 'codex:codex-parent:reply', undefined, 36],
+          ])
+          const events = session.snapshotEvents()
+          const calls = events.filter(event => event.type === 'tool/call').map(event => event.data)
+          assert.deepEqual(calls.map(({ step, name }) => [step, name]), [[1, 'read'], [2, 'bash']])
+          const mirrors = events.filter(event => event.type === 'plugin:dsh-acp/tool-activity'
+            && ['bridge-1', 'bridge-2'].includes(event.data.activity.id))
+          assert.deepEqual(mirrors, [])
+        } finally {
+          unregisterRead()
+          unregisterBash()
+          await running.dispose()
+        }
+      })
       for (const [text, abortAt] of [
         ['Use the native tool.', undefined],
         ['Abort Codex while the native tool waits.', 'tool'],
@@ -314,6 +367,10 @@ test('DSH cost details account for each reported ACP turn once', {
           await prompt(agent, 'Bill Codex after abort.')
           await assertBilling(meter, session.id, [firstRequest, firstRequest])
           assert.deepEqual(requestIds(), [...ids, 'codex:codex-parent:resumed'])
+          await assertTrajectory(meter, session, [
+            [1, 1, 'model', [], 1, [93, 17, 0]],
+            [2, 1, 'model', [], 1, [93, 17, 0]],
+          ])
         }
         await ctx.sessions.flush(session)
         await running.dispose()
@@ -346,6 +403,15 @@ test('DSH cost details account for each reported ACP turn once', {
           .map(event => event.data.usage?.totalTokens ?? 0), [100, expectedRemainder], text)
         const expected = remainder ? [remainder, committed] : [committed]
         const amount = await assertBilling(meter, session.id, expected)
+        assert.deepEqual(usageRecords(session).map(({ step, granularity, usage }) =>
+          [step, granularity, usage.totalTokens]), [
+          [1, 'request', 100],
+          ...(remainder ? [[2, 'prompt', expectedRemainder]] : []),
+        ])
+        await assertTrajectory(meter, session, [
+          [1, 1, 'tool', ['fixture_wait_billing'], 1, [100, 0, 0]],
+          ...(remainder ? [[1, 2, 'model', [], 1, [remainder[0], remainder[1], remainder[2] ?? 0]]] : []),
+        ])
         await recordTurnBilling(session, end, expected, amount)
         await ctx.sessions.flush(session)
         await running.dispose()

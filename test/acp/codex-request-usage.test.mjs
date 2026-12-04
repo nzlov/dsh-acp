@@ -106,7 +106,10 @@ test('reads completed Codex requests in order and assigns only verified tool IDs
     tools: [observed[0], { id: 'edit', name: 'apply_patch', kind: 'edit' }],
   }
   assert.equal(await round.read(observed, signal), undefined)
-  assert.deepEqual(await round.read(observed, signal, false), [first])
+  let currentTools = []
+  const liveRead = round.read(() => currentTools, signal, false)
+  currentTools = observed
+  assert.deepEqual(await liveRead, [first])
 
   state.codex_turns[currentTurn] = turn(currentTurn)
   state.inference_calls.second = inference('second', currentTurn, 20, {

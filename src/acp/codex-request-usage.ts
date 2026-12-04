@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { BackendToolActivity } from '../tools/tool-activity.js'
 import type { BackendRequestUsage } from './backend.js'
@@ -104,33 +105,40 @@ const spawnEdge = z.object({
 
 type ReducedTrace = z.infer<typeof trace>
 type UsageTools = NonNullable<BackendRequestUsage['tools']>
+type ReadUsageTools = () => UsageTools | undefined
 
 export interface CodexRequestUsageTurn {
-  read(tools: UsageTools | undefined, signal: AbortSignal, settled?: boolean): Promise<readonly BackendRequestUsage[] | undefined>
+  read(tools: UsageTools | ReadUsageTools | undefined, signal: AbortSignal, settled?: boolean): Promise<readonly BackendRequestUsage[] | undefined>
 }
 
 export function observeCodexRequestUsage(
-  turn: CodexRequestUsageTurn, tools: () => UsageTools | undefined,
+  turn: CodexRequestUsageTurn, tools: ReadUsageTools,
   publish: (requests: readonly BackendRequestUsage[]) => void, signal: AbortSignal,
 ) {
   const stop = new AbortController()
   const running = AbortSignal.any([signal, stop.signal])
   let reading: Promise<void> | undefined
-  const sample = () => {
-    if (running.aborted) return
-    return reading ??= turn.read(tools(), running, false).then(requests => {
+  const sample = (deadline = running) => {
+    if (deadline.aborted) return
+    return reading ??= turn.read(tools, deadline, false).then(requests => {
       if (requests && !running.aborted) publish(requests)
     }).catch(() => {}).finally(() => { reading = undefined })
   }
   // Poll even when the peer is quiet. Updates and tool handoffs can also request a scan.
-  const timer = setInterval(sample, liveReadInterval)
+  const timer = setInterval(() => { void sample() }, liveReadInterval)
   timer.unref()
   return {
     sample,
-    async sampleForTool() {
-      // An in-flight scan may have started before the inference that issued the tool call.
+    async sampleForTool(ready?: () => boolean) {
+      // A scan can start before the handoff or race the trace writer.
+      const deadline = AbortSignal.any([running, AbortSignal.timeout(reduceTimeout)])
       await reading
-      await sample()
+      await sample(deadline)
+      for (const ms of [50, 150]) {
+        if (!ready || ready() || deadline.aborted) break
+        await delay(ms, undefined, { signal: deadline }).catch(() => {})
+        await sample(deadline)
+      }
     },
     close() {
       clearInterval(timer)
@@ -561,7 +569,9 @@ class TraceCollector implements CodexRequestUsageCollector {
         const fresh = sessionTurns(current).filter(({ id }) => !known.has(id))
         if (fresh.length !== 1 || (settled && fresh[0].status !== 'completed')) return
         const [{ snapshot, id }] = fresh
-        return turnRequests(snapshot, id, tools ?? [], settled)
+        // ACP activity can arrive while the trace reducer is reading the inference.
+        const observed = typeof tools === 'function' ? tools() : tools
+        return turnRequests(snapshot, id, observed ?? [], settled)
       },
     }
   }

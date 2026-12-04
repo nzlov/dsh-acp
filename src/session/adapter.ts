@@ -19,7 +19,7 @@ import type { ContinuationCheckpoint, ContinuationState, ContinuationStore } fro
 import { buildContinuationPrompt, continuationInputs, isCompactionCheckpoint, latestContextUsage, nextPromptInputs, HistoryPrefix, prefixHash, resumeFrom, toAcpImage, traceOf, type AcpTrace, type Continuation, type ReadImage } from './history.js'
 import { HostHistory } from './host-history.js'
 import { finishReason, persistentUpdates, TextBlocks } from './stream.js'
-import { combinePromptUsage, completedRequestUsage, contextUsage, subtractPromptUsage, turnUsage, type ReportedCost } from '../usage/tokens.js'
+import { combinePromptUsage, contextUsage, turnUsage, type ReportedCost } from '../usage/tokens.js'
 import { ToolBridge } from '../tools/mcp-bridge.js'
 import { openToolActivityLog } from '../tools/tool-activity-log.js'
 import { ActiveTurn, SessionRouter } from './turn.js'
@@ -676,6 +676,9 @@ export class AcpAdapter extends LlmAdapter {
     let settledModel: string | undefined
     let stepResponseModel: string | undefined
     let emittedUsage: TokenUsage | undefined
+    let logUsage: Awaited<ReturnType<typeof openRequestUsageLog>> | undefined
+    const pendingUsage = () => run?.promptRequests.missedBridge ? undefined
+      : run?.promptRequests.pending(run.promptUsage?.requests, logUsage)
     const blocks = new TextBlocks()
     const takeUsage = (promptUsage?: TokenUsage, responseModel?: string) => {
       stepResponseModel = !promptUsage ? settledModel
@@ -695,34 +698,34 @@ export class AcpAdapter extends LlmAdapter {
       if (previousTurn && previousTurn !== run) await this.router.release(id, previousTurn)
       // DSH can resume a tool step after its provider has been replaced or removed.
       const route = (run && this.turnRoutes.get(run)) ?? this.route(request.provider)
-      const logUsage = host?.step !== undefined
-        ? await openRequestUsageLog(this.ctx, host.agent.session, request, host.turn, host.step) : undefined
+      if (host?.step !== undefined) {
+        logUsage = await openRequestUsageLog(this.ctx, host.agent.session, request, host.turn, host.step)
+      }
       const accounted = new Set<string>()
       const flushRequestUsage = () => {
-        for (const { request, usage } of run?.promptUsage?.requests ?? []) {
+        if (paused) return
+        for (const { request, usage } of pendingUsage()?.requests ?? []) {
           logUsage?.(request, usage, 'prompt', request.granularity)
         }
       }
-      const accountUsage = (response: BackendPromptResponse, purpose: 'prompt' | 'compaction') => {
-        if (response.requestId && accounted.has(response.requestId)) return
-        const observed = purpose === 'prompt' ? completedRequestUsage(response.requests ?? []) ?? run?.promptUsage : undefined
-        const summary = turnUsage(response.usage)
-        const total = summary ?? observed?.total
-        if (!total) return
-        if (response.requestId) accounted.add(response.requestId)
-        const requests = summary ? reconciledRequests(response, summary) : observed?.requests
-        if (requests) {
-          for (const { request, usage } of requests) logUsage?.(request, usage, purpose, request.granularity)
-        } else {
-          logUsage?.(response, total, purpose)
-        }
-        const usage = subtractPromptUsage(total, purpose === 'prompt' ? run?.committedPromptUsage : undefined)
+      const settleStepUsage = (usage?: TokenUsage, responseModel?: string) => {
         if (!usage) return
-        const responseModel = response.responseModel ?? (requests && observed?.responseModel)
         settledModel = !settledUsage || responseModel === settledModel ? responseModel : undefined
         settledUsage = combinePromptUsage(settledUsage, usage)
       }
-      const accountCompaction = (response: BackendPromptResponse) => accountUsage(response, 'compaction')
+      const accountCompaction = (response: BackendPromptResponse) => {
+        if (response.requestId && (accounted.has(response.requestId) || logUsage?.recorded(response.requestId))) return
+        const usage = turnUsage(response.usage)
+        if (!usage) return
+        if (response.requestId) accounted.add(response.requestId)
+        const requests = reconciledRequests(response, usage)
+        if (requests) {
+          for (const { request, usage } of requests) logUsage?.(request, usage, 'compaction', request.granularity)
+        } else {
+          logUsage?.(response, usage, 'compaction')
+        }
+        settleStepUsage(usage, response.responseModel)
+      }
       if (!run) {
         const cwd = host?.agent.session.header.cwd ?? route.config.cwd ?? process.cwd()
         const binding = id ? { dshSessionId: id, cwd, backend: route.backend.fingerprint } : undefined
@@ -854,23 +857,35 @@ export class AcpAdapter extends LlmAdapter {
         run.signal.throwIfAborted()
         if (event.type === 'error') throw event.error
         if (event.type === 'request-usage') {
-          const usage = takeUsage(subtractPromptUsage(run.promptUsage?.total, run.committedPromptUsage), run.promptUsage?.responseModel)
+          const pending = pendingUsage()
+          const usage = takeUsage(pending?.total, pending?.responseModel)
           if (usage) yield usage
           continue
         }
         if (event.type === 'tool') {
-          await run.session?.sampleRequestUsage?.()
-          run.signal.throwIfAborted()
-          run.waiting = event.call
-          run.toolActivity?.nativeCall(event.call.name, event.call.args)
-          yield* blocks.block({
-            type: 'tool-call', id: ToolCallId(event.call.id), name: event.call.name,
-            arguments: JSON.stringify(event.call.args),
+          const active = run
+          const { call } = event
+          const bridgeActivity = () => active.bridgeActivity(call, route.backend.toolCompatibility)
+          const ledger = active.promptRequests
+          const atBridge = () => ledger.atBridge(active.promptUsage?.requests ?? [], bridgeActivity(), logUsage)
+          await active.session?.sampleRequestUsage?.(() => {
+            const { handled, request, pending } = atBridge()
+            // The MCP handoff and its ACP tool activity arrive on separate streams.
+            return handled || (pending !== undefined && request !== undefined)
           })
-          const promptUsage = subtractPromptUsage(run.promptUsage?.total, run.committedPromptUsage)
-          const usage = takeUsage(promptUsage, run.promptUsage?.responseModel)
+          active.signal.throwIfAborted()
+          const { handled, pending } = atBridge()
+          active.useBridgeActivity(bridgeActivity())
+          if (!pending && !handled) ledger.missedBridge = true
+          if (pending) ledger.commit(pending.requests, logUsage)
+          const usage = takeUsage(pending?.total, pending?.responseModel)
           if (usage) yield usage
-          if (promptUsage) run.committedPromptUsage = combinePromptUsage(run.committedPromptUsage, promptUsage)
+          active.waiting = call
+          active.toolActivity?.nativeCall(call.name, call.args)
+          yield* blocks.block({
+            type: 'tool-call', id: ToolCallId(call.id), name: call.name,
+            arguments: JSON.stringify(call.args),
+          })
           paused = true
           yield {
             type: 'finish', reason: { kind: 'tool-calls' },
@@ -900,7 +915,15 @@ export class AcpAdapter extends LlmAdapter {
         }
 
         run.toolActivity?.finishPrompt()
-        accountUsage(event.response, 'prompt')
+        const ledger = run.promptRequests
+        const settlement = ledger.settle(event.response, run.promptUsage, logUsage)
+        if (settlement.requests) {
+          ledger.commit(settlement.requests.requests, logUsage)
+          settleStepUsage(settlement.requests.total, event.response.responseModel ?? settlement.requests.responseModel)
+        } else if (settlement.usage) {
+          logUsage?.(event.response, settlement.usage, 'prompt')
+          settleStepUsage(settlement.usage, event.response.responseModel)
+        }
         run.promptUsage = undefined
         if (host && run.submitted) await this.checkpoint(host, run)
         yield* blocks.end()
@@ -968,7 +991,8 @@ export class AcpAdapter extends LlmAdapter {
       run?.toolActivity?.finishPrompt()
       signal.throwIfAborted()
       yield* blocks.end()
-      const usage = takeUsage(subtractPromptUsage(run?.promptUsage?.total, run?.committedPromptUsage), run?.promptUsage?.responseModel)
+      const pending = pendingUsage()
+      const usage = takeUsage(pending?.total, pending?.responseModel)
       if (usage) yield usage
       const failure = error instanceof LlmError
         ? error.failure

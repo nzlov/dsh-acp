@@ -83,6 +83,43 @@ if (args[0] === 'cli' && args[1] === 'debug') {
       await writeFile(join(bundle, 'manifest.json'), JSON.stringify(meta))
       const update = update => write({ method: 'session/update', params: { sessionId: parent, update } })
       const save = () => writeFile(join(bundle, 'trace.jsonl'), JSON.stringify(trace))
+      if (text === 'Bill read, command and final reply.') {
+        const steps = [
+          ['read', 'mcp_dsh_read', { file_path: 'fixture.txt' }, 'read'],
+          ['bash', 'mcp__dsh__bash', { command: 'printf fixture' }, 'execute'],
+        ]
+        trace.codex_turns[parentTurn].execution = { status: 'running' }
+        trace.inference_calls = {}
+        trace.tool_calls = {}
+        const connection = new Client({ name: 'codex-trajectory-fixture', version: '1' })
+        try {
+          await connection.connect(new StdioClientTransport({ command: bridge.command, args: bridge.args }))
+          for (const [i, [name, title, args, kind]] of steps.entries()) {
+            const id = 'bridge-' + (i + 1)
+            trace.tool_calls[id] = tool(id, parent, parentTurn, 'mcp_tool_call')
+            const call = trace.inference_calls[id] = inference(id, parent, parentTurn, 10 * (i + 1), 2 * (i + 1), [id])
+            call.execution.started_seq = i + 1
+            await save()
+            update({ sessionUpdate: 'tool_call', toolCallId: id, title: 'Run ' + title, kind, status: 'in_progress', rawInput: args })
+            const result = await connection.callTool({ name, arguments: args })
+            if (result.isError) throw new Error(JSON.stringify(result.content))
+            update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'completed', rawOutput: result.content })
+          }
+        } finally {
+          await connection.close()
+        }
+        const finalStep = steps.length + 1
+        trace.inference_calls.reply = inference('reply', parent, parentTurn, 10 * finalStep, 2 * finalStep, [])
+        trace.inference_calls.reply.execution.started_seq = finalStep
+        trace.codex_turns[parentTurn].execution = completed
+        await save()
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Fixture reply.' } })
+        const stepSum = finalStep * (finalStep + 1) / 2
+        write({ id, result: { stopReason: 'end_turn', usage: {
+          inputTokens: 10 * stepSum, outputTokens: 2 * stepSum, totalTokens: 12 * stepSum,
+        } } })
+        continue
+      }
       if (waitForNativeTool) trace.codex_turns[parentTurn].execution = { status: 'running' }
       await save()
       if (waitForNativeTool) {
@@ -101,11 +138,14 @@ if (args[0] === 'cli' && args[1] === 'debug') {
         } finally {
           await connection.close()
         }
-        if (!correction) {
+        if (correction) {
+          trace.tool_calls.unconfirmed = tool('unconfirmed', parent, parentTurn, 'exec_command')
+          trace.inference_calls.followup = inference('followup', parent, parentTurn, 5, 1, ['unconfirmed'])
+        } else {
           trace.inference_calls.followup = inference('followup', parent, parentTurn, 120, 40, [])
-          trace.inference_calls.followup.execution.started_seq = 2
-          await save()
         }
+        trace.inference_calls.followup.execution.started_seq = 2
+        await save()
         if (blockSecondStep) {
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second request completed.' } })
           continue

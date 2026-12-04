@@ -3,9 +3,10 @@ import type { ContentBlock, SessionUpdate } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import type { BackendPromptResponse, BackendSession, TurnCallbacks } from '../acp/backend.js'
 import type { Binding } from './history.js'
-import type { GenerateOptions, RequestMessage, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolBridge } from '../tools/mcp-bridge.js'
-import type { ToolActivityObserver } from '../tools/tool-activity.js'
+import type { BackendToolActivity, BackendToolCompatibility, ToolActivityObserver } from '../tools/tool-activity.js'
+import { PromptRequestUsage } from '../usage/request-usage.js'
 import { completedRequestUsage } from '../usage/tokens.js'
 
 export interface PendingTool {
@@ -61,7 +62,9 @@ export class ActiveTurn {
   observeUsage?: (contextReset?: boolean) => void
   observeRequestUsage?: TurnCallbacks['requestUsage']
   promptUsage?: ReturnType<typeof completedRequestUsage>
-  committedPromptUsage?: TokenUsage
+  promptRequests = new PromptRequestUsage()
+  private readonly bridgeActivities = new Map<string, BackendToolActivity>()
+  private readonly usedBridgeActivities = new Set<string>()
   flushRequestUsage?: () => void
   waiting?: PendingTool
   private closing?: Promise<void>
@@ -113,7 +116,9 @@ export class ActiveTurn {
     this.signal.throwIfAborted()
     if (!this.session) throw new Error('ACP 会话未建立')
     this.promptUsage = undefined
-    this.committedPromptUsage = undefined
+    this.promptRequests = new PromptRequestUsage()
+    this.bridgeActivities.clear()
+    this.usedBridgeActivities.clear()
     void this.session.prompt(input, {
       approve,
       requestUsage: this.observeRequestUsage && (requests => {
@@ -126,7 +131,9 @@ export class ActiveTurn {
         this.observeRequestUsage?.(requests)
       }),
       toolActivity: activity => {
-        if (!this.signal.aborted) this.toolActivity?.update(activity)
+        if (this.signal.aborted) return
+        if (this.bridge) this.bridgeActivities.set(activity.id, { ...this.bridgeActivities.get(activity.id), ...activity })
+        this.toolActivity?.update(activity)
       },
       update: update => {
         if (this.signal.aborted) return
@@ -150,6 +157,20 @@ export class ActiveTurn {
       }
       this.events.send({ type: 'done', response })
     }).catch(error => this.events.send({ type: 'error', error }))
+  }
+
+  bridgeActivity(
+    call: PendingTool, compatibility: BackendToolCompatibility,
+  ): string | undefined {
+    const server = this.bridge?.serverSpec.name
+    if (!server) return
+    const matches = [...this.bridgeActivities.values()].filter(activity => !this.usedBridgeActivities.has(activity.id)
+      && compatibility.matchesMcpToolCall(activity, server, call.name, call.args))
+    if (matches.length === 1) return matches[0].id
+  }
+
+  useBridgeActivity(id: string | undefined): void {
+    if (id !== undefined) this.usedBridgeActivities.add(id)
   }
 
   async next(): Promise<TurnEvent> {

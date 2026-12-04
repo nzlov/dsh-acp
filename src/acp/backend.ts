@@ -98,7 +98,7 @@ export interface BackendSession {
   compact(signal: AbortSignal, onResponse?: (response: BackendPromptResponse) => void): Promise<boolean>
   promptRequestSize(input: ContentBlock[]): PromptRequestSize
   prompt(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal): Promise<BackendPromptResponse>
-  sampleRequestUsage?(): Promise<void> | undefined
+  sampleRequestUsage?(ready?: () => boolean): Promise<void> | undefined
   close(): Promise<void>
 }
 
