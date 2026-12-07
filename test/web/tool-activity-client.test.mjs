@@ -169,6 +169,36 @@ test('matches settled legacy arguments and releases the native call when the rec
   }
 })
 
+test('omits Codex subagent lifecycle events from the live conversation', () => {
+  for (const [activityKind, title] of [
+    ['started', 'Start subagent Reader'],
+    ['interacted', 'Interact with subagent Reader'],
+    ['interrupted', 'Interrupt subagent Reader'],
+    ['completed', 'Complete subagent Reader'],
+  ]) {
+    const id = 'event-' + activityKind
+    const input = { agentThreadId: 'child', agentPath: '/root/Reader', activityKind }
+    const start = record(10, id, { title, input, kind: 'other', status: 'in_progress' })
+    const done = record(11, id, {
+      input, status: 'completed',
+      content: [{ type: 'session', sessionId: 'child', historyKey: 'a'.repeat(64) }],
+    })
+    assert.equal(project(liveToolActivityDefinition, [start]), null)
+    assert.equal(project(liveToolActivityDefinition, [start, done]), null)
+    assert.equal(project(liveToolActivityDefinition, [done]), null)
+  }
+
+  const start = record(10, 'late-event', { title: 'Start subagent Reader', status: 'in_progress' })
+  const visible = project(liveToolActivityDefinition, [start])
+  assert.equal(visible.visibility, 'visible')
+  const identified = record(11, 'late-event', {
+    input: { agentThreadId: 'child', agentPath: '/root/Reader', activityKind: 'started' },
+  })
+  const hidden = project(liveToolActivityDefinition, [start, identified], open, undefined, new Map([['chat', visible]]))
+  assert.equal(hidden.key, visible.key)
+  assert.equal(hidden.visibility, 'hidden')
+})
+
 test('shows backend-owned session references inside the existing delegation card', () => {
   const start = record(10, 'delegation', { name: 'invoke_subagent', status: 'in_progress' })
   const done = record(11, 'delegation', {
@@ -400,6 +430,29 @@ test('replays only unmatched bridge calls using same-turn native arguments and c
 
   const { root } = project(replayToolActivityDefinition, [second], open, reader).data
   assert.deepEqual(root.subCalls.map(call => call.args.text('code')), ['1', '2'])
+})
+
+test('omits subagent lifecycle events from old replies while replaying the actual delegation', () => {
+  const notification = {
+    sessionUpdate: 'tool_call', toolCallId: 'subagent-event', title: 'Start subagent Reader', kind: 'other',
+    rawInput: { agentThreadId: 'child', agentPath: '/root/Reader', activityKind: 'started' },
+  }
+  const done = {
+    sessionUpdate: 'tool_call_update', toolCallId: notification.toolCallId, rawInput: notification.rawInput, status: 'completed',
+  }
+  const delegation = {
+    sessionUpdate: 'tool_call', toolCallId: 'delegation', title: 'spawnAgent', kind: 'other', status: 'completed',
+    rawInput: { senderThreadId: 'parent', receiverThreadIds: ['child'] },
+  }
+  const events = replay(40, [notification, done])
+  const mixed = replay(50, [notification, done, delegation])
+  const paged = replay(60, [done])
+  for (const reader of [undefined, withEvidence(events, mixed, paged)]) {
+    assert.equal(project(replayToolActivityDefinition, [events], open, reader), null)
+    assert.equal(project(replayToolActivityDefinition, [paged], open, reader), null)
+    const { root } = project(replayToolActivityDefinition, [mixed], open, reader).data
+    assert.equal(root.args.text('description'), 'spawnAgent')
+  }
 })
 
 test('does not project an old reply containing only non-tool updates', () => {

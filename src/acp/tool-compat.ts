@@ -86,18 +86,31 @@ const codexActivityTitles = new Map([
   ['completed', 'Complete subagent '],
 ])
 
+export function codexSubagentEventReference(activity: BackendToolActivity) {
+  const args = record(activity.input)
+  const sessionId = string(args?.agentThreadId)
+  const status = string(args?.activityKind)
+  const prefix = status && codexActivityTitles.get(status)
+  if (!sessionId || !status || !prefix) return
+
+  const path = string(args?.agentPath)
+  // Codex omits the title from updates but repeats the lifecycle payload.
+  const matches = activity.title === undefined
+    ? path !== undefined && activity.name === undefined
+    : activity.title.startsWith(prefix)
+  if (!matches) return
+
+  const name = path?.split('/').filter(Boolean).at(-1)
+  return { type: 'session', sessionId, ...(name && { name }), status } as const
+}
+
 function codexSessionReferences(
   sessionId: string, activity: BackendToolActivity, titles: Set<string>,
 ): ToolActivityContent[] | undefined {
   if (activity.title && codexDelegationTools.has(activity.title)) titles.add(activity.id)
+  const reference = activity.title && codexSubagentEventReference(activity)
+  if (reference && reference.sessionId !== sessionId) return [reference]
   const args = record(activity.input)
-  const remote = string(args?.agentThreadId)
-  const status = string(args?.activityKind)
-  const prefix = status && codexActivityTitles.get(status)
-  if (remote && remote !== sessionId && prefix && activity.title?.startsWith(prefix)) {
-    const name = string(args?.agentPath)?.split('/').filter(Boolean).at(-1)
-    return [{ type: 'session', sessionId: remote, ...(name && { name }), status }]
-  }
   if (!titles.has(activity.id) || args?.senderThreadId !== sessionId || !Array.isArray(args.receiverThreadIds)) return
   const states = record(args.agentsStates)
   return [...new Set(args.receiverThreadIds)].flatMap(value => {

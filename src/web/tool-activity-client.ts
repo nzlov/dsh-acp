@@ -4,7 +4,7 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { childHistoryKeySchema } from '../acp/child-session.js'
-import { acpToolCompatibility, collectAcpToolActivities, sameJson, wrappedMcpArguments } from '../acp/tool-compat.js'
+import { acpToolCompatibility, codexSubagentEventReference, collectAcpToolActivities, sameJson, wrappedMcpArguments } from '../acp/tool-compat.js'
 import { toolActivityRecord } from '../tools/tool-activity-record.js'
 import type { BackendToolActivity } from '../tools/tool-activity.js'
 
@@ -235,7 +235,7 @@ export const liveToolActivityDefinition: ConversationNodeDefinitionInput<LiveAct
     const location = locationOf(context)
     const evidence = state.mirrored === undefined ? evidenceForTurn(state.turn, state.evidence, location) : undefined
     const mirrorSeq = evidence && reconcileReplay(evidence).mirroredAt.get(context.id)
-    if (state.mirrored || (mirrorSeq !== undefined && mirrorSeq <= state.latest.seq)) {
+    if (codexSubagentEventReference(state.activity) || state.mirrored || (mirrorSeq !== undefined && mirrorSeq <= state.latest.seq)) {
       const previous = context.current.get('chat')
       return previous ? { ...previous, visibility: 'hidden' } : null
     }
@@ -405,6 +405,7 @@ function historicalToolTree(
   const evidence = reader.previous<ReplayEvidence>(replayEvidenceKind)?.state
   const unmatched = evidence?.turn === turn ? reconcileReplay(evidence).replies.get(event.seq) : undefined
   const subCalls = (unmatched ?? collectAcpToolActivities(replayUpdates(match.event) ?? []))
+    .filter(activity => !codexSubagentEventReference(activity))
     .map(activity => projectActivity(activity, `dsh-acp:${context.id}:${activity.id}`, turn, step, event, event, event))
   if (subCalls.length === 1) return subCalls[0]
   if (subCalls.length === 0) return null
