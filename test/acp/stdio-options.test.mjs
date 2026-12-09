@@ -64,6 +64,41 @@ test('generic options preserve advertised values and exclude explicitly mapped h
   assert.equal((await promptOptions(unmapped, signal)).mode, 'execute')
 })
 
+test('concurrent model reads share a probe without sharing caller cancellation', async t => {
+  const backend = createBackend('resume')
+  const open = t.mock.method(backend, 'open')
+  const controller = new AbortController()
+  const cancelled = backend.inspect('primary', controller.signal)
+  const needed = backend.inspect('primary')
+  const reason = new Error('This session was closed')
+  controller.abort(reason)
+
+  await assert.rejects(cancelled, error => error === reason)
+  const result = await needed
+  assert.deepEqual(result.efforts.map(({ id }) => id), ['high', 'normal', 'low'])
+  assert.equal(open.mock.callCount(), 1)
+  assert.equal(await backend.inspect('primary'), result)
+
+  await backend.inspect('primary', undefined, import.meta.dirname)
+  assert.equal(open.mock.callCount(), 2)
+})
+
+test('a cancelled model probe stops when its last reader leaves and can be retried', async t => {
+  const backend = createBackend('resume')
+  const open = t.mock.method(backend, 'open')
+  const controller = new AbortController()
+  const cancelled = backend.inspect('primary', controller.signal)
+  const probeSignal = open.mock.calls[0].arguments[1]
+  controller.abort()
+
+  await assert.rejects(cancelled, { name: 'AbortError' })
+  assert.equal(probeSignal.aborted, true)
+  const result = await backend.inspect('primary')
+  assert.equal(open.mock.callCount(), 2)
+  assert.equal(result.model.id, 'primary')
+  assert.equal(await backend.inspect('primary'), result)
+})
+
 async function serve(continuation) {
   const { createInterface } = await import('node:readline')
   let sessionId

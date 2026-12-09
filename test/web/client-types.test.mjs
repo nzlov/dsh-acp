@@ -40,6 +40,7 @@ test('a NodeNext consumer can use the packed client declaration with declared de
   const installed = join(modules, manifest.name)
   mkdirSync(dirname(installed), { recursive: true })
   renameSync(join(sandbox, 'package'), installed)
+  assert.ok(existsSync(join(installed, 'lib', 'client.settings.js')))
   for (const name of Object.keys({ ...manifest.dependencies, ...manifest.peerDependencies })) {
     const link = join(modules, name)
     mkdirSync(dirname(link), { recursive: true })

@@ -4,6 +4,7 @@ import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
 import vm from 'node:vm'
 import { Context, Service } from '@deepseek-ai/cordis'
+import * as zod from 'zod'
 
 function agent(id, properties = {}) {
   return {
@@ -13,9 +14,9 @@ function agent(id, properties = {}) {
   }
 }
 
-async function settingsHarness(remote) {
+async function settingsHarness(remote, { failChunkOnce = false } = {}) {
   const source = await readFile(new URL('../../lib/client.js', import.meta.url), 'utf8')
-  let client, current
+  let current
   const sections = new Map()
   const slotRegistrars = new Map()
   const frame = () => ({ values: [], effects: [] })
@@ -49,6 +50,7 @@ async function settingsHarness(remote) {
   }
   const modules = {
     react,
+    zod,
     'react/jsx-runtime': { jsx: element, jsxs: element, Fragment: 'fragment' },
     'react-dom': { createPortal: node => node },
     '@deepseek-ai/dsh-client-ui-primitives': {
@@ -56,11 +58,34 @@ async function settingsHarness(remote) {
       IconGaugeOutlineRegular: 'gauge-icon', IconRefreshOutlineRegular: 'refresh-icon',
     },
   }
-  vm.runInNewContext(source, {
-    window: { __ModuleLoader__: { load(entry) { client = entry.factory(id => modules[id]) } } },
-    document: { createElement: () => ({ remove() {} }), head: { append() {} } },
-    AbortController,
-  })
+  let chunkLoads = 0
+  let pendingChunk
+  const browserRequire = id => modules[id]
+  browserRequire.async = specifier => {
+    assert.equal(specifier, './client.settings.js')
+    chunkLoads++
+    pendingChunk = failChunkOnce && chunkLoads === 1
+      ? Promise.reject(new Error('Chunk unavailable'))
+      : readFile(new URL('../../lib/client.settings.js', import.meta.url), 'utf8')
+        .then(code => evaluate(code, 'client.settings.js'))
+    return pendingChunk
+  }
+  function evaluate(code, chunk) {
+    let loaded
+    const load = entry => {
+      assert.equal(entry.id, '@nzlov/dsh-acp')
+      assert.equal(entry.chunk, chunk)
+      loaded = entry.factory(browserRequire)
+    }
+    vm.runInNewContext(code, {
+      window: { __ModuleLoader__: { load } },
+      document: { createElement: () => ({ remove() {} }), head: { append() {} } },
+      AbortController,
+    })
+    return loaded
+  }
+
+  const client = evaluate(source)
   let descriptors
   const context = new Context()
   class TestRemote extends Service {
@@ -103,12 +128,34 @@ async function settingsHarness(remote) {
     assert.ok(register, 'Expected registration when the host declares ' + name)
     register()
   }
+  assert.equal(chunkLoads, 0)
   const section = sections.get('settings.section')
   const settingsProps = section.entry.inject()
+  const loaderState = frame()
+  const cleanups = []
+  const runEffects = state => {
+    for (const effect of state.effects.splice(0)) cleanups.push(effect())
+  }
+  const drawLoader = () => render(section.component, settingsProps, loaderState)
+  assert.match(content(drawLoader()), /正在加载 ACP 设置/)
+  runEffects(loaderState)
+  assert.equal(chunkLoads, 1)
+  if (failChunkOnce) {
+    await assert.rejects(pendingChunk, /Chunk unavailable/)
+    const failure = drawLoader()
+    assert.match(content(failure), /无法加载 ACP 设置/)
+    button(failure, '重试').onClick()
+    drawLoader()
+    runEffects(loaderState)
+    assert.equal(chunkLoads, 2)
+  }
+  await pendingChunk
+
+  const loaded = drawLoader()
   const pageState = frame()
-  const draw = () => render(section.component, settingsProps, pageState)
+  const draw = () => render(loaded.type, loaded.props, pageState)
   draw()
-  const cleanups = pageState.effects.splice(0).map(effect => effect())
+  runEffects(pageState)
   let editorState = frame()
   return {
     descriptors, sections, draw,
@@ -156,6 +203,15 @@ function row(tree, id) {
   assert.ok(result, 'Expected row ' + id)
   return result
 }
+
+test('ACP settings load on open and allow retry after a failed chunk request', async t => {
+  const app = await settingsHarness({
+    async list() { return { ok: true, value: { autoDiscoveryActive: true, items: [] } } },
+  }, { failChunkOnce: true })
+  t.after(app.dispose)
+  await setImmediate()
+  assert.match(content(app.draw()), /未检测到已安装的内置 ACP 程序/)
+})
 
 test('ACP settings show an empty scan until rescan detects an installed program', async t => {
   const items = ['codex', 'agy', 'claude', 'opencode', 'pi'].map(id => agent(id))

@@ -1,7 +1,7 @@
 import { createTypertRemoteInfo } from '@deepseek-ai/dsh-typert-protocol/remote-info'
 import type { TypertRemoteInfo, TypertRemoteMethod, TypertRemoteMethodSpec } from '@deepseek-ai/dsh-typert-protocol'
 import { z, type ZodType } from 'zod'
-import { AGENT_ID_PATTERN } from '../config.js'
+import { AGENT_ID_PATTERN } from '../acp/agent-id.js'
 
 export const ACP_SETTINGS_REMOTE_NAME = 'acpSettings'
 

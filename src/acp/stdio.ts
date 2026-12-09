@@ -777,11 +777,18 @@ class StdioSession implements BackendSession {
   }
 }
 
+interface PendingInspection {
+  controller: AbortController
+  result: Promise<ModelInspection>
+  waiters: number
+}
+
 export class StdioBackend implements AgentBackend {
   readonly fingerprint: string
   readonly toolCompatibility = acpToolCompatibility
   readonly quota?: BackendQuota
   private readonly catalog = new Map<string, { expires: number, value: BackendModel[] | ModelInspection }>()
+  private readonly inspections = new Map<string, PendingInspection>()
   private codexCatalog?: { expires: number; windows: ReadonlyMap<string, number> }
 
   constructor(private readonly config: AgentConfig, private readonly startupTimeoutMs: number, provider: string) {
@@ -935,25 +942,49 @@ export class StdioBackend implements AgentBackend {
   }
 
   async inspect(id: string, signal?: AbortSignal, cwd = this.config.cwd ?? process.cwd()): Promise<ModelInspection> {
+    signal?.throwIfAborted()
     const key = JSON.stringify([cwd, id])
     const current = this.catalog.get(key)
     if (current && current.expires > Date.now() && !Array.isArray(current.value)) return current.value
-    const value = await this.probe(signal, async (session, startup) => {
-      const model = session.models().find(candidate => candidate.id === id)
-      if (!model) throw new Error(`底座没有公布模型 ${id}`)
-      const contextWindow = await session.inspectModel(id, cwd, startup)
-      return {
-        model: contextWindow === undefined ? model : { ...model, contextWindow },
-        image: session.image,
-        efforts: session.efforts(),
-        options: session.options(),
-        ...(session.agentName === codexAgentName && {
-          discoverContextWindow: (signal?: AbortSignal) => this.discoverCodexContextWindow(id, signal),
-        }),
+
+    let pending = this.inspections.get(key)
+    if (!pending) {
+      const controller = new AbortController()
+      const result = this.probe(controller.signal, async (session, startup) => {
+        const model = session.models().find(candidate => candidate.id === id)
+        if (!model) throw new Error(`底座没有公布模型 ${id}`)
+        const contextWindow = await session.inspectModel(id, cwd, startup)
+        return {
+          model: contextWindow === undefined ? model : { ...model, contextWindow },
+          image: session.image,
+          efforts: session.efforts(),
+          options: session.options(),
+          ...(session.agentName === codexAgentName && {
+            discoverContextWindow: (signal?: AbortSignal) => this.discoverCodexContextWindow(id, signal),
+          }),
+        }
+      }, cwd).then(value => {
+        if (!controller.signal.aborted) this.catalog.set(key, { value, expires: Date.now() + 300_000 })
+        return value
+      }).finally(() => {
+        if (this.inspections.get(key)?.controller === controller) this.inspections.delete(key)
+      })
+      pending = { controller, result, waiters: 0 }
+      this.inspections.set(key, pending)
+    }
+
+    const { result, controller } = pending
+    pending.waiters++
+    try {
+      return await (signal ? interruptible(() => result, signal) : result)
+    } finally {
+      // Session switches can cancel one reader while another still needs this probe.
+      pending.waiters--
+      if (pending.waiters === 0 && this.inspections.get(key) === pending) {
+        this.inspections.delete(key)
+        controller.abort()
       }
-    }, cwd)
-    this.catalog.set(key, { value, expires: Date.now() + 300_000 })
-    return value
+    }
   }
 
   private async probe<T>(

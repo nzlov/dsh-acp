@@ -3,12 +3,14 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
+import * as zod from 'zod'
 import { quotaSelectionChanged } from '../../lib/dsh/options-remote.js'
 
 async function loadClientModule(reactOverrides = {}) {
   const source = await readFile(new URL('../../lib/client.js', import.meta.url), 'utf8')
   let loaded
   const fakeRequire = id => {
+    if (id === 'zod') return zod
     if (id === 'react') {
       return {
         useCallback: fn => fn,
@@ -226,7 +228,7 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
   assert.equal(renderCost({ useProjection: () => ({ cost, liveRequests }), t: en }).props.children, expected)
 })
 
-function createQuotaRenderer() {
+function createSlotRenderer() {
   let active
   const hook = () => active.hooks[active.index++] ??= {}
   const same = (a, b) => a?.length === b.length && b.every((value, index) => Object.is(a[index], value))
@@ -335,9 +337,46 @@ function modelDirectory(current) {
   }
 }
 
+test('ACP option reads wait for native session history and abort when it closes', async t => {
+  const renderer = createSlotRenderer()
+  const requests = []
+  const { slots, dictionaries } = await registerClient(await loadClientModule(renderer.react), {
+    acpOptions: {
+      list(sessionId, signal) {
+        requests.push({ sessionId, signal })
+        return Promise.resolve({ ok: true, value: null })
+      },
+    },
+  })
+  const { entry, component } = slots.get('dsh-acp')
+  const sessionId = 'opening-options'
+  let openState = 'loading'
+  const slot = renderer.mount(component, {
+    ...entry.inject(sessionId), sessionId,
+    useProjection: () => ({ next: codex }),
+    useAccess: () => true,
+    useSession: select => select({ openState }),
+    t: key => dictionaries.en[key],
+  })
+  t.after(slot.unmount)
+  assert.equal(requests.length, 0)
+
+  openState = 'open'
+  slot.projectionChanged()
+  slot.redraw()
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].sessionId, sessionId)
+  assert.equal(requests[0].signal.aborted, false)
+
+  openState = 'loading'
+  slot.projectionChanged()
+  slot.redraw()
+  assert.equal(requests[0].signal.aborted, true)
+})
+
 async function quotaClient(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const renderer = createQuotaRenderer()
+  const renderer = createSlotRenderer()
   const client = await loadClientModule(renderer.react)
   const stores = new Map()
   const cordis = new Context()
@@ -376,7 +415,7 @@ async function quotaClient(t) {
       await directoriesScope
       return dispose
     },
-    mount(sessionId, initial = null, directory) {
+    mount(sessionId, initial = null, directory, openState = 'open') {
       if (directory) stores.set(sessionId, directory)
       let next = initial
       let running = false
@@ -384,13 +423,17 @@ async function quotaClient(t) {
         ...quota.entry.inject(sessionId), sessionId,
         useProjection: () => ({ next }),
         useAccess: () => true,
-        useSession: selector => selector({ running }),
+        useSession: selector => selector({ openState, running }),
         t: key => en[key],
       })
       t.after(slot.unmount)
       return {
         redraw: slot.redraw,
         unmount: slot.unmount,
+        setOpenState(value) {
+          openState = value
+          slot.projectionChanged()
+        },
         setRunning(value) {
           running = value
           slot.projectionChanged()
@@ -436,6 +479,22 @@ function quotaTrigger(slot) {
   if (button) assert.equal(tooltip.props.label, button.props['aria-label'])
   return button?.props
 }
+
+test('quota waits for native session history even with a cached model directory', async t => {
+  const { mount, provideDirectories, requests } = await quotaClient(t)
+  await provideDirectories()
+  const slot = mount('opening-quota', agy, modelDirectory(agy), 'loading')
+  assert.equal(requests.length, 0)
+
+  slot.setOpenState('open')
+  slot.redraw()
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].provider, agy.provider)
+
+  slot.setOpenState('loading')
+  slot.redraw()
+  assert.equal(requests[0].signal.aborted, true)
+})
 
 test('quota follows the host default, hides through pending provider switches, and reloads on projection convergence', async t => {
   const { mount, provideDirectories, requests } = await quotaClient(t)

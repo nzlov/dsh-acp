@@ -1,7 +1,6 @@
 import Schema from '@deepseek-ai/schemastery'
+import { AGENT_ID_PATTERN } from './acp/agent-id.js'
 import type { OptionValue } from './options/options.js'
-
-export const AGENT_ID_PATTERN = /^[a-z][a-z0-9-]*$/
 
 export interface AgentConfig {
   id: string

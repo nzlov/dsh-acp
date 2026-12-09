@@ -1,22 +1,27 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ModelSelectionProjection } from '@deepseek-ai/dsh-agent/types'
 import {
-  IconChevronDownOutlineRegular, IconGaugeOutlineRegular, IconRefreshOutlineRegular,
+  Button, IconChevronDownOutlineRegular, IconGaugeOutlineRegular, IconRefreshOutlineRegular,
   MenuSurface, Switch, Tooltip, useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
 import type { AcpCostView } from '../usage/live-usage.js'
 import type { AcpOption, OptionChange, OptionValue, OptionView } from '../options/options.js'
 import { optionRemote, quotaSelectionChanged } from '../dsh/options-remote.js'
 import { ACP_SETTINGS_REMOTE_NAME, acpSettingsListResponseSchema, acpSettingsRemoteDescriptor } from '../dsh/settings-remote.js'
-import { AcpSettingsSection, type AcpSettingsActions } from './settings-section.js'
+import type { AcpSettingsActions } from './settings-section.js'
 import {
   findGeminiSummary, isFiveHourBucket, isGeminiQuotaGroup, isWeeklyBucket, quotaTone,
   type QuotaBucket, type QuotaTone, type QuotaView,
 } from '../usage/quota.js'
 import menuStyles from './options-menu.css'
+
+// The DSH bundle factory resolves package-local browser chunks.
+declare const require: {
+  async(specifier: './client.settings.js'): Promise<typeof import('./settings-section.js')>
+}
 
 const slot = 'conversation.input.right'
 const costSlot = 'conversation.composer.dock'
@@ -164,6 +169,7 @@ function observeModelDirectories(ctx: Context): ObservableSnapshot<ModelDirector
 }
 
 interface SessionStateSlice {
+  openState?: 'cold' | 'loading' | 'open' | 'error'
   running?: boolean
 }
 
@@ -173,6 +179,7 @@ interface SlotProps extends ConfigActions {
   sessionId: string
   useProjection(key: 'modelSelection'): ModelSelectionProjection | undefined
   useAccess(action: string): boolean | undefined
+  useSession?: UseSessionHook
   t: Translator
 }
 
@@ -276,9 +283,30 @@ function registerAcpSettings(ctx: ClientContext): void {
   }
   ctx.slots.inject(settingsSlot, () => ctx.slots.register({
     name: settingsSlot, id: 'acp', order: 15, label: () => 'ACP', inject: () => ({ actions }),
-  }, AcpSettingsSection))
+  }, SettingsSlot))
   ctx.slots.inject(settingsIconSlot, () => ctx.slots.register({ name: settingsIconSlot, id: 'acp' },
     ({ size }) => <IconGaugeOutlineRegular size={size} aria-hidden />))
+}
+
+function SettingsSlot({ actions }: { actions: AcpSettingsActions }) {
+  const [section, setSection] = useState<ComponentType<{ actions: AcpSettingsActions }> | 'error'>()
+  useEffect(() => {
+    if (section !== undefined) return
+    let mounted = true
+    void require.async('./client.settings.js').then(
+      ({ AcpSettingsSection }) => { if (mounted) setSection(() => AcpSettingsSection) },
+      () => { if (mounted) setSection('error') },
+    )
+    return () => { mounted = false }
+  }, [section])
+
+  if (section === 'error') {
+    return <p role="alert">无法加载 ACP 设置。 <Button type="button" variant="outline" size="sm"
+      onClick={() => setSection(undefined)}>重试</Button></p>
+  }
+  if (section === undefined) return <p role="status">正在加载 ACP 设置…</p>
+  const Section = section
+  return <Section actions={actions} />
 }
 
 async function unwrapRemote<T>(response: Promise<ClientResult<T>>): Promise<T> {
@@ -326,19 +354,21 @@ function registerQuota(ctx: ClientContext, modelDirectories: QuotaSlotProps['mod
   }, QuotaSlot))
 }
 
-function OptionsSlot({ sessionId, useProjection, useAccess, t, list, select }: SlotProps) {
+function OptionsSlot({ sessionId, useProjection, useAccess, useSession, t, list, select }: SlotProps) {
   const selected = useProjection('modelSelection')?.next
   const readable = useAccess('acpOptions/list') !== false
   const selectable = useAccess('acpOptions/select') !== false
   const canPrompt = useAccess('session/prompt') !== false
-  if (!readable || !selected || !selected.provider.startsWith('acp-')) return null
+  const ready = useSession?.(state => state.openState === undefined || state.openState === 'open') ?? true
+  if (!ready || !readable || !selected || !selected.provider.startsWith('acp-')) return null
   return <OptionsControls key={JSON.stringify([sessionId, selected.provider, selected.model])}
     t={t} list={list} select={select} writable={selectable && canPrompt} />
 }
 
 function QuotaSlot({ sessionId, modelDirectories, useProjection, useAccess, useSession, t, get }: QuotaSlotProps) {
+  const ready = useSession?.(state => state.openState === undefined || state.openState === 'open') ?? true
   const directories = useSyncExternalStore(modelDirectories.subscribe, modelDirectories.getSnapshot)
-  const directory = useMemo(() => directories?.directoryFor(sessionId).store, [directories, sessionId])
+  const directory = useMemo(() => ready ? directories?.directoryFor(sessionId).store : undefined, [directories, ready, sessionId])
   const projected = useProjection('modelSelection')?.next
   const projectedProvider = projected?.provider
   const model = useSyncExternalStore(
@@ -348,7 +378,7 @@ function QuotaSlot({ sessionId, modelDirectories, useProjection, useAccess, useS
   const provider = directory ? model?.current?.provider : projectedProvider
   const readable = useAccess('acpQuota/get') !== false
   const running = useSession?.(state => state.running) ?? false
-  if (!readable || !provider?.startsWith('acp-')) return null
+  if (!ready || !readable || !provider?.startsWith('acp-')) return null
   if (model?.pending && model.pending.provider !== provider) return null
   if (projectedProvider !== undefined && projectedProvider !== provider) return null
   const selectionKey = JSON.stringify([projectedProvider, projected?.model, model?.current?.model, Boolean(model?.pending)])
@@ -518,7 +548,7 @@ function QuotaControls({ provider, quotaKey, selectionKey, directory, running, t
   }, [get, provider, quotaKey])
 
   // Selection can settle on a different model of the same provider.
-  useLayoutEffect(() => {
+  useEffect(() => {
     load(false)
     return () => {
       clearTimeout(retryTimer.current)
