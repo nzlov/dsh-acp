@@ -22,7 +22,7 @@ dsh-acp 将 ACP 智能体接入 DSH 原生会话。集成以 DSH、ACP 和目标
 
 ## 发布
 
-通过公共 npm 发布 `@nzlov/dsh-acp`。收录 YAML 随 awesome-dsh-plugin 目录仓库的投稿提交。
+推送与 `package.json` 版本匹配的 `v<version>` 标签，由 GitHub Actions 将 `@nzlov/dsh-acp` 发布到公共 npm。收录 YAML 随 awesome-dsh-plugin 目录仓库的投稿提交。
 
 ## 原生界面与接口
 
