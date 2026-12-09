@@ -7,16 +7,11 @@ import {
 import type { TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
-import type { ReportedCost } from '../usage/tokens.js'
 import type { AcpCostView } from '../usage/live-usage.js'
 import type { AcpOption, OptionChange, OptionValue, OptionView } from '../options/options.js'
-import { childSessionRemote } from '../dsh/child-session-remote.js'
 import { optionRemote, quotaSelectionChanged } from '../dsh/options-remote.js'
 import { ACP_SETTINGS_REMOTE_NAME, acpSettingsListResponseSchema, acpSettingsRemoteDescriptor } from '../dsh/settings-remote.js'
 import { AcpSettingsSection, type AcpSettingsActions } from './settings-section.js'
-import { registerChildSessions } from './child-sessions.js'
-import { liveToolActivityDefinition, replayToolActivityDefinition, replayToolEvidenceDefinition } from './tool-activity-client.js'
-import type { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {
   findGeminiSummary, isFiveHourBucket, isGeminiQuotaGroup, isWeeklyBucket, quotaTone,
   type QuotaBucket, type QuotaTone, type QuotaView,
@@ -73,8 +68,6 @@ const en = {
   normal: 'Normal', fast: 'Fast', enabled: 'On', disabled: 'Off',
   default: 'Default', plan: 'Plan',
   reportedCost: 'Agent-reported session cost',
-  liveRequests: 'Completed calls in current request',
-  estimatedCost: 'Estimated cost',
   quotaTitle: 'Subscription Quota',
   quotaUnavailable: 'Quota unavailable',
   quotaLoading: 'Refreshing…',
@@ -99,8 +92,6 @@ const zh: typeof en = {
   normal: '普通', fast: '快速', enabled: '开启', disabled: '关闭',
   default: '默认', plan: '计划',
   reportedCost: '底座上报的累计费用',
-  liveRequests: '本次请求已完成调用',
-  estimatedCost: '估算费用',
   quotaTitle: '订阅额度',
   quotaUnavailable: '额度不可用',
   quotaLoading: '刷新中…',
@@ -251,7 +242,7 @@ export async function apply(context: Context): Promise<void> {
   const dispose = await ctx.remote.$mount({
     package: optionRemote.package,
     descriptors: [
-      ...optionRemote.descriptors, ...childSessionRemote.descriptors,
+      ...optionRemote.descriptors,
       ...acpSettingsRemoteDescriptor.descriptors.filter(descriptor => descriptor !== settingsRemove),
     ],
   })
@@ -263,17 +254,10 @@ export async function apply(context: Context): Promise<void> {
     document.head.append(style)
     return () => style.remove()
   }, 'dsh-acp: options menu styles')
-  ctx.inject(['uiConversation'], scope => {
-    const conversation = (scope as Context & { uiConversation?: UiConversation }).uiConversation
-    conversation?.events.register(liveToolActivityDefinition)
-    conversation?.events.register(replayToolEvidenceDefinition)
-    conversation?.events.register(replayToolActivityDefinition)
-  })
   ctx.inject(['remote.acpOptions'], scope => registerOptions(scope as ClientContext))
   const modelDirectories = observeModelDirectories(ctx)
   ctx.inject(['remote.acpQuota'], scope => registerQuota(scope as ClientContext, modelDirectories))
   ctx.inject([`remote.${ACP_SETTINGS_REMOTE_NAME}`], scope => registerAcpSettings(scope as ClientContext))
-  ctx.inject(['sidebarRight', 'sidebarRightTabs', 'remote.acpChildSession'], registerChildSessions)
   ctx.slots.inject(costSlot, () => ctx.slots.register({
     name: costSlot, id: 'dsh-acp-reported-cost', locale: namespace, order: 10,
   }, ReportedCostSlot))
@@ -304,17 +288,10 @@ async function unwrapRemote<T>(response: Promise<ClientResult<T>>): Promise<T> {
 }
 
 function ReportedCostSlot({ useProjection, t }: CostSlotProps) {
-  const { cost, liveRequests } = useProjection('acpReportedCost') ?? {}
-  if (!cost && !liveRequests) return null
+  const cost = useProjection('acpReportedCost')?.cost
+  if (!cost) return null
   const format = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 8 })
-  const amount = (value: ReportedCost) => `${format.format(value.amount)} ${value.currency}`
-  const parts = []
-  if (cost) parts.push(`${t('reportedCost')} ${amount(cost)}`)
-  if (liveRequests) {
-    parts.push(`${t('liveRequests')} ${format.format(liveRequests.calls)} · ${format.format(liveRequests.tokens)} tokens`)
-    if (liveRequests.estimatedCost) parts.push(`${t('estimatedCost')} ${amount(liveRequests.estimatedCost)}`)
-  }
-  const label = parts.join(' · ')
+  const label = `${t('reportedCost')} ${format.format(cost.amount)} ${cost.currency}`
   return <span className="dsh-acp-reported-cost" title={label}>{label}</span>
 }
 

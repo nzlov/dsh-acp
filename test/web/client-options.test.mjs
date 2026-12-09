@@ -67,6 +67,7 @@ async function loadClientModule(reactOverrides = {}) {
 async function registerClient(client, remote = {}) {
   let dictionaries
   const slots = new Map()
+  const services = new Set()
   const ctx = {
     remote: { async $mount() { return () => {} }, ...remote },
     locale: {
@@ -87,12 +88,20 @@ async function registerClient(client, remote = {}) {
     },
     effect(fn) { fn() },
     inject(deps, callback) {
+      for (const dep of deps) services.add(dep)
       if (!deps.includes('sidebarRight') && !deps.includes('modelDirectories')) callback(ctx)
     },
   }
   await client.apply(ctx)
-  return { slots, dictionaries }
+  return { slots, dictionaries, services }
 }
+
+test('ACP client limits its UI to composer and settings', async () => {
+  const { services } = await registerClient(await loadClientModule())
+  for (const service of ['uiConversation', 'sidebarRight', 'sidebarRightTabs', 'remote.acpChildSession']) {
+    assert.equal(services.has(service), false, service)
+  }
+})
 
 test('client formats AGY cropped mode and Codex collaboration_mode in Chinese and English', async () => {
   const client = await loadClientModule()
@@ -210,11 +219,11 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
 
   assert.equal(renderCost({ useProjection: () => undefined, t: zh }), null)
   const liveRequests = { calls: 2, tokens: 350, estimatedCost: { amount: 0.012, currency: 'USD' } }
-  const live = renderCost({ useProjection: () => ({ liveRequests }), t: zh })
-  assert.equal(live.type, 'span')
-  assert.equal(live.props.children, `本次请求已完成调用 2 · 350 tokens · 估算费用 ${new Intl.NumberFormat().format(0.012)} USD`)
-  assert.equal(renderCost({ useProjection: () => ({ cost: { amount: 1, currency: 'credits' } }), t: en }).props.children,
-    'Agent-reported session cost 1 credits')
+  assert.equal(renderCost({ useProjection: () => ({ liveRequests }), t: zh }), null)
+  const cost = { amount: 1, currency: 'credits' }
+  const expected = 'Agent-reported session cost 1 credits'
+  assert.equal(renderCost({ useProjection: () => ({ cost }), t: en }).props.children, expected)
+  assert.equal(renderCost({ useProjection: () => ({ cost, liveRequests }), t: en }).props.children, expected)
 })
 
 function createQuotaRenderer() {

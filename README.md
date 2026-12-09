@@ -117,17 +117,17 @@ DSH Web 宿主重启后，插件自动在原会话开启一轮，继续因宿主
 
 上下文预算优先使用 ACP 上报的容量和用量。预算不足时，已续接的会话优先使用底座公布的原生压缩命令。新建会话优先缩短交接。底座的请求限制可通过 `maxPromptRequestBytes` 和 `maxPromptTextCharacters` 配置。已识别的 Codex ACP 默认按 1,048,576 个文本字符检查。ACP 未提供模型 tokenizer 时，上下文预算使用估算值。
 
-底座通过 `dsh` MCP 服务发起的请求走 DSH 原生工具执行与审批。原生 `tool/call` 和 `tool/result` 进入同一会话，工具结果返回给等待中的 ACP 回合。底座上报的内部工具调用作为独立节点实时进入原生「过程」，状态更新沿用该调用的节点。计划和上下文用量按 ACP 实报存入助手消息的重放元数据。
+底座通过 `dsh` MCP 服务发起的请求走 DSH 原生工具执行与审批。原生 `tool/call` 和 `tool/result` 进入同一会话，工具结果返回给等待中的 ACP 回合。计划和上下文用量按 ACP 实报存入助手消息的重放元数据。
 
 启用了 DSH 委派工具时，ACP 可通过 `dsh` MCP 使用 `subagent` 或 `subagent_fork`。使用程序化工具调用的会话通过 `run_code` 调用 SDK 公布的委派工具。DSH 创建并记录子会话，原生会话树和编队可显示子会话，子会话也可以使用 ACP 模型。DSH 会把跨 Agent 消息和子会话完成通知送入收件方当前的 ACP 回合。
 
-AGY Headless 和 Codex ACP 自建的子会话可从父会话「过程」中的委派记录打开，在 Web 右栏查看历史和逐笔用量。AGY 读取底座的 JSONL 转录，Codex 核对父子线程后读取 App Server 已保存的轮次和条目，并用本地 Rollout Trace 取得独立用量。历史和用量保存在当前 DSH profile 的插件存储中，父会话重开后仍可查看。刷新会尝试读取底座上新增的历史，按源记录 ID 更新并对请求 ID 去重。
+插件记录 AGY Headless 和 Codex ACP 自建子会话的历史和逐笔用量。AGY 读取底座的 JSONL 转录，Codex 核对父子线程后读取 App Server 已保存的轮次和条目，并用本地 Rollout Trace 取得独立用量。历史和用量保存在当前 DSH profile 的插件存储中，按源记录 ID 更新并对请求 ID 去重。
 
-底座自建子会话的逐笔记录保留可核实的模型和 token 分项，独立于父会话的原生费用。AGY 和 Codex 的当前子会话接口没有逐笔实报金额，面板的金额显示为未知。由 DSH 委派的子会话沿用原生会话统计。
+底座自建子会话的逐笔记录保留可核实的模型和 token 分项，独立于父会话的原生费用。AGY 和 Codex 的当前子会话接口没有逐笔实报金额。由 DSH 委派的子会话沿用原生会话统计。
 
 底座通过 `usage_update.cost` 上报会话累计费用时，Web 输入框下方即时显示金额和原单位。会话创建时已收到的占用和费用也会在首个请求开始时显示。挂载 `dsh-cost-meter` 后，底座提供的 token 用量进入原生「本会话费用明细」。同一 DSH 步骤内的多笔用量按 token 分项合计。费用插件优先按配置的模型结算，Codex ACP 提供唯一响应模型时可用其匹配备用价格。
 
-Codex ACP 和 AGY Headless 在请求运行期间向 DSH 会话投影推送已完成的调用数和 token，工具等待期间也会更新。输入框下方沿用累计费用的展示位置。当前路由在 `dsh-cost-meter` 中显式配置固定自定义单价时，同时显示估算金额。正式账单在 ACP 请求返回并完成用量对账后更新。
+Codex ACP 和 AGY Headless 在请求运行期间向 DSH 会话投影推送已完成的调用数和 token，工具等待期间也会更新。当前路由在 `dsh-cost-meter` 中显式配置固定自定义单价时，投影还提供估算金额。正式账单在 ACP 请求返回并完成用量对账后更新。
 
 Codex ACP 的逐请求用量通过本地 Rollout Trace 获取。插件使用录制对应的 Codex CLI 还原当前回合，按请求 ID 保存模型、token 和能核对的工具关联。临时 trace 可含提示和工具数据，会话进程结束时清理。原生 ACP 汇总是 trace 不可用或用量对账失败时的计费来源。
 
