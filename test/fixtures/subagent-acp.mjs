@@ -4,10 +4,13 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
+import { RequestError } from '@agentclientprotocol/sdk'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
-const [directory, backend, toolMode, sessionMode, delegateTool = 'subagent'] = process.argv.slice(2)
+const [directory, backend, toolMode, sessionMode, delegateTool = 'subagent', scenario] = process.argv.slice(2)
+const codex = scenario === 'codex'
+let writerConflictsRemaining = codex ? 2 : 0
 const ptc = toolMode === 'ptc'
 const model = backend === 'worker' ? 'worker-model' : 'default'
 let sessionId
@@ -21,7 +24,7 @@ const configOptions = () => [
   }] : []),
 ]
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
-const record = value => appendFileSync(join(directory, 'subagent-requests.jsonl'), JSON.stringify({ backend, model, sessionId, ...value }) + '\n')
+const record = value => appendFileSync(join(directory, 'subagent-requests.jsonl'), JSON.stringify({ backend, model, sessionId, pid: process.pid, ...value }) + '\n')
 const update = value => send({ method: 'session/update', params: { sessionId, update: value } })
 
 function reportContext(used, size, amount) {
@@ -88,7 +91,11 @@ async function startSubagent() {
 async function request(method, params) {
   switch (method) {
     case 'initialize':
-      return { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {}, ...(sessionMode !== 'new-only' && { resume: {} }) } } }
+      return {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { close: {}, ...(sessionMode !== 'new-only' && { resume: {} }) } },
+        ...(codex && { agentInfo: { name: '@agentclientprotocol/codex-acp', version: '1' } }),
+      }
     case 'session/new':
       sessionId = randomUUID()
       servers = params.mcpServers
@@ -101,9 +108,16 @@ async function request(method, params) {
       if (await readFile(join(directory, params.sessionId), 'utf8') !== backend) {
         throw new Error('ACP session crossed agents')
       }
+      record({ method, sessionId: params.sessionId })
+      if (writerConflictsRemaining > 0) {
+        writerConflictsRemaining--
+        throw RequestError.invalidRequest(
+          { reason: 'thread_active_writer', threadId: params.sessionId },
+          'This Codex session is in use by another Codex client',
+        )
+      }
       sessionId = params.sessionId
       servers = params.mcpServers
-      record({ method })
       return { configOptions: configOptions() }
     case 'session/set_config_option':
       if (params.configId !== 'mode' || !configOptions().find(option => option.id === 'mode')?.options.some(option => option.value === params.value)) {
@@ -142,7 +156,7 @@ async function request(method, params) {
         text = 'Parent received the recheck'
       } else if (textBlocks.includes('This user input was queued before stopping.')) {
         text = 'Parent handled the queued user input'
-      } else if (textBlocks.includes('Continue after stopping the child.')) {
+      } else if (textBlocks.includes('Continue after stopping the child.') || textBlocks.includes('Continue in the next DSH turn.')) {
         text = 'Parent handled the new user input'
       } else if (textBlocks.includes('Delegate via DSH') || textBlocks[0] === '/delegate') {
         if (textBlocks[0] !== '/delegate' && delegateTool === 'subagent') assertDelegationGuidance(textBlocks)
@@ -154,6 +168,7 @@ async function request(method, params) {
       return { stopReason: 'end_turn', ...(usage && { usage }) }
     }
     case 'session/close':
+      if (codex) record({ method })
       return {}
     default:
       throw new Error(`Unexpected ACP method ${method}`)
@@ -169,6 +184,8 @@ lines.on('line', line => {
   }
   void request(method, params).then(
     result => send({ id, result }),
-    error => send({ id, error: { code: -32603, message: error.message } }),
+    error => send({ id, error: error instanceof RequestError
+      ? { code: error.code, message: error.message, data: error.data }
+      : { code: -32603, message: error.message } }),
   )
 })

@@ -42,6 +42,7 @@ const cancelled = { outcome: { outcome: 'cancelled' as const } }
 const sessionUpdateGraceMs = 150
 const contextResumeTimeoutMs = 1_000
 const codexMaxPromptTextCharacters = 1_048_576
+const codexResumeRetryDelaysMs = [100, 250, 500, 1_000, 1_000]
 
 function codexHistoryOptions(
   config: AgentConfig, cwd: string, args: readonly string[], env: NodeJS.ProcessEnv,
@@ -99,6 +100,29 @@ async function interruptible<T>(start: () => Promise<T>, signal: AbortSignal): P
 
 function lostSession(error: unknown): boolean {
   return error instanceof RequestError && (error.code === -32002 || error.code === -32601)
+}
+
+function codexThreadInUse(error: unknown, sessionId: string): boolean {
+  if (!(error instanceof RequestError) || error.code !== -32600) return false
+  const { data } = error
+  return data !== null && typeof data === 'object'
+    && 'reason' in data && data.reason === 'thread_active_writer'
+    && 'threadId' in data && data.threadId === sessionId
+}
+
+async function resumeWithRetry<T>(
+  resume: () => Promise<T>, agentName: string | undefined, sessionId: string, signal: AbortSignal,
+): Promise<T> {
+  // Codex can hold the thread's writer lock while the previous ACP connection shuts down.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await interruptible(resume, signal)
+    } catch (error) {
+      const wait = codexResumeRetryDelaysMs[attempt]
+      if (wait === undefined || agentName !== codexAgentName || !codexThreadInUse(error, sessionId)) throw error
+      await delay(wait, undefined, { signal })
+    }
+  }
 }
 
 class StdioPeer {
@@ -377,9 +401,10 @@ class StdioSession implements BackendSession {
     return this.state.commands
   }
 
-  get reusable(): boolean {
-    return this.capabilities.loadSession === true && this.capabilities.sessionCapabilities?.resume == null
-      && !this.peer.connection.signal.aborted && this.peer.child.exitCode === null && this.peer.child.signalCode === null
+  get reuseScope(): BackendSession['reuseScope'] {
+    if (this.peer.connection.signal.aborted || this.peer.child.exitCode !== null || this.peer.child.signalCode !== null) return
+    if (this.agentName === codexAgentName) return 'turn'
+    if (this.capabilities.loadSession === true && this.capabilities.sessionCapabilities?.resume == null) return 'idle'
   }
 
   get image(): boolean {
@@ -900,8 +925,9 @@ export class StdioBackend implements AgentBackend {
         for (const method of methods) {
           let response
           try {
-            response = await interruptible(() => peer.request(method, { sessionId, ...workspace }), startup)
+            response = await resumeWithRetry(() => peer.request(method, { sessionId, ...workspace }), agentName, sessionId, startup)
           } catch (error) {
+            startup.throwIfAborted()
             if (!lostSession(error)) throw error
             peer.forgetSession(sessionId)
             continue

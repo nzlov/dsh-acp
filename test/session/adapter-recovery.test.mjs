@@ -52,7 +52,7 @@ function fixture(backend) {
 
 function remote(id, prompt) {
   return {
-    id, prompt, image: false, resumed: false, reusable: false,
+    id, prompt, image: false, resumed: false,
     contextWindow: () => 2_048, contextUsage: () => undefined, reportedSessionCost: () => undefined,
     promptRequestSize: () => ({ bytes: 0, textCharacters: 0 }),
     async select() {}, async syncPermissions() {}, async close() {},
@@ -136,7 +136,7 @@ test('registers routes from an empty adapter and replaces only changed configura
 test('closes idle sessions of retired routes and leaves unchanged route sessions available', async () => {
   let closed = 0
   const peer = remote('idle-acp-session', async () => ({ stopReason: 'end_turn' }))
-  peer.reusable = true
+  peer.reuseScope = 'idle'
   peer.clearCommandObserver = () => {}
   peer.close = async () => { closed++ }
   const { adapter, session, request } = fixture({
@@ -171,7 +171,7 @@ for (const [label, agents] of [
       assert.deepEqual(result.content, [{ type: 'text', text: 'finished' }])
       return { stopReason: 'end_turn' }
     })
-    peer.reusable = true
+    peer.reuseScope = 'idle'
     peer.clearCommandObserver = () => {}
     peer.close = async () => { closed++ }
     const { adapter, session, request } = fixture({

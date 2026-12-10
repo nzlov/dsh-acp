@@ -77,7 +77,7 @@ export interface BackendPromptResponse extends PromptResponse {
 export interface BackendSession {
   readonly id: string
   readonly resumed: boolean
-  readonly reusable: boolean
+  readonly reuseScope?: 'turn' | 'idle'
   readonly image: boolean
   readonly availableCommands?: readonly AvailableCommand[]
   observeCommands(listener: (commands: readonly AvailableCommand[]) => void, signal: AbortSignal): Promise<void>

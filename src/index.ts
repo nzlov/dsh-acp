@@ -145,8 +145,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     turnQuotas.delete(session)
     void adapter.restartRecovery?.end(session.id, event.data.turn, event.data.reason)
       .catch(error => ctx.logger.warn('dsh-acp: 无法清理重启恢复记录', error))
-    if (event.data.reason.kind !== 'completed') void adapter.router.discardIdle(session.id, event.data.turn)
-    void adapter.router.stop(session.id, event.data.turn)
+    void adapter.router.endTurn(session.id, event.data.turn, event.data.reason.kind === 'completed')
   })
   ctx.on('session/disposed', session => {
     void adapter.router.discardIdle(session.id)

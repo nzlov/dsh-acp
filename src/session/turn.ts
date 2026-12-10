@@ -200,7 +200,8 @@ type IdleConnection = {
   bridge?: ToolBridge
   key: string
   turn: number | undefined
-  timer: ReturnType<typeof setTimeout>
+  scope: NonNullable<BackendSession['reuseScope']>
+  timer?: ReturnType<typeof setTimeout>
 }
 
 const idleTimeoutMs = 60_000
@@ -212,33 +213,43 @@ export class SessionRouter {
   private readonly idle = new Map<string, IdleConnection>()
   private readonly retiring = new Map<string, Promise<void>>()
 
-  async take(id: string, key: string, previousId: string | undefined): Promise<IdleConnection | undefined> {
-    await this.retiring.get(id)
+  async take(id: string, run: ActiveTurn, previousId: string | undefined): Promise<IdleConnection | undefined> {
+    let closing = this.retiring.get(id)
+    while (closing) {
+      await closing
+      closing = this.retiring.get(id)
+    }
+    run.signal.throwIfAborted()
     const cached = this.idle.get(id)
     if (!cached) return undefined
-    if (cached.key !== key || cached.session.id !== previousId || !cached.session.reusable) {
+    if (cached.key !== run.connectionKey || cached.session.id !== previousId || !cached.session.reuseScope
+      || (cached.scope === 'turn' && cached.turn !== run.number)) {
       await this.discardIdle(id)
       return undefined
     }
     this.idle.delete(id)
     clearTimeout(cached.timer)
+    run.session = cached.session
+    run.bridge = cached.bridge
     return cached
   }
 
   keep(id: string, run: ActiveTurn): void {
     const { session, bridge, connectionKey: key, number: turn } = run
-    if (!session?.reusable || key === undefined || run.signal.aborted) return
+    if (!session || key === undefined || run.signal.aborted) return
+    const scope = session.reuseScope
+    if (!scope || (scope === 'turn' && turn === undefined)) return
     void this.discardIdle(id)
     session.clearCommandObserver()
     bridge?.setDispatch(undefined)
     run.session = undefined
     run.bridge = undefined
-    const timer = setTimeout(() => void this.discardIdle(id, turn), idleTimeoutMs)
-    timer.unref()
-    this.idle.set(id, { session, provider: run.provider, bridge, key, turn, timer })
-    if (this.idle.size > idleConnectionLimit) {
-      const oldest = this.idle.keys().next().value
-      if (oldest !== undefined) void this.discardIdle(oldest)
+    const timer = scope === 'idle' ? setTimeout(() => void this.discardIdle(id, turn), idleTimeoutMs) : undefined
+    timer?.unref()
+    this.idle.set(id, { session, provider: run.provider, bridge, key, turn, scope, timer })
+    if (scope === 'idle') {
+      const idle = [...this.idle].filter(([, connection]) => connection.scope === 'idle')
+      if (idle.length > idleConnectionLimit) void this.discardIdle(idle[0][0])
     }
   }
 
@@ -274,6 +285,11 @@ export class SessionRouter {
   async release(sessionId: string | undefined, run: ActiveTurn): Promise<void> {
     await run.close()
     if (sessionId !== undefined && this.active.get(sessionId) === run) this.active.delete(sessionId)
+  }
+
+  async endTurn(id: string, turn: number, completed: boolean): Promise<void> {
+    const closing = !completed || this.idle.get(id)?.scope === 'turn' ? this.discardIdle(id, turn) : undefined
+    await Promise.all([closing, this.stop(id, turn)])
   }
 
   async stop(sessionId: string, turn?: number): Promise<void> {

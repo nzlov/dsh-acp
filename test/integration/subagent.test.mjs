@@ -20,6 +20,10 @@ test('ACP run_code creates a native DSH child and restores isolated ACP sessions
   t => verifySubagent(t, { ptc: true, restore: true }))
 test('ACP run_code forks a native DSH child with completed history and an independent ACP session', testOptions,
   t => verifySubagent(t, { ptc: true, fork: true, restore: true }))
+test('Codex reuses the ACP connection for a child result and releases it at the end of the DSH turn', testOptions,
+  t => verifySubagent(t, { codex: true, ptc: true }))
+test('Codex resumes the original thread if the ACP connection exits before the child result', testOptions,
+  t => verifySubagent(t, { codex: true, disconnectBeforeNotice: true }))
 test('switching ACP agents in the same DSH turn carries the child result and original user input', testOptions,
   t => verifySubagent(t, { switchBackend: true }))
 test('a confirmed slash command does not block its child result on another ACP backend', testOptions,
@@ -43,6 +47,7 @@ test('the DSH session log preserves a slash command receipt across an ACP plugin
 
 async function verifySubagent(t, {
   ptc = false, fork = false, restore = false, switchBackend = false, slash = false, newOnly = false, reload = false,
+  codex = false, disconnectBeforeNotice = false,
   cancel = false, queueBeforeStopping = false, followupWhileStopping = false, steerWhileStopping = false, lateSettlement = false,
 } = {}) {
   const stock = useDshHost(hostLocation)
@@ -58,7 +63,8 @@ async function verifySubagent(t, {
   const delegateTool = fork ? 'subagent_fork' : 'subagent'
   const agents = ['child-fixture', ...(!fork ? ['worker'] : []), ...(switchBackend ? ['replacement'] : [])].map(id => ({
     id, command: process.execPath,
-    args: [fixture, directory, id, ptc ? 'ptc' : 'native', newOnly ? 'new-only' : 'resume', delegateTool],
+    args: [fixture, directory, id, ptc ? 'ptc' : 'native', newOnly ? 'new-only' : 'resume', delegateTool,
+      ...(codex && id === 'child-fixture' ? ['codex'] : [])],
     cwd: directory,
     ...(ptc && { permissionOptions: {
       'workspace-write:ask': { mode: 'workspace-ask' },
@@ -160,6 +166,12 @@ async function verifySubagent(t, {
         assert.deepEqual(childActivity(agent.session.snapshotEvents()), [])
         liveChildChecked = true
         if (switchBackend) agent.model.select(replacement)
+        if (disconnectBeforeNotice) {
+          const prompt = (await readWire()).find(event => event.method === 'session/prompt' && event.backend === 'child-fixture')
+          assert.ok(Number.isSafeInteger(prompt?.pid) && prompt.pid > 0 && prompt.pid !== process.pid)
+          process.kill(prompt.pid)
+          await t.waitFor(() => assert.throws(() => process.kill(prompt.pid, 0), { code: 'ESRCH' }), { timeout: 5_000 })
+        }
         if (allowParentTurnEnd) {
           if (queueBeforeStopping) queuedMessage = followup(agent, queuedInput)
           if (allowChildTurnEnd) {
@@ -347,8 +359,37 @@ async function verifySubagent(t, {
     } else {
       assert.equal(continuation.backend, 'child-fixture')
       assert.equal(continuation.sessionId, parentPrompt.sessionId)
-      assert.ok(wire.some(event => event.method === 'session/resume' && event.sessionId === parentPrompt.sessionId))
+      const resumes = wire.filter(event => event.method === 'session/resume' && event.sessionId === parentPrompt.sessionId)
       assert.deepEqual(continuation.textBlocks, noticeText)
+      if (!codex) {
+        assert.ok(resumes.length > 0)
+      } else {
+        const prompts = wire.filter(event => event.method === 'session/prompt' && event.backend === 'child-fixture')
+        assert.equal(prompts.length, 2)
+        if (disconnectBeforeNotice) {
+          assert.notEqual(continuation.pid, parentPrompt.pid)
+          assert.deepEqual(resumes.map(event => event.pid), Array(3).fill(continuation.pid))
+        } else {
+          assert.equal(continuation.pid, parentPrompt.pid)
+          assert.deepEqual(resumes, [])
+          await t.waitFor(() => assert.throws(() => process.kill(parentPrompt.pid, 0), { code: 'ESRCH' }), { timeout: 5_000 })
+          const afterTurn = await readWire()
+          assert.ok(afterTurn.some(event => event.method === 'session/close' && event.pid === parentPrompt.pid))
+
+          const nextInput = 'Continue in the next DSH turn.'
+          const nextSeq = agent.session.seq
+          followup(agent, nextInput)
+          await agent.whenIdle()
+          assertCompleted(agent.session.snapshotEvents().filter(event => event.seq >= nextSeq))
+          const nextRequests = (await readWire()).slice(afterTurn.length).filter(event =>
+            event.backend === 'child-fixture' && ['session/resume', 'session/prompt'].includes(event.method))
+          assert.deepEqual(nextRequests.map(event => event.method), ['session/resume', 'session/resume', 'session/resume', 'session/prompt'])
+          const nextPrompt = nextRequests.at(-1)
+          assert.notEqual(nextPrompt.pid, parentPrompt.pid)
+          assert.ok(nextRequests.every(event => event.pid === nextPrompt.pid && event.sessionId === parentPrompt.sessionId))
+          assert.deepEqual(nextPrompt.textBlocks, [nextInput])
+        }
+      }
     }
     if (restore) {
       await ctx.sessions.flush(agent.session)

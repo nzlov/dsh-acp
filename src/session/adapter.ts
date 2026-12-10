@@ -50,8 +50,8 @@ class AcpSessionRouter extends SessionRouter {
     if (session && !run.session) this.warmRoutes.set(id, { provider: run.provider, turn: run.number, session })
   }
 
-  override async take(id: string, key: string, previousId: string | undefined) {
-    const cached = await super.take(id, key, previousId)
+  override async take(id: string, run: ActiveTurn, previousId: string | undefined) {
+    const cached = await super.take(id, run, previousId)
     if (cached && this.warmRoutes.get(id)?.session === cached.session) this.warmRoutes.delete(id)
     return cached
   }
@@ -769,11 +769,10 @@ export class AcpAdapter extends LlmAdapter {
             request.provider, request.model, request.reasoningEffort, route.backend.fingerprint, cwd,
             permissions, options && [...options], wantsBridge,
           ])
-          cached = await this.router.take(id, active.connectionKey, previous?.id)
+          cached = await this.router.take(id, active, previous?.id)
         }
+        active.signal.throwIfAborted()
         if (cached) {
-          active.session = cached.session
-          active.bridge = cached.bridge
           active.bridge?.update(tools)
           active.bridge?.setDispatch(dispatch)
         } else if (wantsBridge) {
