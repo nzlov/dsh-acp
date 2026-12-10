@@ -1,6 +1,6 @@
 {
   "name": "@nzlov/dsh-acp",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Connect ACP agents to native DeepSeek Harness sessions.",
   "author": "nzlov",
   "license": "MIT",
@@ -42,7 +42,7 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "build": "node -e \"require('node:fs').rmSync('lib', { recursive: true, force: true })\" && tsc -p tsconfig.json && node scripts/build-client.mjs",
+    "build": "node -e \"require('node:fs').rmSync('lib', { recursive: true, force: true })\" && tsc -p tsconfig.json && node scripts/minify-lib.mjs && node scripts/build-client.mjs",
     "prepack": "npm run build",
     "test": "node --test \"test/{acp,dsh,session,web,usage,integration}/*.test.mjs\"",
     "check": "npm run build && npm test"
