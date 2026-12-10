@@ -25,8 +25,25 @@ export interface AcpTrace {
   stopReason: string
   updates: SessionUpdate[]
   activitiesRecorded?: true
+  toolUpdatesHash?: string
   usage?: Usage
   responseModel?: string
+}
+
+function isToolUpdate(update: SessionUpdate): boolean {
+  return update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update'
+}
+
+// Complete activity records carry the tool details. Keep their fingerprint in the reply for prefix validation.
+export function traceForReplay(trace: AcpTrace): AcpTrace {
+  if (!trace.activitiesRecorded) return trace
+  const tools = trace.updates.filter(isToolUpdate)
+  if (tools.length === 0) return trace
+  return {
+    ...trace,
+    updates: trace.updates.filter(update => !isToolUpdate(update)),
+    toolUpdatesHash: createHash('sha256').update(JSON.stringify(tools)).digest('hex'),
+  }
 }
 
 export type ReadImage = (ref: ImageAttachmentRef, signal: AbortSignal) => Promise<StoredImageAttachment>
@@ -53,8 +70,8 @@ export function latestContextUsage(trace: AcpTrace): ReturnType<typeof contextUs
 function historyRow(message: RequestMessage) {
   const source = message.source
   const identity = message.role === 'assistant' ? { provider: message.source.provider, model: message.source.model } : source
-  const tools = traceOf(message)?.updates.filter(update =>
-    update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+  const trace = traceOf(message)
+  const tools = trace?.toolUpdatesHash ?? trace?.updates.filter(isToolUpdate)
   return {
     role: message.role,
     ...(identity && { source: identity }),

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fileHandleText, projectFilesToText } from '@deepseek-ai/dsh-llm'
-import { buildContinuationPrompt, continuationInputs, HistoryPrefix, nextPromptInputs, prefixHash, resumeFrom } from '../../lib/session/history.js'
+import {
+  buildContinuationPrompt, continuationInputs, HistoryPrefix, nextPromptInputs, prefixHash, resumeFrom, traceForReplay,
+} from '../../lib/session/history.js'
 import { HostHistory } from '../../lib/session/host-history.js'
 import { turnUsage } from '../../lib/usage/tokens.js'
 
@@ -386,6 +388,30 @@ test('the incremental DSH prefix preserves historical checkpoint hashes and dete
   const before = verify(mutable, 1)
   mutable.messages[0].content[0].text = 'modified'
   assert.notEqual(verify(mutable, 1), before)
+})
+
+test('tool replay keeps legacy prefix hashes and fingerprints fully recorded tool updates', () => {
+  const tool = { sessionUpdate: 'tool_call_update', toolCallId: 'read', status: 'completed', rawOutput: { text: 'example' } }
+  const usage = { sessionUpdate: 'usage_update', used: 12, size: 1000 }
+  const trace = { kind: 'dsh-acp', version: 1, stopReason: 'end_turn', updates: [tool, usage] }
+  const recorded = { ...trace, activitiesRecorded: true }
+  const prefixOf = response => prefixHash({
+    system: 'fixture system',
+    messages: [{
+      id: 'a1', role: 'assistant', content: text('old reply'),
+      source: { kind: 'model', provider: 'acp-codex', model: 'model', replayState: { response } },
+    }],
+  }, 1, 'messages')
+
+  assert.equal(prefixOf(recorded), 'e44c7d120171f733c444b4eaa7305ae7ae78f6e751c2a980aac11751d07fbb82')
+  assert.equal(traceForReplay(trace), trace)
+
+  const replay = traceForReplay(recorded)
+  assert.deepEqual(replay.updates, [usage])
+  assert.deepEqual(recorded.updates, [tool, usage])
+  assert.equal(prefixOf(JSON.parse(JSON.stringify(replay))), prefixOf(replay))
+  const changed = traceForReplay({ ...recorded, updates: [{ ...tool, rawOutput: { text: 'edited' } }, usage] })
+  assert.notEqual(prefixOf(changed), prefixOf(replay))
 })
 
 test('a binding only resumes a matching committed DSH prefix in its original session', () => {

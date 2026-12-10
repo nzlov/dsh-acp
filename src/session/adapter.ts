@@ -16,7 +16,10 @@ import type { installAcpCommands } from '../dsh/commands.js'
 import type { AgentBackend, BackendPromptResponse, BackendSession } from '../acp/backend.js'
 import { normalizeAgentConfig, type Config, type AgentConfig } from '../config.js'
 import type { ContinuationCheckpoint, ContinuationState, ContinuationStore } from './continuation-store.js'
-import { buildContinuationPrompt, continuationInputs, isCompactionCheckpoint, latestContextUsage, nextPromptInputs, HistoryPrefix, prefixHash, resumeFrom, toAcpImage, traceOf, type AcpTrace, type Continuation, type ReadImage } from './history.js'
+import {
+  buildContinuationPrompt, continuationInputs, HistoryPrefix, isCompactionCheckpoint, latestContextUsage,
+  nextPromptInputs, prefixHash, resumeFrom, toAcpImage, traceForReplay, traceOf, type Continuation, type ReadImage,
+} from './history.js'
 import { HostHistory } from './host-history.js'
 import { finishReason, persistentUpdates, TextBlocks } from './stream.js'
 import { combinePromptUsage, contextUsage, turnUsage, type ReportedCost } from '../usage/tokens.js'
@@ -966,7 +969,7 @@ export class AcpAdapter extends LlmAdapter {
             continue
           }
         }
-        const trace: AcpTrace = {
+        const trace = traceForReplay({
           kind: 'dsh-acp', version: 1,
           stopReason: event.response.stopReason,
           updates: run.updates,
@@ -981,7 +984,7 @@ export class AcpAdapter extends LlmAdapter {
               ...(run.confirmedCommandIds.size > 0 && { confirmedCommandIds: [...run.confirmedCommandIds] }),
             },
           }),
-        }
+        })
         if (id !== undefined && run.submitted && event.response.stopReason === 'end_turn'
           && this.routes.get(request.provider) === route) this.router.keep(id, run)
         yield { type: 'finish', reason: finishReason(event.response), replayState: { response: trace } }
@@ -998,11 +1001,11 @@ export class AcpAdapter extends LlmAdapter {
         ? error.failure
         : new LlmError(error instanceof Error ? error.message : String(error), 'UNKNOWN').failure
       const trace = run?.updates.length
-        ? {
+        ? traceForReplay({
           kind: 'dsh-acp', version: 1, updates: run.updates, stopReason: 'error',
           ...(run.toolActivity?.complete && { activitiesRecorded: true }),
           ...(stepResponseModel && { responseModel: stepResponseModel }),
-        } satisfies AcpTrace
+        })
         : undefined
       yield {
         type: 'finish', reason: { kind: 'error', failure },

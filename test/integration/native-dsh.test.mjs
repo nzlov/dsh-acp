@@ -644,7 +644,10 @@ test('stock DSH records ACP tool activity and bridges native calls with legacy c
       const activity = readActivity(events)
       const reply = events.find(isReply)
       assert.ok(reply)
-      assert.equal(reply.data.message.source.replayState.response.activitiesRecorded, true)
+      const trace = reply.data.message.source.replayState.response
+      assert.equal(trace.activitiesRecorded, true)
+      assert.match(trace.toolUpdatesHash, /^[a-f0-9]{64}$/)
+      assert.ok(trace.updates.every(update => update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update'))
       const turn = events.find(event => event.type === 'turn/start').data.turn
       assert.ok(activity.every(record => record.ignorable === true && record.data.turn === turn && record.seq < reply.seq))
       assert.deepEqual(activity.map(record => record.data.activity.id), [
