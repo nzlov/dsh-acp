@@ -98,8 +98,17 @@ async function interruptible<T>(start: () => Promise<T>, signal: AbortSignal): P
   }
 }
 
-function lostSession(error: unknown): error is RequestError {
-  return error instanceof RequestError && (error.code === -32002 || error.code === -32601)
+function unavailableSessionReason(error: unknown, agentName: string | undefined, sessionId: string): string | undefined {
+  if (!(error instanceof RequestError)) return
+  const reason = `(${error.code}) ${error.message}`
+  if (error.code === -32002 || error.code === -32601) return reason
+  if (error.code !== -32602) return
+
+  // The Pi bridges put their missing-session details in different JSON-RPC fields.
+  if (agentName === 'pi-acp' && error.data === `Unknown sessionId: ${sessionId}`) {
+    return `${reason}: ${error.data}`
+  }
+  if (agentName === 'openma-pi-acp' && error.message === `Invalid params: unknown session: ${sessionId}`) return reason
 }
 
 function codexThreadInUse(error: unknown, sessionId: string): boolean {
@@ -929,8 +938,9 @@ export class StdioBackend implements AgentBackend {
             response = await resumeWithRetry(() => peer.request(method, { sessionId, ...workspace }), agentName, sessionId, startup)
           } catch (error) {
             startup.throwIfAborted()
-            if (!lostSession(error)) throw error
-            failures.push(`${method} (${error.code}) ${error.message}`)
+            const reason = unavailableSessionReason(error, agentName, sessionId)
+            if (reason === undefined) throw error
+            failures.push(`${method} ${reason}`)
             peer.forgetSession(sessionId)
             continue
           }

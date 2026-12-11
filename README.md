@@ -14,13 +14,21 @@ dsh plugin --profile web add @nzlov/dsh-acp
 
 请先在本机安装要使用的 ACP 程序，按对应底座的流程完成登录，并确保命令在 DSH 进程可见的 `PATH` 中。Windows 支持 `.cmd` 和 `.bat` shim。
 
-Web profile 启动后，若 `agents` 为空，插件会从 `PATH` 扫描以下五类底座，自动将检测到的底座可用模型注册到 DSH 原生模型选择器。
+Web profile 启动时，插件会从 DSH 进程的 `PATH` 扫描以下五类底座。`agents` 为空时，检测到的底座默认启用，可用模型会出现在 DSH 原生模型选择器。
 
 - Codex 使用 `@agentclientprotocol/codex-acp` 提供的 `codex-acp`。
 - Antigravity 使用 `agy acp`。
 - Claude 使用 `claude-agent-acp` 或 `claude-code-acp`。
 - OpenCode 使用 `opencode acp`。
-- Pi 使用 `pi-acp` 或 `openma-pi-acp`。
+- Pi 使用 `pi-acp` 或 `openma-pi-acp`，注册为 `acp-pi`。
+
+### Pi
+
+Pi 路由复用本机已有的 Pi 运行时、登录和模型配置。`pi-acp` 在 `PATH` 中查找 `pi`，也可用 `PI_ACP_PI_COMMAND` 指定可执行文件。[pi-acp 文档](https://github.com/svkozak/pi-acp#readme)
+
+`openma-pi-acp` 加载已安装的 Pi SDK，支持接收 DSH 传入的 MCP 工具。使用非标准安装位置时，可用 `PI_ACP_PI_PACKAGE_DIR` 指定 SDK 包目录。[openma-pi-acp 文档](https://github.com/openma-ai/pi-acp#readme)
+
+两种命令都可用时，自动发现优先选择 `pi-acp`。可在「设置 → ACP」更改命令及底座环境变量。DSH 进程中的 `PI_CODING_AGENT_DIR` 会随启动传给桥接器，底座配置可以覆盖它。
 
 ## 配置
 

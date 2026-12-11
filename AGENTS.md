@@ -20,6 +20,8 @@ dsh-acp 将 ACP 智能体接入 DSH 原生会话。集成以 DSH、ACP 和目标
 
 `npm run check` 构建并运行测试。设置 `DSH_ACP_TEST_HOST` 为已安装 DSH 的 `package.json` 路径可启用宿主联调。费用联调还读取 `DSH_ACP_TEST_COST_METER` 指向的费用插件 `package.json`。
 
+Pi 联调复用主机已有的 `pi` 运行程序。
+
 ## 发布
 
 推送与 `package.json` 版本匹配的 `v<version>` 标签后，[GitHub Actions 发布工作流](.github/workflows/publish.yml) 自动将 `@nzlov/dsh-acp` 发布到 npm。发布结果只需在该工作流的运行记录中确认。

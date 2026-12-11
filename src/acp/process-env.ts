@@ -10,6 +10,7 @@ const inheritedEnvironment = [
   'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY',
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
   'CODEX_HOME', 'CODEX_PATH',
+  'PI_CODING_AGENT_DIR',
 ]
 
 export function acpProcessEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {

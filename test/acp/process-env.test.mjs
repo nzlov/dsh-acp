@@ -23,6 +23,7 @@ test('ACP inherits launch and login values and requires route opt-in for other v
     HOME: '/ambient-home',
     XDG_CONFIG_HOME: '/ambient-config',
     CODEX_HOME: '/ambient-codex',
+    PI_CODING_AGENT_DIR: '/ambient-pi',
     DSH_ACP_TEST_SECRET: 'ambient',
     CODEX_ROLLOUT_TRACE_ROOT: '/ambient-trace',
   })
@@ -31,6 +32,7 @@ test('ACP inherits launch and login values and requires route opt-in for other v
   assert.equal(env.HOME, '/ambient-home')
   assert.equal(env.XDG_CONFIG_HOME, '/ambient-config')
   assert.equal(env.CODEX_HOME, '/ambient-codex')
+  assert.equal(env.PI_CODING_AGENT_DIR, '/ambient-pi')
   assert.equal(env.DSH_ACP_TEST_SECRET, undefined)
   assert.equal(env.CODEX_ROLLOUT_TRACE_ROOT, undefined)
 
@@ -38,12 +40,14 @@ test('ACP inherits launch and login values and requires route opt-in for other v
     [process.platform === 'win32' ? 'Path' : 'PATH']: '/route-bin',
     HOME: '/route-home', DSH_ACP_TEST_SECRET: 'explicit', CODEX_ROLLOUT_TRACE_ROOT: '/route-trace',
     CODEX_HOME: undefined,
+    PI_CODING_AGENT_DIR: '/route-pi',
   })
   assert.equal(route.PATH, '/route-bin')
   assert.equal(route.HOME, '/route-home')
   assert.equal(route.DSH_ACP_TEST_SECRET, 'explicit')
   assert.equal(route.CODEX_ROLLOUT_TRACE_ROOT, '/route-trace')
   assert.equal(route.CODEX_HOME, undefined)
+  assert.equal(route.PI_CODING_AGENT_DIR, '/route-pi')
 })
 
 test('AGY quota and Codex catalog launch with the filtered route environment', {
