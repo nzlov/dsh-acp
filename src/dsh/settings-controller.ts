@@ -47,6 +47,14 @@ export class AcpSettingsController extends TypertRemoteService {
   }
 
   @Remote
+  setPromptInjection(enabled: boolean, signal: AbortSignal): Promise<AcpSettingsListResponse> {
+    return this.enqueue(signal, async () => {
+      const stored = await this.config.store.setPromptInjection(enabled)
+      return this.resolve(stored, this.state.discoveredAgents ?? [])
+    })
+  }
+
+  @Remote
   save(input: AcpManagedAgentSaveInput, signal: AbortSignal): Promise<AcpSettingsListResponse> {
     return this.mutate(input.id, signal, sources => this.config.store.saveAgent(input, sources))
   }
@@ -100,8 +108,9 @@ export class AcpSettingsController extends TypertRemoteService {
     state: StoredAcpAgentConfigState, discoveredAgents: readonly DiscoveredAcpAgent[], sync = false,
   ): Promise<AcpSettingsListResponse> {
     const { activeAgents, ...view } = resolveManagedAcpAgents({ ...this.sources(discoveredAgents), state })
+    const { adapter, syncLlmProviders } = this.config
+    adapter.promptInjectionOverride = state.injectDshPrompt
     if (sync) {
-      const { adapter, syncLlmProviders } = this.config
       const previous = Array.from(adapter.routes.values(), route => route.config)
       try {
         syncLlmProviders(await adapter.updateAgents(activeAgents))
@@ -110,7 +119,7 @@ export class AcpSettingsController extends TypertRemoteService {
         throw error
       }
     }
-    return view
+    return { ...view, injectDshPrompt: adapter.injectDshPrompt }
   }
 
   private enqueue<T>(signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {

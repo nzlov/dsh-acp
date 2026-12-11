@@ -136,6 +136,7 @@ export class AcpAdapter extends LlmAdapter {
   optionStore?: OptionStore
   continuationStore?: ContinuationStore
   restartRecovery?: RestartRecovery
+  promptInjectionOverride?: boolean
   updateCommands?: ReturnType<typeof installAcpCommands>
   private readonly turnRoutes = new WeakMap<ActiveTurn, Route>()
   private readonly continuations = new WeakMap<Agent['session'], ContinuationState>()
@@ -145,6 +146,10 @@ export class AcpAdapter extends LlmAdapter {
   constructor(private readonly ctx: Context, private readonly config: Config) {
     super()
     for (const [provider, route] of this.buildRoutes(config.agents)) this.routes.set(provider, route)
+  }
+
+  get injectDshPrompt(): boolean {
+    return this.promptInjectionOverride ?? this.config.injectDshPrompt ?? true
   }
 
   private buildRoutes(agents: readonly AgentConfig[]): Map<string, Route> {
@@ -586,6 +591,7 @@ export class AcpAdapter extends LlmAdapter {
     host: HostStep | undefined, run: ActiveTurn, session: BackendSession, request: GenerateOptions,
     policy: Continuation, capacity: number | undefined,
   ) {
+    policy = { ...policy, injectDshPrompt: this.injectDshPrompt }
     const originals = host?.recoveredInputs
     if (host && originals?.size) {
       const messages = request.messages.map(message => message.id ? originals.get(message.id) ?? message : message)
@@ -619,7 +625,7 @@ export class AcpAdapter extends LlmAdapter {
     }
     const fits = (blocks: ContentBlock[]) => !requestLimit(session, blocks)
       && (capacity === undefined || estimatedInputTokens(blocks) <= capacity)
-    const context = contextKind && !command ? {
+    const context = policy.injectDshPrompt && contextKind && !command ? {
       contextKind, hasToolBridge: run.bridge !== undefined,
       initialDelegationId: host && initialDelegationId(host.agent),
       interruptedTurn: host?.interruptedTurn,

@@ -26,6 +26,8 @@ Web profile 启动后，若 `agents` 为空，插件会从 `PATH` 扫描以下�
 
 在 DSH Web「设置 → ACP」查看扫描结果、重新扫描、启用或停用单个程序、编辑命令及参数，也可以添加自定义 ACP 程序。保存后即时生效。
 
+「注入 DSH 提示词」默认开启，应用于当前配置档的所有 ACP 底座。关闭后，ACP 对话请求只发送待投递的输入正文和附件，跨底座或续接失败时也只发送本轮输入。保存后的设置从下一次构建 ACP 请求时生效。
+
 ### 手动配置
 
 在 Web profile 的 `$DSH_HOME/profiles/web/cordis.patch.yml` 中覆盖 `dsh-acp` 条目的配置。`DSH_HOME` 默认为 `~/.dsh`，对应路径是 `~/.dsh/profiles/web/cordis.patch.yml`。插件包内的 [cordis.patch.yml](./cordis.patch.yml) 提供默认配置，DSH 随后应用 profile 补丁。
@@ -43,7 +45,7 @@ Web profile 启动后，若 `agents` 为空，插件会从 `PATH` 扫描以下�
 
 设置非空的 `agents` 列表后，未列入的扫描项可在设置页单独启用。在原生模型选择器里可选择 `acp-codex`、`acp-agy` 等提供方的模型。建议在当前回合结束后切换。已开始的请求使用当时选定的底座。
 
-底座注册项还支持 `env`、探测用 `cwd` 和按模型定义的 `contextWindows`。实际对话进程使用 DSH 会话工作区。可用 `startupTimeoutMs` 和 `turnTimeoutMs` 配置初始化和回合时限。
+底座注册项还支持 `env`、探测用 `cwd` 和按模型定义的 `contextWindows`。实际对话进程使用 DSH 会话工作区。可用 `startupTimeoutMs` 和 `turnTimeoutMs` 配置初始化和回合时限。在 `config` 下设置 `injectDshPrompt: false` 可关闭提示词注入，Web 设置中已保存的值优先。
 
 底座子进程继承启动和读取本机登录配置所需的环境。通过环境变量向底座提供 API 凭证或其他自定义设置时，在对应底座的 `env` 中配置。原生 DSH 工具桥接始终启用，有可用的原生工具时会通过 `dsh` MCP 提供给底座。旧配置中的 `tools: false` 会自动忽略。
 

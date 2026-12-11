@@ -275,6 +275,8 @@ function registerAcpSettings(ctx: ClientContext): void {
   const actions: AcpSettingsActions = {
     list: signal => unwrapRemote(methods['acpSettings/list'].invoke(ctx.remote, {}, signal)),
     rescan: signal => unwrapRemote(methods['acpSettings/rescan'].invoke(ctx.remote, {}, signal)),
+    setPromptInjection: (enabled, signal) =>
+      unwrapRemote(methods['acpSettings/setPromptInjection'].invoke(ctx.remote, { enabled }, signal)),
     save: (input, signal) => unwrapRemote(methods['acpSettings/save'].invoke(ctx.remote, { input }, signal)),
     remove: async (id, signal) => {
       const result = await unwrapRemote(ctx.connection.rpc.call('/api', settingsRemoveEndpoint, { args: { id } }, signal))

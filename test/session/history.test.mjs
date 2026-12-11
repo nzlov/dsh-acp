@@ -38,6 +38,33 @@ test('pending inputs retain their order and split ordinary messages from individ
   assert.deepEqual(nextPromptInputs([]), [])
 })
 
+test('disabled DSH prompt injection sends only pending input and attachments', async () => {
+  const previous = user('previous', 'Earlier user input')
+  const recovery = {
+    ...user('recovery', 'DSH restart instructions'),
+    source: { kind: 'acp-recovery', interruptedTurn: 2 },
+  }
+  const current = user('current', 'Continue with this input.  ')
+  const attachment = { attachmentId: 'sha256:' + 'a'.repeat(64), name: 'notes.txt', bytes: 5 }
+  current.content.push({ type: 'file', attachment })
+  const request = {
+    sessionId: 'session-fixture', system: 'DSH system instructions', tools: [{ name: 'run_code' }],
+    messages: [previous, recovery, current],
+  }
+  const policy = {
+    after: 1, currentInputIds: new Set([recovery.id, current.id]), restartInputIds: new Set([previous.id]),
+    hasToolBridge: true, injectDshPrompt: false,
+  }
+  const signal = AbortSignal.timeout(100)
+  const noImage = () => assert.fail('no image expected')
+  const expected = [current.content[0], ...text(fileHandleText(attachment, undefined))]
+  for (const kind of ['initial', 'handoff', 'resume']) {
+    assert.deepEqual(await buildContinuationPrompt(request, { ...policy, kind }, false, noImage, signal), expected, kind)
+  }
+  assert.deepEqual(await buildContinuationPrompt({ ...request, messages: [recovery] },
+    { ...policy, kind: 'handoff' }, false, noImage, signal), [])
+})
+
 test('an ACP command is the sole verbatim text block on initial, handoff and resumed prompts', async () => {
   const first = command('c1', 'review', '/review  "a b"\t中文\n第二行  ')
   const second = command('c2', 'compact')

@@ -28,6 +28,7 @@ export function normalizeAgentConfig({
 
 export interface Config {
   agents: AgentConfig[]
+  injectDshPrompt?: boolean
   startupTimeoutMs: number
   turnTimeoutMs?: number
 }
@@ -47,6 +48,7 @@ const agentConfig = Schema.object({
 export const Config: Schema<Config> = Schema.object({
   // Object schemas otherwise retain unknown fields, including the former tools flag.
   agents: Schema.array(Schema.transform(agentConfig, value => value as AgentConfig, true)).default([]),
+  injectDshPrompt: Schema.boolean().default(true),
   startupTimeoutMs: Schema.number().min(1000).step(1).default(30_000),
   turnTimeoutMs: Schema.number().min(1000).step(1),
 })

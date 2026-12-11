@@ -29,6 +29,7 @@ export type StoredCustomAcpAgent = z.infer<typeof acpCustomAgentSchema>
 const stateSchema = z.strictObject({
   overrides: z.record(acpAgentIdSchema, acpAgentOverrideSchema),
   customAgents: z.record(acpAgentIdSchema, acpCustomAgentSchema),
+  injectDshPrompt: z.boolean().optional(),
 }).refine(state => Object.entries(state.customAgents).every(([id, agent]) => id === agent.id), {
   path: ['customAgents'],
   message: '自定义 ACP 程序的记录键必须与 ID 一致',
@@ -44,7 +45,9 @@ const spec = defineDomain({
 
 export function resolveManagedAcpAgents({
   configAgents, discoveredAgents, state,
-}: AcpAgentSources & { state: StoredAcpAgentConfigState }): AcpSettingsListResponse & { activeAgents: AgentConfig[] } {
+}: AcpAgentSources & { state: StoredAcpAgentConfigState }): Pick<AcpSettingsListResponse, 'autoDiscoveryActive' | 'items'> & {
+  activeAgents: AgentConfig[]
+} {
   const autoDiscoveryActive = configAgents.length === 0
   const configured = new Map(configAgents.map(agent => [agent.id, agent]))
   const items: AcpManagedAgentView[] = []
@@ -122,6 +125,9 @@ export async function openAcpAgentConfigStore(ctx: Context) {
 
   return {
     getState,
+    setPromptInjection(enabled: boolean): Promise<StoredAcpAgentConfigState> {
+      return write(state => { state.injectDshPrompt = enabled })
+    },
     // Save the complete override or custom record. Missing override fields inherit the base config.
     saveAgent(input: AcpManagedAgentSaveInput, sources: AcpAgentSources): Promise<StoredAcpAgentConfigState> {
       return write(state => {

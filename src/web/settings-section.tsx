@@ -22,13 +22,14 @@ const { Button, IconRefreshOutlineRegular, Modal, Switch } = primitives as typeo
 export interface AcpSettingsActions {
   list(signal: AbortSignal): Promise<AcpSettingsListResponse>
   rescan(signal: AbortSignal): Promise<AcpSettingsListResponse>
+  setPromptInjection(enabled: boolean, signal: AbortSignal): Promise<AcpSettingsListResponse>
   save(input: AcpManagedAgentSaveInput, signal: AbortSignal): Promise<AcpSettingsListResponse>
   remove(id: string, signal: AbortSignal): Promise<AcpSettingsListResponse>
 }
 
 type Agent = AcpManagedAgentView
 type Snapshot = AcpSettingsListResponse
-type Operation = { kind: 'load' | 'rescan' | 'toggle' | 'save' | 'remove'; id?: string }
+type Operation = { kind: 'load' | 'rescan' | 'toggle' | 'prompt-injection' | 'save' | 'remove'; id?: string }
 type Dialog = { kind: 'edit'; agent?: Agent } | { kind: 'delete'; agent: Agent }
 
 const stack: CSSProperties = { display: 'grid', gap: 12, minWidth: 0 }
@@ -167,6 +168,15 @@ export function AcpSettingsSection({ actions }: { actions: AcpSettingsActions })
         onClick={() => { void run({ kind: 'load' }, actions.list) }}>重试</Button></>}
     </p>}
     {snapshot && <>
+      <div style={card}>
+        <div style={{ ...actionsRow, justifyContent: 'space-between' }}>
+          <strong>注入 DSH 提示词</strong>
+          <Switch label="注入 DSH 提示词" checked={snapshot.injectDshPrompt} disabled={busy}
+            onChange={enabled => { void run({ kind: 'prompt-injection' }, signal => actions.setPromptInjection(enabled, signal)) }} />
+        </div>
+        <p style={secondary}>关闭后只发送本轮输入及附件，重建会话时省略交接摘要。</p>
+        {pending?.kind === 'prompt-injection' && <span role="status" style={secondary}>保存中…</span>}
+      </div>
       <h3 style={subheading}>扫描与配置的程序</h3>
       {renderAgents(
         snapshot.items.filter(item => item.source === 'config'

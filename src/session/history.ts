@@ -170,6 +170,7 @@ export interface Continuation {
   sessionEvents?: readonly SessionEvent[]
   initialDelegationId?: string
   hasToolBridge?: boolean
+  injectDshPrompt?: boolean
   fits?: (prompt: AcpContent[]) => boolean
 }
 
@@ -182,7 +183,7 @@ export function isCompactionCheckpoint(message: RequestMessage): boolean {
 }
 
 export function continuationInputs(request: GenerateOptions, policy: Continuation): RequestMessage[] {
-  const { kind, after, currentInputIds, inputIds, deliveredInputIds, confirmedInputIds } = policy
+  const { kind, after, currentInputIds, inputIds, deliveredInputIds, confirmedInputIds, injectDshPrompt } = policy
   const messages = request.messages
   const oneShot = request.purpose || !request.sessionId ? messages.findLast(message => message.role === 'user') : undefined
   const seen = new Set(deliveredInputIds)
@@ -194,7 +195,7 @@ export function continuationInputs(request: GenerateOptions, policy: Continuatio
     }
   }
   return messages.slice(kind === 'resume' ? after : 0).filter(message => {
-    if (message.role !== 'user') return false
+    if (message.role !== 'user' || (injectDshPrompt === false && message.source?.kind === 'acp-recovery')) return false
     if (message === oneShot) return true
     const id = message.id
     if (!id || seen.has(id)) return false
@@ -471,7 +472,7 @@ export async function buildContinuationPrompt(
     }
   }
   const contextKind = policy.contextKind ?? policy.kind
-  if (command || !input.length) return input
+  if (command || !input.length || policy.injectDshPrompt === false) return input
   const fits = policy.fits ?? (() => true)
   const evidence = restartEvidence(request, policy.restartInputIds, true)
   const evidenceRef = restartEvidence(request, policy.restartInputIds, false)

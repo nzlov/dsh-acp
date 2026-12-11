@@ -46,6 +46,7 @@ export const acpManagedAgentViewSchema = parameters.extend({
 export type AcpManagedAgentView = z.infer<typeof acpManagedAgentViewSchema>
 
 export const acpSettingsListResponseSchema = z.strictObject({
+  injectDshPrompt: z.boolean(),
   autoDiscoveryActive: z.boolean(),
   items: z.array(acpManagedAgentViewSchema),
 })
@@ -57,6 +58,7 @@ function codec(typeSymbol: string, schema: ZodType) {
 
 const input = codec('dsh-acp#AcpManagedAgentSaveInput', acpManagedAgentSaveInputSchema)
 const id = codec('dsh-acp#AcpManagedAgentId', acpAgentIdSchema)
+const promptInjection = codec('dsh-acp#AcpPromptInjectionEnabled', z.boolean())
 const method = {
   service: ACP_SETTINGS_REMOTE_NAME,
   invocation: { kind: 'direct' },
@@ -69,6 +71,10 @@ export const acpSettingsRemoteDescriptor = createTypertRemoteInfo({
   methods: {
     'acpSettings/list': { ...method, parameters: [] },
     'acpSettings/rescan': { ...method, parameters: [] },
+    'acpSettings/setPromptInjection': {
+      ...method,
+      parameters: [{ name: 'enabled', source: 'json', codec: promptInjection, strictCodec: promptInjection }],
+    },
     'acpSettings/save': {
       ...method,
       parameters: [{ name: 'input', source: 'json', codec: input, strictCodec: input }],
@@ -81,6 +87,7 @@ export const acpSettingsRemoteDescriptor = createTypertRemoteInfo({
 }, z) as TypertRemoteInfo<{
   'acpSettings/list': TypertRemoteMethod<Record<string, never>, AcpSettingsListResponse>
   'acpSettings/rescan': TypertRemoteMethod<Record<string, never>, AcpSettingsListResponse>
+  'acpSettings/setPromptInjection': TypertRemoteMethod<{ enabled: boolean }, AcpSettingsListResponse>
   'acpSettings/save': TypertRemoteMethod<{ input: AcpManagedAgentSaveInput }, AcpSettingsListResponse>
   'acpSettings/remove': TypertRemoteMethod<{ id: string }, AcpSettingsListResponse>
 }>

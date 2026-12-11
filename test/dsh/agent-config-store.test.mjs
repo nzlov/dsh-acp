@@ -28,7 +28,10 @@ test('legacy tools flags are ignored by the plugin config schema', () => {
   const raw = { id: 'codex', command: 'codex-acp', tools: false }
   const config = Config({ agents: [raw] })
   assert.deepEqual(config.agents, [program('codex', { command: 'codex-acp', permissionOptions: {} })])
-  assert.deepEqual(Config({}).agents, [])
+  const defaults = Config({})
+  assert.deepEqual(defaults.agents, [])
+  assert.equal(defaults.injectDshPrompt, true)
+  assert.equal(Config({ injectDshPrompt: false }).injectDshPrompt, false)
   assert.equal(raw.tools, false)
   const serialized = JSON.stringify(Config)
   assert.equal(serialized.includes('"tools"'), false)
@@ -84,10 +87,15 @@ test('configured and custom agents merge with discovery metadata and user overri
 test('remote methods accept strict settings inputs and return a list response', () => {
   const remote = acpSettingsRemoteDescriptor
   assert.equal(ACP_SETTINGS_REMOTE_NAME, 'acpSettings')
-  assert.deepEqual(Object.keys(remote.methods), ['acpSettings/list', 'acpSettings/rescan', 'acpSettings/save', 'acpSettings/remove'])
+  assert.deepEqual(Object.keys(remote.methods), [
+    'acpSettings/list', 'acpSettings/rescan', 'acpSettings/setPromptInjection', 'acpSettings/save', 'acpSettings/remove',
+  ])
   const view = resolveManagedAcpAgents({ configAgents: [], discoveredAgents, state: empty })
-  const response = { autoDiscoveryActive: view.autoDiscoveryActive, items: view.items }
+  const response = { injectDshPrompt: false, autoDiscoveryActive: view.autoDiscoveryActive, items: view.items }
   for (const method of Object.values(remote.methods)) assert.deepEqual(method.result.create().parse(response), response)
+  const setPromptInjection = remote.methods['acpSettings/setPromptInjection'].parameters[0].strictCodec.create()
+  assert.equal(setPromptInjection.parse(false), false)
+  assert.throws(() => setPromptInjection.parse('false'))
   const save = remote.methods['acpSettings/save'].parameters[0].strictCodec.create()
   const remove = remote.methods['acpSettings/remove'].parameters[0].strictCodec.create()
   const input = { id: 'custom', source: 'custom', command: 'my-acp', enabled: true }

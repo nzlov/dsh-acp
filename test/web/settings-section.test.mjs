@@ -206,7 +206,7 @@ function row(tree, id) {
 
 test('ACP settings load on open and allow retry after a failed chunk request', async t => {
   const app = await settingsHarness({
-    async list() { return { ok: true, value: { autoDiscoveryActive: true, items: [] } } },
+    async list() { return { ok: true, value: { injectDshPrompt: true, autoDiscoveryActive: true, items: [] } } },
   }, { failChunkOnce: true })
   t.after(app.dispose)
   await setImmediate()
@@ -216,9 +216,9 @@ test('ACP settings load on open and allow retry after a failed chunk request', a
 test('ACP settings show an empty scan until rescan detects an installed program', async t => {
   const items = ['codex', 'agy', 'claude', 'opencode', 'pi'].map(id => agent(id))
   const app = await settingsHarness({
-    async list() { return { ok: true, value: { autoDiscoveryActive: true, items } } },
+    async list() { return { ok: true, value: { injectDshPrompt: true, autoDiscoveryActive: true, items } } },
     async rescan() {
-      return { ok: true, value: { autoDiscoveryActive: true, items: [
+      return { ok: true, value: { injectDshPrompt: true, autoDiscoveryActive: true, items: [
         agent('codex', { displayName: 'Codex', detected: true }),
         ...items.slice(1),
       ] } }
@@ -249,7 +249,8 @@ test('ACP settings register native slots, show scan and config results, and appl
   ]
   const calls = []
   let finishSave
-  const result = (autoDiscoveryActive = true) => ({ ok: true, value: { autoDiscoveryActive, items } })
+  let injectDshPrompt = true
+  const result = (autoDiscoveryActive = true) => ({ ok: true, value: { injectDshPrompt, autoDiscoveryActive, items } })
   const app = await settingsHarness({
     async list(signal) {
       assert.ok(signal instanceof AbortSignal)
@@ -260,6 +261,14 @@ test('ACP settings register native slots, show scan and config results, and appl
       assert.equal(signal.aborted, false)
       calls.push('rescan')
       return result(false)
+    },
+    async setPromptInjection(enabled, signal) {
+      assert.equal(signal.aborted, false)
+      calls.push({ injectDshPrompt: enabled })
+      if (enabled) return { ok: false, error: { message: '无法保存提示词设置' } }
+      await new Promise(resolve => { finishSave = resolve })
+      injectDshPrompt = enabled
+      return result()
     },
     async save(input, signal) {
       assert.equal(signal.aborted, false)
@@ -285,7 +294,7 @@ test('ACP settings register native slots, show scan and config results, and appl
   assert.equal(icon.entry.id, 'acp')
   assert.equal(icon.component({ size: 16 }).props.size, 16)
   assert.deepEqual(Array.from(app.descriptors.filter(item => item.namespace === 'acpSettings'), item => item.method).sort(),
-    ['list', 'rescan', 'save'])
+    ['list', 'rescan', 'save', 'setPromptInjection'])
 
   assert.match(content(app.draw()), /正在读取 ACP 配置/)
   await setImmediate()
@@ -303,6 +312,20 @@ test('ACP settings register native slots, show scan and config results, and appl
   assert.match(content(row(page, 'claude')), /配置文件.*未检测到/)
   assert.match(content(row(page, 'seeded')), /配置文件.*未参与自动检测/)
   assert.match(content(row(page, 'my-agent')), /自定义.*未参与自动检测/)
+
+  const promptSwitch = () => find(app.draw(), node => node.type === 'switch' && node.props.label === '注入 DSH 提示词').props
+  assert.equal(promptSwitch().checked, true)
+  promptSwitch().onChange(false)
+  assert.equal(promptSwitch().disabled, true)
+  assert.match(content(app.draw()), /保存中/)
+  assert.deepEqual(calls.at(-1), { injectDshPrompt: false })
+  finishSave()
+  await setImmediate()
+  assert.equal(promptSwitch().checked, false)
+  promptSwitch().onChange(true)
+  await setImmediate()
+  assert.equal(promptSwitch().checked, false)
+  assert.match(content(app.draw()), /无法保存提示词设置/)
 
   button(page, '重新扫描').onClick()
   assert.equal(button(app.draw(), '扫描中…').disabled, true)
@@ -337,7 +360,7 @@ test('ACP settings validate and save editor input, preserve a failed draft, and 
   const saves = []
   const removals = []
   let failOnce = true
-  const result = () => ({ ok: true, value: { autoDiscoveryActive: true, items } })
+  const result = () => ({ ok: true, value: { injectDshPrompt: true, autoDiscoveryActive: true, items } })
   const app = await settingsHarness({
     async list() { return result() },
     async save(input) {

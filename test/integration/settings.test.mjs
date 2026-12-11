@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -39,9 +39,10 @@ async function boot(t, { emptyPath = false, beforeStart } = {}) {
     ['dsh-typert-registry'],
     ['dsh-session'],
     ['dsh-session-projection'],
-    ['dsh-system-prompt'],
+    ['dsh-system-prompt', { personaPrefix: 'Fixture DSH system prompt' }],
     ['dsh-llm'],
     ['dsh-tools'],
+    ['dsh-tool-executor-native'],
     ['dsh-agent'],
     ['dsh-agent-loop'],
     ['dsh-credentials-local', { path: join(directory, 'credentials.yml'), watch: false }],
@@ -208,4 +209,54 @@ test('ACP settings rescan and mutations replace live routes across zero provider
   await installAcp()
   assert.deepEqual(providers(), ['acp-local'])
   assert.deepEqual((await remote('acpSettings/list')).items.find(item => item.id === 'local')?.args, custom.args)
+})
+
+test('ACP prompt injection switches live and persists across plugin reload', options, async t => {
+  const { ctx, directory, acp, installAcp, remote } = await boot(t, { emptyPath: true })
+  const { createUserMessage } = await useDshHost(hostLocation)('dsh-llm')
+  for (const id of ['prompt-a', 'prompt-b']) {
+    await remote('acpSettings/save', { input: {
+      source: 'custom', id, enabled: true, command: process.execPath,
+      args: [fileURLToPath(fixture), id, directory, 'trace-continuation'],
+    } })
+  }
+  const wire = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+
+  async function run(text, id = 'prompt-a', agent) {
+    agent ??= (await ctx.agents.create({ meta: { cwd: directory } })).agent
+    agent.model.select({ provider: 'acp-' + id, model: id + '-model' })
+    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+    await agent.whenIdle()
+    const end = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
+    assert.equal(end?.data.reason.kind, 'completed', JSON.stringify(end?.data.reason))
+    const prompt = (await wire()).findLast(event => event.method === 'session/prompt')
+    assert.equal(prompt.backend, id)
+    assert.equal(prompt.promptText.at(-1), text)
+    return prompt
+  }
+
+  assert.equal((await remote('acpSettings/list')).injectDshPrompt, true)
+  assert.match((await run('Default prompt injection')).promptText[0], /Fixture DSH system prompt/)
+  assert.equal((await remote('acpSettings/setPromptInjection', { enabled: false })).injectDshPrompt, false)
+
+  const { agent } = await ctx.agents.create({ meta: { cwd: directory } })
+  const first = await run('First input without injection', 'prompt-a', agent)
+  const next = await run('Continue the same session', 'prompt-a', agent)
+  const switched = await run('Continue on another backend', 'prompt-b', agent)
+  assert.deepEqual(first.promptText, ['First input without injection'])
+  assert.deepEqual(next.promptText, ['Continue the same session'])
+  assert.equal(next.sessionId, first.sessionId)
+  assert.deepEqual(switched.promptText, ['Continue on another backend'])
+
+  await acp.dispose()
+  await rm(join(directory, switched.sessionId))
+  await installAcp()
+  assert.equal((await remote('acpSettings/list')).injectDshPrompt, false)
+  const rebuilt = await run('Rebuild the missing ACP session', 'prompt-b', agent)
+  assert.ok((await wire()).some(event => event.method === 'session/resume' && event.sessionId === switched.sessionId))
+  assert.notEqual(rebuilt.sessionId, switched.sessionId)
+  assert.deepEqual(rebuilt.promptText, ['Rebuild the missing ACP session'])
+
+  assert.equal((await remote('acpSettings/setPromptInjection', { enabled: true })).injectDshPrompt, true)
+  assert.match((await run('Prompt injection enabled again')).promptText[0], /Fixture DSH system prompt/)
 })
