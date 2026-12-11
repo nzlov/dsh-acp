@@ -1,15 +1,20 @@
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { SessionLogOffset, type SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { SessionLogOffset, type SessionSeq, type TurnEndReason } from '@deepseek-ai/dsh-session/types'
 import type { ContinuationCheckpoint } from './continuation-store.js'
 import { inputSources, traceOf } from './history.js'
+
+export function invalidatesContinuation(reason: TurnEndReason): boolean {
+  return reason.kind === 'interrupted' || (reason.kind === 'aborted' && reason.reason.kind !== 'user')
+}
 
 export class HostHistory {
   private nextSeq = SessionLogOffset(0)
   private readonly scheduledIds = new Set<string>()
-  private readonly otherUserIds = new Set<string>()
-  private readonly inputIds = new Set<string>()
+  private readonly otherUserIds = new Map<string, SessionSeq>()
+  private readonly inputIds = new Map<string, SessionSeq>()
   private committed = new Set<string>()
   private invalidatedAt?: SessionSeq
+  private cancelledAt?: SessionSeq
   private interrupted?: { seq: SessionSeq; turn: number }
 
   constructor(private readonly session: Session, private readonly routes: ReadonlyMap<string, unknown>) {}
@@ -44,8 +49,13 @@ export class HostHistory {
     // An interruption before the saved checkpoint stays covered even if a later event invalidates it.
     const interruptedTurn = this.interrupted && (!saved || this.interrupted.seq >= saved.nextSeq)
       ? this.interrupted.turn : undefined
+    // A human stop retires earlier pending inputs while leaving native bindings eligible.
+    const cancelledAt = this.cancelledAt
+    const resumeInputIds = cancelledAt === undefined ? this.inputIds : {
+      has: (id: string) => (this.inputIds.get(id) ?? -1) > cancelledAt,
+    }
     return {
-      currentInputs, turnInputs, confirmedCommandIds, recoveryInput,
+      currentInputs, turnInputs, confirmedCommandIds, recoveryInput, resumeInputIds,
       inputIds: this.inputIds, committed: this.committed, checkpoint, interruptedTurn,
     }
   }
@@ -60,22 +70,27 @@ export class HostHistory {
         if (String(source.kind) !== 'schedule') continue
         this.scheduledIds.add(id)
         // Keep identity-based classification for logs that record the splice after admission.
-        if (this.otherUserIds.delete(id)) this.inputIds.add(id)
+        const admittedAt = this.otherUserIds.get(id)
+        if (admittedAt !== undefined) {
+          this.otherUserIds.delete(id)
+          this.inputIds.set(id, admittedAt)
+        }
       }
     } else if (event.type === 'user/message') {
       const { id } = event.data
       if (this.isInput(event.data)) {
-        this.inputIds.add(id)
+        if (!this.inputIds.has(id)) this.inputIds.set(id, event.seq)
         this.otherUserIds.delete(id)
-      } else if (!this.inputIds.has(id)) {
-        this.otherUserIds.add(id)
+      } else if (!this.inputIds.has(id) && !this.otherUserIds.has(id)) {
+        this.otherUserIds.set(id, event.seq)
       }
     } else if (this.session.isOwnSeq(event.seq)) {
       if (event.type === 'turn/end') {
-        const { kind } = event.data.reason
-        if (kind === 'aborted' || kind === 'interrupted') this.invalidate(event.seq)
-        if (kind === 'interrupted') this.interrupted = { seq: event.seq, turn: event.data.turn }
-        if (kind === 'completed') this.interrupted = undefined
+        const { reason, turn } = event.data
+        if (invalidatesContinuation(reason)) this.invalidate(event.seq)
+        if (reason.kind === 'aborted' && reason.reason.kind === 'user') this.cancelledAt = event.seq
+        if (reason.kind === 'interrupted') this.interrupted = { seq: event.seq, turn }
+        if (reason.kind === 'completed') this.interrupted = undefined
       } else if (event.type === 'assistant/message') {
         const { message } = event.data
         if (!this.routes.has(message.source.provider) && message.content.some(block => block.type === 'text')) {

@@ -355,11 +355,50 @@ test('incremental history reuses its old scan and preserves a schedule splice an
   ranges.length = 0
   const next = index.read(3, 3, saved)
   assert.deepEqual(ranges, [[2, 5], [3, 5]])
-  assert.deepEqual([...next.inputIds], ['scheduled', 'command'])
+  assert.deepEqual([...next.inputIds.keys()], ['scheduled', 'command'])
   assert.deepEqual([...next.currentInputs], ['command'])
   assert.deepEqual([...next.confirmedCommandIds], ['command'])
   assert.equal(next.checkpoint, undefined)
   assert.equal(next.interruptedTurn, 2)
+})
+
+test('manual cancellation preserves confirmed history and excludes earlier admissions by ID', () => {
+  const events = []
+  const session = {
+    id: 'session-fixture',
+    get seq() { return events.length },
+    isOwnSeq: () => true,
+    snapshotEvents: (from, until) => events.slice(from, until),
+  }
+  const append = (type, data) => events.push({ seq: events.length, type, data })
+  const cancelled = user('cancelled', 'Same request text')
+  const scheduled = { ...user('scheduled', 'Scheduled before the cancel'), source: { kind: 'schedule' } }
+  const resent = user('resent', cancelled.content[0].text)
+  const reply = {
+    id: 'reply', role: 'assistant', content: text('First reply'),
+    source: { provider: 'acp-codex', replayState: { response: {
+      kind: 'dsh-acp', version: 1, updates: [], binding: { dshSessionId: session.id, remoteSessionId: 'thread' },
+    } } },
+  }
+  append('assistant/message', { message: reply })
+  append('user/message', cancelled)
+  append('user/message', scheduled)
+  const index = new HostHistory(session, new Map([['acp-codex', {}]]))
+  const saved = { nextSeq: 1, confirmedInputIds: ['first'] }
+  assert.equal(index.read(1, 1, saved).resumeInputIds.has(cancelled.id), true)
+
+  append('turn/end', { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+  append('agent/inbox/spliced', { target: 'next-turn', inserted: [scheduled] })
+  append('turn/start', { turn: 3 })
+  append('user/message', resent)
+  const resumed = index.read(5, null, saved)
+  assert.equal(resumed.checkpoint, saved)
+  assert.ok(resumed.committed.has(reply.id))
+  for (const input of [cancelled, scheduled]) {
+    assert.ok(resumed.inputIds.has(input.id))
+    assert.equal(resumed.resumeInputIds.has(input.id), false)
+  }
+  assert.ok(resumed.resumeInputIds.has(resent.id))
 })
 
 test('the incremental DSH prefix preserves historical checkpoint hashes and detects edits', () => {

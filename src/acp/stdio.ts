@@ -98,7 +98,7 @@ async function interruptible<T>(start: () => Promise<T>, signal: AbortSignal): P
   }
 }
 
-function lostSession(error: unknown): boolean {
+function lostSession(error: unknown): error is RequestError {
   return error instanceof RequestError && (error.code === -32002 || error.code === -32601)
 }
 
@@ -866,7 +866,7 @@ export class StdioBackend implements AgentBackend {
     }
   }
 
-  async open(location: SessionLocation, signal: AbortSignal): Promise<StdioSession> {
+  async open({ onResumeFallback, ...location }: SessionLocation, signal: AbortSignal): Promise<StdioSession> {
     signal.throwIfAborted()
     const permission = location.probe ? undefined : location.permissions
     const args = launchArgs(this.config, location.probe ? { sandbox: 'workspace-write', approval: 'ask' } : permission)
@@ -922,6 +922,7 @@ export class StdioBackend implements AgentBackend {
         const methods: ('session/resume' | 'session/load')[] = []
         if (capabilities.sessionCapabilities?.resume != null) methods.push('session/resume')
         if (capabilities.loadSession === true) methods.push('session/load')
+        const failures: string[] = []
         for (const method of methods) {
           let response
           try {
@@ -929,11 +930,13 @@ export class StdioBackend implements AgentBackend {
           } catch (error) {
             startup.throwIfAborted()
             if (!lostSession(error)) throw error
+            failures.push(`${method} (${error.code}) ${error.message}`)
             peer.forgetSession(sessionId)
             continue
           }
           return prepare(sessionId, true, response)
         }
+        onResumeFallback?.(failures.join(' / ') || '底座未声明 session/resume 或 session/load 能力')
       }
       const response = await interruptible(() => peer.request('session/new', workspace), startup)
       return prepare(response.sessionId, false, response)

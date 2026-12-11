@@ -161,7 +161,7 @@ export interface Continuation {
   contextKind?: PromptContext
   after: number
   currentInputIds: ReadonlySet<string>
-  inputIds?: ReadonlySet<string>
+  inputIds?: Pick<ReadonlySet<string>, 'has'>
   deliveredInputIds?: ReadonlySet<string>
   confirmedInputIds?: ReadonlySet<string>
   interruptedTurn?: number

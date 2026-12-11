@@ -450,14 +450,19 @@ test('stock DSH commits native tool events and preserves one session through ACP
     restored.agent.cancel({ kind: 'user' })
     await restored.agent.whenIdle()
     const cancellation = restored.agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
-    assert.equal(cancellation.data.reason.kind, 'aborted')
+    assert.deepEqual(cancellation.data.reason, { kind: 'aborted', reason: { kind: 'user' } })
     const cancelledContext = restarted.sessionProjections.snapshot(restored.agent.session, ['contextPressure']).values.contextPressure
     assert.equal(cancelledContext.pressureTokens, 157_000)
+    const beforeContinuation = await readRequests()
+    const originalThread = prompts[4].sessionId
+    assert.ok(beforeContinuation.some(event => event.method === 'session/cancel' && event.sessionId === originalThread))
     await run(restored.agent, 'recover after cancellation')
-    const afterCancel = await readRequests()
-    const prompt = afterCancel.filter(event => event.method === 'session/prompt').at(-1)
-    assert.ok(afterCancel.some(event => event.method === 'session/cancel'))
-    assert.notEqual(prompt.sessionId, prompts[4].sessionId)
+    const continuation = (await readRequests()).slice(beforeContinuation.length)
+    assert.deepEqual(continuation.map(event => [event.method, event.sessionId, event.promptText]), [
+      ['session/resume', originalThread, undefined],
+      ['session/prompt', originalThread, ['recover after cancellation']],
+    ])
+    const prompt = continuation.at(-1)
 
     const parentEvents = restored.agent.session.snapshotEvents()
     const inheritedEventCount = parentEvents.findLast(event => event.type === 'turn/end').seq + 1

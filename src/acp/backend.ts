@@ -29,6 +29,7 @@ export interface SessionLocation {
   previousSessionId?: string
   previousModel?: string
   previousEffort?: string
+  onResumeFallback?(reason: string): void
   mcpServers?: McpServer[]
   permissions?: HostPermissions
   /** Temporary session used to inspect the agent's advertised capabilities. */

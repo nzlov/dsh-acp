@@ -6,6 +6,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const [backend, state, usageMode] = process.argv.slice(2)
+const traceContinuation = usageMode === 'trace-continuation'
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
 const loadOnly = backend === 'load-only'
 const supportsCompact = backend === 'compact'
@@ -178,7 +179,9 @@ async function request(method, params) {
   switch (method) {
     case 'initialize':
       return { protocolVersion: 1,
-        ...(usageMode === 'billing' && backend === 'codex' && { agentInfo: { name: '@agentclientprotocol/codex-acp', version: 'fixture' } }),
+        ...((usageMode === 'billing' || traceContinuation) && backend === 'codex' && {
+          agentInfo: { name: '@agentclientprotocol/codex-acp', version: 'fixture' },
+        }),
         agentCapabilities: {
         loadSession: true, sessionCapabilities: { close: {}, ...(!loadOnly && { resume: {} }) },
         ...(backend === 'slash-b' && { promptCapabilities: { image: true } }),
@@ -187,8 +190,8 @@ async function request(method, params) {
       sessionId = randomUUID()
       mcpServers = params.mcpServers
       await saveSession(0)
+      if (slashFixture || traceContinuation) await record({ method, sessionId })
       if (slashFixture) {
-        await record({ method, sessionId })
         // Some agents advertise after the session/new response.
         if (backend === 'slash-b') setTimeout(reportSlashCommands, 20)
         else reportSlashCommands()
@@ -200,13 +203,14 @@ async function request(method, params) {
       return loadOnly ? { sessionId } : { sessionId, configOptions: configOptions() }
     case 'session/load':
     case 'session/resume': {
+      if (traceContinuation) await record({ method, sessionId: params.sessionId })
       const previous = JSON.parse(await readFile(join(state, params.sessionId), 'utf8'))
       if ((method === 'session/load') !== loadOnly) throw new Error('incorrect continuation method for this ACP agent')
       if (previous.backend !== backend) throw new Error('ACP session id crossed providers')
       sessionId = params.sessionId
       mcpServers = params.mcpServers
       if (selectedModel === resetOnResumeModel) selectedModel = initialModel
-      await record({ method, sessionId })
+      if (!traceContinuation) await record({ method, sessionId })
       if (slashFixture) {
         sessionCommands = previous.sessionCommands
         reportSlashCommands()

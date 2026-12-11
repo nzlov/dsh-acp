@@ -20,7 +20,7 @@ import {
   buildContinuationPrompt, continuationInputs, HistoryPrefix, isCompactionCheckpoint, latestContextUsage,
   nextPromptInputs, prefixHash, resumeFrom, toAcpImage, traceForReplay, traceOf, type Continuation, type ReadImage,
 } from './history.js'
-import { HostHistory } from './host-history.js'
+import { HostHistory, invalidatesContinuation } from './host-history.js'
 import { finishReason, persistentUpdates, TextBlocks } from './stream.js'
 import { combinePromptUsage, contextUsage, turnUsage, type ReportedCost } from '../usage/tokens.js'
 import { ToolBridge } from '../tools/mcp-bridge.js'
@@ -78,7 +78,8 @@ interface HostStep {
   currentInputs: Set<string>
   turnInputs: Set<string>
   confirmedCommandIds: Set<string>
-  inputIds: Set<string>
+  inputIds: ReadonlyMap<string, number>
+  resumeInputIds: NonNullable<Continuation['inputIds']>
   committed: Set<string>
   checkpoint?: ContinuationCheckpoint
   restart?: RestartRecord
@@ -254,10 +255,10 @@ export class AcpAdapter extends LlmAdapter {
     const checkpoint = (this.continuations.get(agent.session) ?? this.continuationStore?.read(agent.id))?.checkpoint
     if (checkpoint?.commands && checkpoint.nextSeq <= agent.session.seq && checkpoint.cwd === cwd && checkpoint.backend === route.backend.fingerprint
       && matchesRoute(checkpoint, selection)) {
-      // A later native reply or an interrupted turn breaks the old ACP binding.
+      // Use the same interruption boundary as the saved ACP binding.
       const replaced = agent.session.snapshotEvents(SessionLogOffset(checkpoint.nextSeq)).some(event =>
         (event.type === 'assistant/message' && event.data.message.source.provider !== selection.provider)
-        || (event.type === 'turn/end' && ['aborted', 'interrupted'].includes(event.data.reason.kind)))
+        || (event.type === 'turn/end' && invalidatesContinuation(event.data.reason)))
       if (!replaced) return checkpoint.commands
     }
     const effort = agent.model.current()?.reasoningEffort
@@ -531,6 +532,12 @@ export class AcpAdapter extends LlmAdapter {
     })
   }
 
+  private logContinuationFallback(run: ActiveTurn, remoteSessionId: string, reason: string): void {
+    this.ctx.logger.warn('dsh-acp: ACP 会话续接回退到新建流程', {
+      sessionId: run.binding?.dshSessionId, provider: run.provider, remoteSessionId, reason,
+    })
+  }
+
   private async openSession(
     route: Route, host: HostStep | undefined, run: ActiveTurn, request: GenerateOptions,
     cwd: string, previous?: { id: string; model?: string; effort?: string }, existing?: BackendSession,
@@ -539,7 +546,10 @@ export class AcpAdapter extends LlmAdapter {
       cwd, collectRequestUsage: host !== undefined, mcpServers: run.bridge ? [run.bridge.serverSpec] : [],
       permissions: this.permissions(host?.agent
         ?? (request.sessionId ? this.ctx.agents.get(request.sessionId) : undefined)),
-      ...(previous && { previousSessionId: previous.id, previousModel: previous.model, previousEffort: previous.effort }),
+      ...(previous && {
+        previousSessionId: previous.id, previousModel: previous.model, previousEffort: previous.effort,
+        onResumeFallback: (reason: string) => this.logContinuationFallback(run, previous.id, reason),
+      }),
     }, run.signal)
     run.session = session
     run.signal.throwIfAborted()
@@ -796,7 +806,7 @@ export class AcpAdapter extends LlmAdapter {
         const restartExcluded = restart && new Set([...unknownRestartInputs(restart), ...(host.restartConfirmedIds ?? [])])
         const pending = {
           kind: 'resume' as const, after: previous?.after ?? 0,
-          currentInputIds: host?.currentInputs ?? new Set<string>(), inputIds: recoveryInputs ?? host?.inputIds,
+          currentInputIds: host?.currentInputs ?? new Set<string>(), inputIds: recoveryInputs ?? host?.resumeInputIds,
           deliveredInputIds: host && new Set([...active.deliveredInputs, ...host.rejectedInputs, ...(restartExcluded ?? [])]),
           confirmedInputIds: saved?.confirmedInputIds && new Set(saved.confirmedInputIds),
         }
@@ -810,6 +820,7 @@ export class AcpAdapter extends LlmAdapter {
           const sample = session.contextUsage() ?? active.previousUsage
           if (!prepared.explicitCompact && !await this.compactIfNeeded(route, host, active, sample?.size ?? configuredWindow,
             sample?.used ?? 0, estimatedInputTokens(prepared.prompt), accountCompaction)) {
+            this.logContinuationFallback(run, session.id, '原生压缩无法为本轮输入腾出足够的上下文容量')
             await session.close()
             session = await this.openSession(route, host, active, request, cwd)
             resumed = false

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, unlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { AcpAdapter } from '../../lib/session/adapter.js'
 
 const provider = 'acp-fixture'
 const model = 'fixture'
-const selection = { provider, model }
+const mockAcp = fileURLToPath(new URL('../fixtures/mock-acp.mjs', import.meta.url))
 const user = (id, text, kind = 'user') => ({ id, role: 'user', source: { kind }, content: [{ type: 'text', text }] })
 const collect = async stream => {
   const chunks = []
@@ -16,9 +20,13 @@ function agentConfig(id = 'fixture', overrides = {}) {
   return { id, command: process.execPath, args: [], env: {}, contextWindows: {}, ...overrides }
 }
 
-function fixture(backend) {
+function fixture(backend, { modelId = model, config = agentConfig() } = {}) {
+  const selection = { provider, model: modelId }
   const sessionId = 'dsh-session'
   const events = []
+  const warnings = []
+  let lastTurn = 0
+  let openTurnStartSeq = null
   let lastStepStartSeq = null
   const session = {
     id: sessionId,
@@ -31,23 +39,29 @@ function fixture(backend) {
     append(type, data) {
       const seq = events.length
       events.push({ seq, type, data })
+      if (type === 'turn/start') {
+        lastTurn = data.turn
+        openTurnStartSeq = seq
+        lastStepStartSeq = null
+      }
       if (type === 'step/start') lastStepStartSeq = seq
+      if (type === 'turn/end') openTurnStartSeq = null
     },
   }
   const agent = { id: sessionId, session, ctx: { get: () => undefined }, model: { current: () => selection } }
   const context = {
-    logger: { warn() {} },
+    logger: { warn: (...args) => warnings.push(args) },
     get: () => undefined,
     agents: {
       get: () => agent,
-      turnBoundaryOf: () => ({ lastTurn: 1, openTurnStartSeq: 0, lastStepStartSeq }),
+      turnBoundaryOf: () => ({ lastTurn, openTurnStartSeq, lastStepStartSeq }),
     },
   }
   const adapter = new AcpAdapter(context, {
-    agents: [agentConfig()], startupTimeoutMs: 30_000,
+    agents: [config], startupTimeoutMs: 30_000,
   })
-  adapter.routes.get(provider).backend = backend
-  return { adapter, session, agent, request: { ...selection, sessionId } }
+  if (backend) adapter.routes.get(provider).backend = backend
+  return { adapter, session, agent, request: { ...selection, sessionId }, warnings }
 }
 
 function remote(id, prompt) {
@@ -57,6 +71,88 @@ function remote(id, prompt) {
     promptRequestSize: () => ({ bytes: 0, textCharacters: 0 }),
     async select() {}, async syncPermissions() {}, async close() {},
   }
+}
+
+for (const [label, backend, method, missing] of [
+  ['resumes the original Codex thread', 'codex', 'session/resume', false],
+  ['loads the original thread when only load is supported', 'load-only', 'session/load', false],
+  ['rebuilds with a handoff when the original Codex thread is missing', 'codex', 'session/resume', true],
+]) {
+  test(label + ' after the user cancels a turn', { timeout: 20_000 }, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-user-cancel-'))
+    const { adapter, session, request, warnings } = fixture(undefined, {
+      modelId: backend === 'codex' ? 'codex-model' : 'default',
+      config: agentConfig('fixture', { args: [mockAcp, backend, directory, 'trace-continuation'] }),
+    })
+    t.after(async () => {
+      await adapter.router.dispose()
+      await rm(directory, { recursive: true, force: true })
+    })
+    const wire = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+    const admit = (turn, input) => {
+      session.append('turn/start', { turn })
+      session.append('step/start', {})
+      session.append('user/message', input)
+    }
+    const first = user('first', 'Review the first fixture item.')
+    admit(1, first)
+    const firstChunks = await collect(adapter.stream({ ...request, messages: [first] }))
+    const firstFinish = firstChunks.at(-1)
+    assert.equal(firstFinish.reason.kind, 'stop', JSON.stringify(firstFinish))
+    const original = firstFinish.replayState.response.binding.remoteSessionId
+    const answer = {
+      id: 'answer', role: 'assistant', source: { provider, model: request.model, replayState: firstFinish.replayState },
+      content: [firstChunks.find(chunk => chunk.type === 'block-end' && chunk.block.type === 'text').block],
+    }
+    session.append('assistant/message', { message: answer })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    const cancelledInput = user('cancelled', 'cancel me')
+    admit(2, cancelledInput)
+    const controller = new AbortController()
+    const pending = collect(adapter.stream({ ...request, messages: [first, answer, cancelledInput], signal: controller.signal }))
+      .catch(error => error)
+    try {
+      await t.waitFor(async () => {
+        const dispatched = (await wire()).find(event => event.method === 'session/prompt'
+          && event.promptText.at(-1) === 'cancel me')
+        assert.equal(dispatched?.sessionId, original)
+      }, { timeout: 5_000 })
+    } finally {
+      controller.abort()
+      assert.equal((await pending).name, 'AbortError')
+    }
+    session.append('turn/end', { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+    const before = await wire()
+    assert.ok(before.some(event => event.method === 'session/cancel' && event.sessionId === original))
+    if (missing) {
+      assert.match(original, /^[a-f0-9-]{36}$/u)
+      await unlink(join(directory, original))
+    }
+
+    const next = user('next', 'Continue with the next item.')
+    admit(3, next)
+    const third = await collect(adapter.stream({ ...request, messages: [first, answer, cancelledInput, next] }))
+    assert.equal(third.at(-1).reason.kind, 'stop', JSON.stringify(third.at(-1)))
+    const resumed = (await wire()).slice(before.length)
+    if (!missing) {
+      assert.deepEqual(resumed.map(event => [event.method, event.sessionId, event.promptText]), [
+        [method, original, undefined],
+        ['session/prompt', original, [next.content[0].text]],
+      ])
+      return
+    }
+
+    assert.deepEqual(resumed.map(event => event.method), ['session/resume', 'session/load', 'session/new', 'session/prompt'])
+    assert.deepEqual(resumed.slice(0, 2).map(event => event.sessionId), [original, original])
+    const replacement = resumed[2].sessionId
+    assert.notEqual(replacement, original)
+    assert.equal(resumed[3].sessionId, replacement)
+    assert.match(resumed[3].promptText[0], /^DSH 会话交接/u)
+    assert.deepEqual(resumed[3].promptText.slice(1), [next.content[0].text])
+    assert.ok(warnings.some(([, details]) => details?.remoteSessionId === original
+      && details.reason.includes('session/resume') && details.reason.includes('-32002')))
+  })
 }
 
 test('rebuilds a full ACP session to deliver a child notification admitted during a native tool', async () => {
