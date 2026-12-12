@@ -1,4 +1,4 @@
-import { resolveCommandInPath } from './command-launch.js'
+import { resolveCommandInPath, resolveInstalledAcpBridge } from './command-launch.js'
 
 export type BuiltinAcpAgentId = 'codex' | 'agy' | 'claude' | 'opencode' | 'pi'
 
@@ -55,6 +55,8 @@ export function discoverBuiltinAcpAgents(options?: {
       if (resolvedPath !== null) return { ...agent, detected: true, command, resolvedPath, args: [...args] }
     }
     const { command, args } = candidates[0]
+    const resolvedPath = resolveInstalledAcpBridge(command)
+    if (resolvedPath !== null) return { ...agent, detected: true, command, resolvedPath, args: [...args] }
     return { ...agent, detected: false, command, args: [...args] }
   })
 }

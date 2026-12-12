@@ -355,6 +355,38 @@ test('ACP settings register native slots, show scan and config results, and appl
   assert.match(content(row(app.draw(), 'agy')), /无法保存 Antigravity/)
 })
 
+test('ACP settings suppress permission mapping hints for Pi bridges', async t => {
+  const items = [
+    agent('pi', { detected: true, command: 'pi-acp', needsPermissionMappingHint: true }),
+    agent('pi-custom', {
+      source: 'custom', command: 'C:\\Tools\\openma-pi-acp.cmd', needsPermissionMappingHint: true,
+    }),
+    agent('claude', { detected: true, command: 'claude-agent-acp', needsPermissionMappingHint: true }),
+  ]
+  const app = await settingsHarness({
+    async list() { return { ok: true, value: { injectDshPrompt: true, autoDiscoveryActive: true, items } } },
+  })
+  t.after(app.dispose)
+  await setImmediate()
+
+  const hint = /默认受限权限/
+  for (const id of ['pi', 'pi-custom']) {
+    const program = row(app.draw(), id)
+    assert.doesNotMatch(content(program), hint)
+    app.openEditor(button(program, '编辑参数').onClick)
+    assert.doesNotMatch(content(app.drawEditor()), hint)
+    button(app.drawEditor(), '取消').onClick()
+  }
+
+  assert.match(content(row(app.draw(), 'claude')), hint)
+  app.openEditor(button(app.draw(), '添加自定义 ACP').onClick)
+  assert.match(content(app.drawEditor()), hint)
+  find(app.drawEditor(), node => node.props.name === 'command').props.onChange({
+    currentTarget: { value: '/usr/local/bin/pi-acp' },
+  })
+  assert.doesNotMatch(content(app.drawEditor()), hint)
+})
+
 test('ACP settings validate and save editor input, preserve a failed draft, and add and delete a custom agent', async t => {
   let items = [agent('claude', { detected: true, needsPermissionMappingHint: true })]
   const saves = []

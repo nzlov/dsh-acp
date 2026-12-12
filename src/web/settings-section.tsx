@@ -51,6 +51,10 @@ const control: CSSProperties = {
 const sourceLabels = { builtin: '内置扫描', config: '配置文件', custom: '自定义' }
 const permissionHint = '默认受限权限需要配置 permissionOptions，将 DSH 权限映射到该程序的 ACP 选项，或在 DSH 会话中切换到「完全放行」。'
 
+function shouldShowPermissionHint(command: string, needsHint = true): boolean {
+  return needsHint && !/(?:^|[\\/])(?:openma-)?pi-acp(?:\.(?:com|exe|cmd|bat))?$/i.test(command.trim())
+}
+
 function parameters({ command, args, cwd, env, permissionOptions, contextWindows, maxPromptRequestBytes, maxPromptTextCharacters }: Agent) {
   return { command, args, cwd, env, permissionOptions, contextWindows, maxPromptRequestBytes, maxPromptTextCharacters }
 }
@@ -132,7 +136,7 @@ export function AcpSettingsSection({ actions }: { actions: AcpSettingsActions })
             <div>命令 <code>{agent.command || '—'}</code></div>
             <div>参数 <code>{JSON.stringify(agent.args)}</code></div>
           </div>
-          {agent.needsPermissionMappingHint && <p style={warning}>{permissionHint}</p>}
+          {shouldShowPermissionHint(agent.command, agent.needsPermissionMappingHint) && <p style={warning}>{permissionHint}</p>}
           <div style={actionsRow}>
             <Button type="button" variant="outline" size="sm" disabled={busy}
               onClick={() => { setFailure(undefined); setDialog({ kind: 'edit', agent }) }}>编辑参数</Button>
@@ -359,7 +363,7 @@ function AgentEditor({ agent, existingIds, busy, error, onClose, onSave }: {
               : <input {...props} readOnly={field === 'id' && Boolean(agent)} required={field === 'id' || field === 'command'}
                 data-modal-autofocus={field === (agent ? 'command' : 'id') ? '' : undefined}
                 inputMode={numeric ? 'numeric' : undefined} autoComplete="off" />}
-            {field === 'permissionOptions' && (!agent || agent.needsPermissionMappingHint)
+            {field === 'permissionOptions' && shouldShowPermissionHint(draft.command, agent?.needsPermissionMappingHint)
               && <span style={warning}>{permissionHint}</span>}
             {problem && <span id={errorId} role="alert" style={errorStyle}>{problem}</span>}
           </label>

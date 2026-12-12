@@ -102,13 +102,24 @@ function builtin(view, id = 'claude') {
   return item
 }
 
+async function disableBuiltinRoutes(remote, keep) {
+  const view = await remote('acpSettings/list')
+  for (const { id, source, enabled } of view.items) {
+    if (source === 'builtin' && enabled && id !== keep) {
+      await remote('acpSettings/save', { input: { source, id, enabled: false } })
+    }
+  }
+  return view
+}
+
 test('zero ACP routes keep the settings, options, and quota HTTP endpoints available', options, async t => {
   const { ctx, directory, remote, providers } = await boot(t, { emptyPath: true })
+  await disableBuiltinRoutes(remote)
   assert.deepEqual(providers(), [])
   const view = await remote('acpSettings/list')
   assert.equal(view.autoDiscoveryActive, true)
   assert.ok(view.items.length > 0)
-  assert.ok(view.items.every(item => item.source === 'builtin' && !item.detected && !item.enabled))
+  assert.ok(view.items.every(item => item.source === 'builtin' && !item.enabled))
 
   const { agent } = await ctx.agents.create({ meta: { cwd: directory } })
   for (const provider of ['acp-removed', 'acp-claude']) {
@@ -123,7 +134,7 @@ const executableOptions = { ...options, skip: options.skip || process.platform =
 
 test('an empty agents list registers a detected client before startup completes', executableOptions, async t => {
   const { ctx, directory, remote, providers } = await boot(t, { beforeStart: installFakeAcp })
-  assert.deepEqual(providers(), ['acp-claude'])
+  assert.ok(providers().includes('acp-claude'))
   const view = await remote('acpSettings/list')
   assert.equal(view.autoDiscoveryActive, true)
   const item = builtin(view)
@@ -135,10 +146,12 @@ test('an empty agents list registers a detected client before startup completes'
 
 test('ACP settings rescan and mutations replace live routes across zero providers', executableOptions, async t => {
   const { acp, ctx, directory, installAcp, remote, providers } = await boot(t)
-  assert.deepEqual(providers(), [])
-  assert.equal(builtin(await remote('acpSettings/list')).detected, false)
+  const initial = builtin(await disableBuiltinRoutes(remote, 'claude'))
+  assert.deepEqual(providers(), initial.enabled ? ['acp-claude'] : [])
   const binary = await installFakeAcp(directory)
-  assert.equal(builtin(await remote('acpSettings/rescan')).enabled, true)
+  const discovered = builtin(await remote('acpSettings/rescan'))
+  assert.equal(discovered.enabled, true)
+  assert.equal(discovered.resolvedPath, binary)
   assert.deepEqual(providers(), ['acp-claude'])
 
   const { agent } = await ctx.agents.create({ meta: { cwd: directory } })
@@ -183,11 +196,13 @@ test('ACP settings rescan and mutations replace live routes across zero provider
     remote('acpSettings/rescan'),
     remote('acpSettings/remove', { id: 'local' }),
   ])
-  assert.equal(builtin(scanned).detected, false)
+  assert.equal(builtin(scanned).detected, initial.detected)
+  assert.equal(builtin(scanned).resolvedPath, initial.resolvedPath)
   assert.ok(removed.items.every(item => item.id !== 'local'))
   const final = await remote('acpSettings/list')
-  assert.equal(builtin(final).detected, false)
+  assert.equal(builtin(final).detected, initial.detected)
   assert.ok(final.items.every(item => item.id !== 'local'))
+  if (initial.enabled) await remote('acpSettings/save', { input: { ...entry, enabled: false } })
   assert.deepEqual(providers(), [])
 
   const { LlmAdapter } = await useDshHost(hostLocation)('dsh-llm')

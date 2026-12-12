@@ -3,7 +3,8 @@ import {
   type ExecFileOptions, type ExecFileOptionsWithBufferEncoding, type ExecFileOptionsWithStringEncoding,
   type SpawnOptions, type SpawnOptionsWithoutStdio, type SpawnOptionsWithStdioTuple, type StdioNull, type StdioPipe,
 } from 'node:child_process'
-import { accessSync, constants, readdirSync, statSync } from 'node:fs'
+import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, join, resolve, win32 } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { fileURLToPath, URL } from 'node:url'
@@ -25,6 +26,12 @@ const windowsExtensions = ['.com', '.exe', '.bat', '.cmd']
 const batchExtension = /\.(?:bat|cmd)$/i
 const invalidBatchControl = /[\0\r\n]/
 const execFileAsync = promisify(execFile)
+const require = createRequire(import.meta.url)
+const optionalAcpPackages = new Map([
+  ['claude-agent-acp', '@agentclientprotocol/claude-agent-acp'],
+  ['codex-acp', '@agentclientprotocol/codex-acp'],
+  ['pi-acp', 'pi-acp'],
+])
 
 function windowsEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
   const key = Object.keys(env).sort().find(key => key.toUpperCase() === name)
@@ -87,6 +94,21 @@ export function resolveCommandInPath(command: string, {
   return null
 }
 
+export function resolveInstalledAcpBridge(command: string): string | null {
+  const packageName = optionalAcpPackages.get(command)
+  if (packageName === undefined) return null
+  try {
+    const manifestPath = require.resolve(`${packageName}/package.json`)
+    const manifest: { bin?: Record<string, unknown> } = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    const entry = manifest.bin?.[command]
+    if (typeof entry !== 'string' || entry.length === 0) return null
+    const path = resolve(dirname(manifestPath), entry)
+    return statSync(path, { throwIfNoEntry: false })?.isFile() ? path : null
+  } catch {
+    return null
+  }
+}
+
 function quoteBatchArgument(argument: string): string {
   // Keep quotes balanced when the shim forwards %* and double backslashes
   // before quotes for the receiving program's Windows argv parser.
@@ -103,8 +125,15 @@ function quoteBatchArgument(argument: string): string {
 export function prepareCommandLaunch(command: string, args: readonly string[], {
   env = process.env, platform = process.platform, cwd = process.cwd(),
 }: CommandLookupOptions = {}): CommandLaunch {
+  const resolved = platform === 'win32' || optionalAcpPackages.has(command)
+    ? resolveCommandInPath(command, { env, platform, cwd })
+    : null
+  if (resolved === null) {
+    const entry = resolveInstalledAcpBridge(command)
+    if (entry !== null) return { command: process.execPath, args: [entry, ...args] }
+  }
   if (platform !== 'win32') return { command, args: [...args] }
-  const target = resolveCommandInPath(command, { env, platform, cwd }) ?? command
+  const target = resolved ?? command
   if (!batchExtension.test(target)) return { command: target, args: [...args] }
   if (invalidBatchControl.test(target) || args.some(argument => invalidBatchControl.test(argument))) {
     throw new TypeError('Windows batch commands and arguments cannot contain NUL, CR or LF')
@@ -127,7 +156,14 @@ function prepareChildProcess(command: string, args: readonly string[], options: 
     // Registry defaults can disable the substring syntax or expand literal !.
     launch.args.splice(2, 0, '/e:on', '/v:off')
   }
-  return launch
+  const env = options.env ?? process.env
+  const home = env.HOME ?? env.USERPROFILE
+  if (command === 'pi-acp' && env.PI_ACP_PI_COMMAND === undefined && home
+    && resolveCommandInPath('pi', { cwd, env }) === null) {
+    const pi = resolveCommandInPath(join(home, '.local', 'bin', 'pi'), { cwd, env })
+    if (pi !== null) return { ...launch, env: { ...env, PI_ACP_PI_COMMAND: pi } }
+  }
+  return { ...launch, env: options.env }
 }
 
 export function spawnCommand(command: string, args: readonly string[], options?: SpawnOptionsWithoutStdio): ChildProcessWithoutNullStreams
@@ -138,7 +174,8 @@ export function spawnCommand(command: string, args: readonly string[], options: 
 export function spawnCommand(command: string, args: readonly string[], options: SpawnOptions = {}): ChildProcess {
   const launch = prepareChildProcess(command, args, options)
   return spawn(launch.command, launch.args, {
-    ...options, shell: false, windowsVerbatimArguments: launch.windowsVerbatimArguments ?? options.windowsVerbatimArguments,
+    ...options, env: launch.env, shell: false,
+    windowsVerbatimArguments: launch.windowsVerbatimArguments ?? options.windowsVerbatimArguments,
   })
 }
 
@@ -156,6 +193,7 @@ export function execFileCommand(
 ): Promise<{ stdout: string | Buffer; stderr: string | Buffer }> {
   const launch = prepareChildProcess(command, args, options)
   return execFileAsync(launch.command, launch.args, {
-    ...options, shell: false, windowsVerbatimArguments: launch.windowsVerbatimArguments ?? options.windowsVerbatimArguments,
+    ...options, env: launch.env, shell: false,
+    windowsVerbatimArguments: launch.windowsVerbatimArguments ?? options.windowsVerbatimArguments,
   })
 }

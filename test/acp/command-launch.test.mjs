@@ -97,6 +97,28 @@ test('direct child process wrappers pass arguments, cwd and environment', async 
   assert.equal(stdout, cwd)
 })
 
+test('pi-acp finds a host Pi in the user bin directory and preserves an explicit command', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const cwd = await fixtureDirectory(t)
+  const path = join(cwd, 'path')
+  const userBin = join(cwd, '.local', 'bin')
+  await mkdir(path)
+  await mkdir(userBin, { recursive: true })
+  const pi = join(userBin, 'pi')
+  await writeFile(pi, '', { mode: 0o700 })
+  await writeFile(join(path, 'pi-acp'), `#!${process.execPath}\nprocess.stdout.write(process.env.PI_ACP_PI_COMMAND ?? '')\n`, {
+    mode: 0o700,
+  })
+  const options = { cwd, env: { PATH: path, HOME: cwd }, timeout: 5_000 }
+  assert.equal((await execFileCommand('pi-acp', [], options)).stdout, pi)
+  assert.equal((await execFileCommand('pi-acp', [], {
+    ...options, env: { ...options.env, PI_ACP_PI_COMMAND: 'configured-pi' },
+  })).stdout, 'configured-pi')
+  await writeFile(join(path, 'pi'), '', { mode: 0o700 })
+  assert.equal((await execFileCommand('pi-acp', [], options)).stdout, '')
+})
+
 test('native Windows shims forward argv through cmd.exe', { skip: process.platform !== 'win32' }, async t => {
   const cwd = await fixtureDirectory(t)
   await writeFile(join(cwd, 'echo-argv.cjs'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)))')

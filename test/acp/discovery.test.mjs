@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
+import { prepareCommandLaunch } from '../../lib/acp/command-launch.js'
 import { discoverBuiltinAcpAgents } from '../../lib/acp/discovery.js'
+
+const require = createRequire(import.meta.url)
 
 const nativeExecutable = command => process.platform === 'win32' ? command + '.exe' : command
 
@@ -30,22 +34,55 @@ test('discovers the five built-in ACP clients with their command arguments and h
 })
 
 test('Claude and Pi use fallback candidates and missing clients retain their defaults', async t => {
-  const cwd = await mockPath(t, ['claude-code-acp', 'openma-pi-acp', 'codex'].map(nativeExecutable))
+  const cwd = await mockPath(t, ['claude-code-acp', 'openma-pi-acp'].map(nativeExecutable))
   const agents = discoverBuiltinAcpAgents({ env: { PATH: cwd }, cwd })
-  assert.deepEqual(agents.map(({ id, command, args, detected, resolvedPath }) => [id, command, args, detected, resolvedPath]), [
-    ['codex', 'codex-acp', [], false, undefined],
+  assert.deepEqual(agents.filter(agent => agent.id !== 'codex')
+    .map(({ id, command, args, detected, resolvedPath }) => [id, command, args, detected, resolvedPath]), [
     ['agy', 'agy', ['acp'], false, undefined],
     ['claude', 'claude-code-acp', [], true, join(cwd, nativeExecutable('claude-code-acp'))],
     ['opencode', 'opencode', ['acp'], false, undefined],
     ['pi', 'openma-pi-acp', [], true, join(cwd, nativeExecutable('openma-pi-acp'))],
   ])
-  assert.equal(Object.hasOwn(agents[0], 'resolvedPath'), false)
+})
+
+test('discovers and prepares optional npm bridges outside PATH', async t => {
+  const cwd = await mockPath(t, [])
+  const options = { env: { PATH: cwd }, cwd }
+  const agents = discoverBuiltinAcpAgents(options)
+  for (const [id, command, packageName] of [
+    ['codex', 'codex-acp', '@agentclientprotocol/codex-acp'],
+    ['claude', 'claude-agent-acp', '@agentclientprotocol/claude-agent-acp'],
+    ['pi', 'pi-acp', 'pi-acp'],
+  ]) {
+    const agent = agents.find(agent => agent.id === id)
+    assert.equal(agent.command, command)
+    let manifestPath
+    try {
+      manifestPath = require.resolve(packageName + '/package.json')
+    } catch (error) {
+      if (error.code !== 'MODULE_NOT_FOUND') throw error
+    }
+    if (manifestPath === undefined) {
+      assert.equal(agent.detected, false)
+      assert.equal(Object.hasOwn(agent, 'resolvedPath'), false)
+      continue
+    }
+    const entry = join(dirname(manifestPath), require(manifestPath).bin[command])
+    assert.equal(agent.detected, true)
+    assert.equal(agent.resolvedPath, entry)
+    for (const platform of [process.platform, 'win32']) {
+      assert.deepEqual(prepareCommandLaunch(command, ['--example'], { ...options, platform }), {
+        command: process.execPath, args: [entry, '--example'],
+      })
+    }
+  }
 })
 
 test('finds consistent Windows shim names in PATH', async t => {
   const cwd = await mockPath(t, ['CODEX-ACP.CmD', 'claude-code-acp.bat'])
   const agents = discoverBuiltinAcpAgents({ env: { Path: cwd }, platform: 'win32', cwd })
-  assert.deepEqual(agents.filter(agent => agent.detected).map(({ command, resolvedPath }) => [command, resolvedPath]), [
+  assert.deepEqual(agents.filter(agent => agent.detected && (agent.id === 'codex' || agent.id === 'claude'))
+    .map(({ command, resolvedPath }) => [command, resolvedPath]), [
     ['codex-acp', join(cwd, 'CODEX-ACP.CmD')],
     ['claude-code-acp', join(cwd, 'claude-code-acp.bat')],
   ])
