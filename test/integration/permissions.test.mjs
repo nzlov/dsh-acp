@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { useDshHost } from '../fixtures/dsh-host.mjs'
+import { createDshAgent, installDshSessions, loadAcp, useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const testOptions = {
@@ -143,7 +143,7 @@ async function assertPermissionTurns(fixture, setter, scenarios) {
 
 async function boot(t, id, permissionOptions) {
   const stock = useDshHost(hostLocation)
-  const ACP = await import('../../lib/index.js')
+  const ACP = await loadAcp(hostLocation)
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
   const { setSandboxMode } = await stock('dsh-sandbox-policy')
@@ -158,10 +158,8 @@ async function boot(t, id, permissionOptions) {
     }
   })
 
+  await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
   for (const [name, config] of [
-    ['dsh-session'],
-    ['dsh-session-projection'],
-    ['dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' }],
     ['dsh-system-prompt'],
     ['dsh-llm'],
     ['dsh-tools'],
@@ -203,7 +201,7 @@ async function boot(t, id, permissionOptions) {
     ...(permissionOptions && { permissionOptions }),
   }] }).await()
   await new Promise(resolve => ctx.inject(['acpOptions'], () => resolve()))
-  const { agent } = await ctx.agents.create({
+  const { agent } = await createDshAgent(ctx, {
     meta: { cwd: directory },
     agentOptions: { provider: `acp-${id}`, model: 'default' },
   })

@@ -4,7 +4,7 @@
 
 ## 安装
 
-需要 DSH `0.2.2-rc.5` 和 Node.js `22.19.0` 或以上版本。
+支持 DSH `0.2.2-rc.5`、`0.3.0-rc.1` 和 `0.3.0-rc.2`，Node.js 版本以所用 DSH 版本的要求为准。
 
 ```sh
 dsh plugin --profile web add @nzlov/dsh-acp
@@ -49,17 +49,9 @@ Codex、Claude 和 Pi 的桥接器随插件安装。使用 Antigravity 或 OpenC
         args: [acp]
 ```
 
-### 原生上下文指示器
+### 升级上下文显示
 
-在同一份补丁中添加以下条目。
-
-```yaml
-- id: token-meter
-  disabled: true
-- insert:
-    - id: token-meter-acp
-      name: '@nzlov/dsh-acp/token-meter'
-```
+曾手动配置旧版指示器时，从补丁中移除禁用原生 `token-meter` 的条目和添加 `token-meter-acp` 的条目，再重启 DSH 以恢复原生指示器。
 
 ## 本地验证
 

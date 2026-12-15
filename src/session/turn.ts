@@ -3,7 +3,7 @@ import type { ContentBlock, SessionUpdate } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import type { BackendPromptResponse, BackendSession, TurnCallbacks } from '../acp/backend.js'
 import type { Binding } from './history.js'
-import type { GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, RequestMessage, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolBridge } from '../tools/mcp-bridge.js'
 import type { BackendToolActivity, BackendToolCompatibility, ToolActivityObserver } from '../tools/tool-activity.js'
 import { PromptRequestUsage } from '../usage/request-usage.js'
@@ -20,7 +20,7 @@ export type TurnEvent =
   | { type: 'update'; update: SessionUpdate }
   | { type: 'tool'; call: PendingTool }
   | { type: 'request-usage' }
-  | { type: 'done'; response: BackendPromptResponse }
+  | { type: 'done'; response: BackendPromptResponse; output: SessionUpdate[] }
   | { type: 'error'; error: unknown }
 
 class Mailbox {
@@ -67,6 +67,11 @@ export class ActiveTurn {
   private readonly usedBridgeActivities = new Set<string>()
   flushRequestUsage?: () => void
   waiting?: PendingTool
+  receipt?: {
+    id: UserMessage['id']
+    event: Extract<TurnEvent, { type: 'request-usage' | 'tool' | 'done' }>
+    remove(): void
+  }
   private closing?: Promise<void>
   private readonly abort = new AbortController()
   private readonly events = new Mailbox()
@@ -119,6 +124,18 @@ export class ActiveTurn {
     this.promptRequests = new PromptRequestUsage()
     this.bridgeActivities.clear()
     this.usedBridgeActivities.clear()
+    // A fast reply can overtake the trace sample that establishes its step.
+    // Wait at most one sampling interval, and never delay usage or tool updates.
+    let afterTool = false
+    let output: SessionUpdate[] = []
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const flush = () => {
+      clearTimeout(timer)
+      timer = undefined
+      for (const update of output) this.events.send({ type: 'update', update })
+      output = []
+      afterTool = false
+    }
     void this.session.prompt(input, {
       approve,
       requestUsage: this.observeRequestUsage && (requests => {
@@ -129,10 +146,15 @@ export class ActiveTurn {
           this.events.send({ type: 'request-usage' })
         }
         this.observeRequestUsage?.(requests)
+        if (output.length) flush()
       }),
       toolActivity: activity => {
         if (this.signal.aborted) return
         if (this.bridge) this.bridgeActivities.set(activity.id, { ...this.bridgeActivities.get(activity.id), ...activity })
+        if (this.session?.sampleRequestUsage) {
+          flush()
+          afterTool = activity.status === 'completed' || activity.status === 'failed'
+        }
         this.toolActivity?.update(activity)
       },
       update: update => {
@@ -140,7 +162,12 @@ export class ActiveTurn {
         // The ACP prompt can report usage while the DSH stream is paused for a native tool.
         try {
           if (update.sessionUpdate === 'usage_update') this.observeUsage?.()
-          this.events.send({ type: 'update', update })
+          if (afterTool && (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk')) {
+            output.push(update)
+            timer ??= setTimeout(flush, 1_000)
+          } else {
+            this.events.send({ type: 'update', update })
+          }
         } catch (error) {
           this.events.send({ type: 'error', error })
         }
@@ -155,8 +182,12 @@ export class ActiveTurn {
         }
         await confirm()
       }
-      this.events.send({ type: 'done', response })
-    }).catch(error => this.events.send({ type: 'error', error }))
+      clearTimeout(timer)
+      this.events.send({ type: 'done', response, output })
+    }).catch(error => {
+      flush()
+      this.events.send({ type: 'error', error })
+    })
   }
 
   bridgeActivity(
@@ -186,6 +217,8 @@ export class ActiveTurn {
 
   private async release(): Promise<void> {
     this.abort.abort()
+    this.receipt?.remove()
+    this.receipt = undefined
     this.toolActivity?.finishPrompt()
     for (const call of this.pending) {
       call.resolve({ isError: true, content: [{ type: 'text', text: 'DSH 回合已结束' }] })

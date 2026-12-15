@@ -7,11 +7,11 @@ import {
 import type { TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
-import type { AcpCostView } from '../usage/live-usage.js'
 import type { AcpOption, OptionChange, OptionValue, OptionView } from '../options/options.js'
 import { optionRemote, quotaSelectionChanged } from '../dsh/options-remote.js'
 import { ACP_SETTINGS_REMOTE_NAME, acpSettingsListResponseSchema, acpSettingsRemoteDescriptor } from '../dsh/settings-remote.js'
 import type { AcpSettingsActions } from './settings-section.js'
+import { registerToolActivity } from './tool-activity-client.js'
 import {
   findGeminiSummary, isFiveHourBucket, isGeminiQuotaGroup, isWeeklyBucket, quotaTone,
   type QuotaBucket, type QuotaTone, type QuotaView,
@@ -24,7 +24,6 @@ declare const require: {
 }
 
 const slot = 'conversation.input.right'
-const costSlot = 'conversation.composer.dock'
 const settingsSlot = 'settings.section'
 const settingsIconSlot = 'settings.section.icon'
 const settingsRemoveEndpoint = 'acpSettings/remove'
@@ -72,7 +71,6 @@ const en = {
   settings: 'Options', retry: 'Retry',
   normal: 'Normal', fast: 'Fast', enabled: 'On', disabled: 'Off',
   default: 'Default', plan: 'Plan',
-  reportedCost: 'Agent-reported session cost',
   quotaTitle: 'Subscription Quota',
   quotaUnavailable: 'Quota unavailable',
   quotaLoading: 'Refreshing…',
@@ -96,7 +94,6 @@ const zh: typeof en = {
   settings: '选项', retry: '重试',
   normal: '普通', fast: '快速', enabled: '开启', disabled: '关闭',
   default: '默认', plan: '计划',
-  reportedCost: '底座上报的累计费用',
   quotaTitle: '订阅额度',
   quotaUnavailable: '额度不可用',
   quotaLoading: '刷新中…',
@@ -192,11 +189,6 @@ interface QuotaSlotProps extends QuotaActions {
   t: Translator
 }
 
-interface CostSlotProps {
-  useProjection(key: 'acpReportedCost'): AcpCostView | undefined
-  t: Translator
-}
-
 type ClientResult<T> = { ok: true; value: T } | { ok: false; error: { message: string } }
 
 interface ClientContext extends Context {
@@ -208,7 +200,7 @@ interface ClientContext extends Context {
   }
   locale: { register(name: string, dictionaries: Record<string, typeof en>): () => void }
   slots: {
-    inject(name: typeof slot | typeof costSlot | typeof settingsSlot | typeof settingsIconSlot, register: () => (() => void)): () => void
+    inject(name: typeof slot | typeof settingsSlot | typeof settingsIconSlot, register: () => (() => void)): () => void
     register(entry: {
       name: typeof settingsSlot
       id: string
@@ -231,12 +223,6 @@ interface ClientContext extends Context {
       locale: string
       inject(sessionId: string): QuotaActions & Pick<QuotaSlotProps, 'modelDirectories'>
     }, component: ComponentType<QuotaSlotProps>): () => void
-    register(entry: {
-      name: typeof costSlot
-      id: string
-      locale: string
-      order: number
-    }, component: ComponentType<CostSlotProps>): () => void
   }
 }
 
@@ -265,9 +251,7 @@ export async function apply(context: Context): Promise<void> {
   const modelDirectories = observeModelDirectories(ctx)
   ctx.inject(['remote.acpQuota'], scope => registerQuota(scope as ClientContext, modelDirectories))
   ctx.inject([`remote.${ACP_SETTINGS_REMOTE_NAME}`], scope => registerAcpSettings(scope as ClientContext))
-  ctx.slots.inject(costSlot, () => ctx.slots.register({
-    name: costSlot, id: 'dsh-acp-reported-cost', locale: namespace, order: 10,
-  }, ReportedCostSlot))
+  ctx.inject(['uiConversation'], scope => registerToolActivity(scope.uiConversation))
 }
 
 function registerAcpSettings(ctx: ClientContext): void {
@@ -315,14 +299,6 @@ async function unwrapRemote<T>(response: Promise<ClientResult<T>>): Promise<T> {
   const result = await response
   if (!result.ok) throw new Error(result.error.message)
   return result.value
-}
-
-function ReportedCostSlot({ useProjection, t }: CostSlotProps) {
-  const cost = useProjection('acpReportedCost')?.cost
-  if (!cost) return null
-  const format = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 8 })
-  const label = `${t('reportedCost')} ${format.format(cost.amount)} ${cost.currency}`
-  return <span className="dsh-acp-reported-cost" title={label}>{label}</span>
 }
 
 function registerOptions(ctx: ClientContext): void {

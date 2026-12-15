@@ -66,6 +66,8 @@ export interface BackendRequestUsage {
   granularity: 'request' | 'step'
   responseModel?: string
   tools?: UsageTools
+  /** The next inference in this prompt consumed the outputs of these completed tools. */
+  continuation?: { nextRequestId: string; toolCallIds: string[] }
 }
 
 export interface BackendPromptResponse extends PromptResponse {

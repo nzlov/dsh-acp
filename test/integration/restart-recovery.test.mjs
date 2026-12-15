@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { useDshHost } from '../fixtures/dsh-host.mjs'
+import { installDshSessions, loadAcp, useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const fixture = fileURLToPath(new URL('../fixtures/mock-acp.mjs', import.meta.url))
@@ -40,9 +40,7 @@ async function runHost(directory, mode, names) {
     const module = await stock(name)
     await ctx.plugin(module.default ?? module, config).await()
   }
-  await install('dsh-session')
-  await install('dsh-session-projection')
-  await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
+  await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
   await install('dsh-system-prompt', { personaPrefix: 'Restart fixture instructions' })
   await install('dsh-llm')
   await install('dsh-tools')
@@ -73,7 +71,7 @@ async function runHost(directory, mode, names) {
   } }).await()
   let stoppedBeforePrompt = false
   if (mode === 'seed' && names.some(name => ['before', 'before-send', 'between'].includes(name))) {
-    const { AcpAdapter } = await import('../../lib/session/adapter.js')
+    const { AcpAdapter } = await loadAcp(hostLocation, 'session/adapter.js')
     const original = AcpAdapter.prototype.stream
     AcpAdapter.prototype.stream = async function* (request) {
       if (request.sessionId === sessionId('before-send')) {
@@ -106,7 +104,7 @@ async function runHost(directory, mode, names) {
       }, content: [text(admittedNotice)] }))
     })
   }
-  const plugin = await import('../../lib/index.js')
+  const plugin = await loadAcp(hostLocation)
   await ctx.plugin(plugin, { agents: [...new Set(names.map(name => cases[name][0]))].map(id => ({
     id, command: process.execPath, args: [fixture, id, directory, 'restart-fixture'], cwd: directory,
   })) }).await()

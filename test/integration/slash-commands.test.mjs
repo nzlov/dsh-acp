@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { useDshHost } from '../fixtures/dsh-host.mjs'
+import { createDshAgent, installDshSessions, loadAcp, useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const fixture = fileURLToPath(new URL('../fixtures/mock-acp.mjs', import.meta.url))
@@ -32,8 +32,9 @@ test('stock DSH discovers, updates and executes the current ACP session’s slas
     'dsh-fs-local': { cwd: directory },
     'dsh-attachment-local': { dshHome: directory },
   }
+  await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
   for (const name of [
-    'dsh-fs-local', 'dsh-attachment-local', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm',
+    'dsh-fs-local', 'dsh-attachment-local', 'dsh-system-prompt', 'dsh-llm',
     'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop',
     'dsh-commands', 'dsh-token-meter', 'dsh-compaction-basic', 'dsh-command-compact',
   ]) {
@@ -48,13 +49,13 @@ test('stock DSH discovers, updates and executes the current ACP session’s slas
     inject: ['llm'],
     apply(scope) { scope.llm.registerAdapter([native.provider], new NativeFixture()) },
   }).await()
-  const ACP = await import('../../lib/index.js')
+  const ACP = await loadAcp(hostLocation)
   await ctx.plugin(ACP, { agents: ['slash-a', 'slash-b'].map(id => ({
     id, command: process.execPath, args: [fixture, id, directory], cwd: directory,
   })) }).await()
 
   const shared = { provider: 'acp-slash-a', model: 'shared-model' }
-  const create = async () => (await ctx.agents.create({ meta: { cwd: directory }, agentOptions: shared })).agent
+  const create = async () => (await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: shared })).agent
   const first = await create()
   const second = await create()
   const execute = (agent, line, attachments = []) => ctx.commands.execute(agent, line, attachments, t.signal)

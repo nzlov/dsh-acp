@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { useDshHost } from '../fixtures/dsh-host.mjs'
+import { createDshAgent, installDshSessions, loadAcp, useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const fixture = fileURLToPath(new URL('../fixtures/mock-acp.mjs', import.meta.url))
@@ -16,7 +16,7 @@ const hostTestOptions = {
 
 test('stock DSH dispatches quota requests only to the selected ACP provider', hostTestOptions, async t => {
   const stock = useDshHost(hostLocation)
-  const ACP = await import('../../lib/index.js')
+  const ACP = await loadAcp(hostLocation)
   const { quotaSelectionChanged } = await import('../../lib/dsh/options-remote.js')
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
@@ -32,8 +32,9 @@ test('stock DSH dispatches quota requests only to the selected ACP provider', ho
     const plugin = await stock(name)
     await ctx.plugin(plugin.default ?? plugin).await()
   }
+  await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
   for (const name of [
-    'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm',
+    'dsh-system-prompt', 'dsh-llm',
     'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop', 'dsh-typert-registry',
   ]) await install(name)
   ctx.provide('sessionController', {})
@@ -68,7 +69,7 @@ test('stock DSH dispatches quota requests only to the selected ACP provider', ho
   }
   await ctx.plugin(ACP, { agents }).await()
 
-  const { agent: unbound } = await ctx.agents.create({ meta: { cwd: directory } })
+  const { agent: unbound } = await createDshAgent(ctx, { meta: { cwd: directory } })
   const peer = { id: 'quota-test', ctx, principal: { kind: 'owner' }, signal: new AbortController().signal }
   const readQuota = (agent, args) => ctx.typertGateway.invoke({
     namespace: 'acpQuota', method: 'get', args: { agentId: agent.id, refresh: false, ...args }, peer,
@@ -80,7 +81,7 @@ test('stock DSH dispatches quota requests only to the selected ACP provider', ho
   const { default: AgentDefaultModel } = await stock('dsh-agent-default-model')
   await ctx.plugin(AgentDefaultModel, agy).await()
   const defaults = ctx.get('agentDefaultModel')
-  const { agent } = await ctx.agents.create({
+  const { agent } = await createDshAgent(ctx, {
     meta: { cwd: directory },
     // Web-created blank Agents get these live defaults through their Agent options.
     agentOptions: {
@@ -154,11 +155,10 @@ test('stock DSH dispatches quota requests only to the selected ACP provider', ho
 
 test('stock DSH commits native tool events and preserves one session through ACP switches and restart', hostTestOptions, async () => {
   const stock = useDshHost(hostLocation)
-  const ACP = await import('../../lib/index.js')
-  const { Context } = await stock('cordis')
+  const ACP = await loadAcp(hostLocation)
+  const { Context, symbols } = await stock('cordis')
   const { createUserMessage, LlmAdapter } = await stock('dsh-llm')
   const { defineTool } = await stock('dsh-tools')
-  const meter = await import('../../lib/token-meter.js')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-integration-'))
   const sessionId = 'session-acp-integration-fixture'
   const lateSessionId = 'session-acp-late-context-fixture'
@@ -196,16 +196,14 @@ test('stock DSH commits native tool events and preserves one session through ACP
       const module = await stock(name)
       await ctx.plugin(module.default ?? module, config).await()
     }
-    await install('dsh-session')
-    await install('dsh-session-projection')
-    await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
+    await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
     await install('dsh-system-prompt', { personaPrefix: 'Fixture system prompt' })
     await install('dsh-llm')
     await install('dsh-tools')
     await install('dsh-tool-executor-native')
     await install('dsh-agent')
     await install('dsh-agent-loop')
-    await ctx.plugin(meter, { hostPackage: hostLocation }).await()
+    await install('dsh-token-meter')
     await install('dsh-compaction-basic')
     await install('dsh-user-approval')
     await install('dsh-storage')
@@ -231,15 +229,18 @@ test('stock DSH commits native tool events and preserves one session through ACP
             }
             executions++
             const session = ctx.agents.get(sessionId).session
-            contextWhileUsingTool = ctx.sessionProjections.snapshot(session, ['contextPressure']).values.contextPressure
+            contextWhileUsingTool = ctx.sessionProjections.snapshot(session, ['acpContextUsage']).values.acpContextUsage
             return value
           },
         }))
       },
     }).await()
+    const { sessions, tokenMeter } = ctx
     await ctx.plugin(ACP, { agents: ['codex', 'agy', 'late-usage', 'without-usage', 'load-only'].map(id => ({
       id, command: process.execPath, args: [fixture, id, directory], cwd: directory,
     })) }).await()
+    assert.equal(ctx.sessions[symbols.original], sessions[symbols.original])
+    assert.equal(ctx.tokenMeter[symbols.original], tokenMeter[symbols.original])
     return ctx
   }
 
@@ -258,9 +259,9 @@ test('stock DSH commits native tool events and preserves one session through ACP
   }
   const readRequests = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
   const assertContext = (ctx, session, contextWindow, used) => {
-    const { contextPressure } = ctx.sessionProjections.snapshot(session, ['contextPressure']).values
-    assert.equal(contextPressure.contextWindow, contextWindow)
-    assert.equal(contextPressure.projectedTokens ?? contextPressure.pressureTokens, used)
+    const { acpContextUsage } = ctx.sessionProjections.snapshot(session, ['acpContextUsage']).values
+    assert.equal(acpContextUsage.contextWindow, contextWindow)
+    assert.equal(acpContextUsage.pressureTokens, used)
   }
   const reportedCost = (ctx, session) =>
     ctx.sessionProjections.snapshot(session, ['acpReportedCost']).values.acpReportedCost
@@ -272,7 +273,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assert.equal((await first.llm.resolveModelInfo(agy.provider, agy.model)).context?.contextWindow, 200_000)
     assert.equal((await first.llm.resolveModelInfo(agy.provider, 'agy-reset-on-resume-model')).context, undefined)
     assert.equal((await first.llm.resolveModelInfo(unknown.provider, unknown.model)).context, undefined)
-    const handle = await first.agents.create({ sessionId, meta: { cwd: directory }, agentOptions: codex })
+    const handle = await createDshAgent(first, { sessionId, meta: { cwd: directory }, agentOptions: codex })
     const signal = new AbortController().signal
     const options = first.get('acpOptions')
     const initial = await options.list(handle.agent, signal)
@@ -293,7 +294,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assert.equal(contextWhileUsingTool.pressureTokens, 157_000)
     assertContext(first, handle.agent.session, 500_000, 157_000)
     handle.agent.model.select(agy)
-    assert.equal(first.sessionProjections.snapshot(handle.agent.session, ['contextPressure']).values.contextPressure.pressureTokens, undefined)
+    assertContext(first, handle.agent.session, undefined, undefined)
     assert.deepEqual((await options.list(handle.agent, signal)).options, [])
     await assert.rejects(options.select(handle.agent, { ...route, id: 'fast-mode', value: false }, signal),
       error => error.code === 'dsh-acp/option-unavailable')
@@ -328,11 +329,14 @@ test('stock DSH commits native tool events and preserves one session through ACP
     const outcomes = events.filter(event => event.type === 'assistant/message' && event.data.usage)
     assert.deepEqual(outcomes.map(event => event.data.message.source.provider), ['acp-codex', 'acp-codex', 'acp-agy', 'acp-codex'])
     assert.ok(outcomes.every(event => event.data.usage.inputTokens === 20 && event.data.usage.cacheReadTokens === 100))
-    assert.ok(outcomes.every(event => event.data.message.source.replayState.response.updates
-      .some(update => update.sessionUpdate === 'tool_call' && update.toolCallId === 'external-call')))
+    assert.ok(outcomes.every(event => event.data.message.source.replayState.response.activitiesRecorded))
+    const externalActivities = events.filter(event => event.type === 'plugin:dsh-acp/tool-activity'
+      && event.data.activity.id === 'external-call')
+    assert.equal(externalActivities.length, outcomes.length)
+    assert.ok(externalActivities.every(event => event.data.activity.status === 'completed'))
 
     assert.equal((await first.llm.resolveModelInfo(late.provider, late.model)).context, undefined)
-    const lateHandle = await first.agents.create({ sessionId: lateSessionId, meta: { cwd: directory }, agentOptions: late })
+    const lateHandle = await createDshAgent(first, { sessionId: lateSessionId, meta: { cwd: directory }, agentOptions: late })
     const lateAgent = lateHandle.agent
     const lateSession = lateAgent.session
     const finalCost = { amount: 0.045, currency: 'USD' }
@@ -342,7 +346,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     const deadline = new AbortController()
     const stopObserving = first.sessionProjections.onChanged((session, key, value) => {
       if (session !== lateSession) return
-      if (key === 'contextPressure' && value.pressureTokens !== undefined) liveContextUpdates.push(value.pressureTokens)
+      if (key === 'acpContextUsage' && value.pressureTokens !== undefined) liveContextUpdates.push(value.pressureTokens)
       if (key === 'acpReportedCost' && value.cost) liveCostUpdates.push(value.cost)
       if (liveContextUpdates.at(-1) === 40_000 && liveCostUpdates.at(-1)?.amount === finalCost.amount) liveUsage.resolve()
     })
@@ -380,7 +384,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     await first.sessions.flush(lateSession)
     await lateHandle.dispose()
 
-    const unknownHandle = await first.agents.create({ meta: { cwd: directory }, agentOptions: unknown })
+    const unknownHandle = await createDshAgent(first, { meta: { cwd: directory }, agentOptions: unknown })
     await run(unknownHandle.agent, 'backend only reports billed tokens')
     assertContext(first, unknownHandle.agent.session, undefined, undefined)
     assert.deepEqual(first.sessionProjections.snapshot(unknownHandle.agent.session, ['tokenUsage']).values, {
@@ -400,12 +404,13 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assertContext(restarted, restoredLateSession, 160_000, 40_000)
     assert.deepEqual(reportedCost(restarted, restoredLateSession), { cost: finalCost })
     restoredLate.agent.model.select(native)
-    assert.deepEqual(restarted.sessionProjections.snapshot(restoredLateSession, ['contextPressure']).values.contextPressure, {})
+    assertContext(restarted, restoredLateSession, undefined, undefined)
     assert.equal(reportedCost(restarted, restoredLateSession).cost, undefined)
     await run(restoredLate.agent, 'switch to a native provider')
     const { contextPressure } = restarted.sessionProjections.snapshot(restoredLateSession, ['contextPressure']).values
     assert.equal(contextPressure.contextWindow, nativeWindow)
     assert.equal(contextPressure.pressureTokens, nativeUsage.inputTokens + nativeUsage.cacheReadTokens)
+    assertContext(restarted, restoredLateSession, undefined, undefined)
     assert.deepEqual(reportedCost(restarted, restoredLateSession), {})
     await restoredLate.dispose()
     const restored = await restarted.agents.resume({ resumeSessionId: sessionId })
@@ -451,8 +456,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     await restored.agent.whenIdle()
     const cancellation = restored.agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
     assert.deepEqual(cancellation.data.reason, { kind: 'aborted', reason: { kind: 'user' } })
-    const cancelledContext = restarted.sessionProjections.snapshot(restored.agent.session, ['contextPressure']).values.contextPressure
-    assert.equal(cancelledContext.pressureTokens, 157_000)
+    assertContext(restarted, restored.agent.session, 500_000, 157_000)
     const beforeContinuation = await readRequests()
     const originalThread = prompts[4].sessionId
     assert.ok(beforeContinuation.some(event => event.method === 'session/cancel' && event.sessionId === originalThread))
@@ -466,7 +470,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
 
     const parentEvents = restored.agent.session.snapshotEvents()
     const inheritedEventCount = parentEvents.findLast(event => event.type === 'turn/end').seq + 1
-    const child = await restarted.agents.create({
+    const child = await createDshAgent(restarted, {
       sessionId: 'session-acp-fork-fixture',
       meta: { cwd: directory, parentSession: sessionId, isSeeded: true, origin: 'subagent', delegationDepth: 1 },
       seed: parentEvents.slice(0, inheritedEventCount),
@@ -502,7 +506,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     await child.dispose()
     await restored.dispose()
 
-    const loadHandle = await restarted.agents.create({
+    const loadHandle = await createDshAgent(restarted, {
       sessionId: 'session-acp-load-only-fixture', meta: { cwd: directory }, agentOptions: loadOnly,
     })
     const repeatedInput = 'Verify the open review item.'
@@ -544,13 +548,12 @@ test('stock DSH commits native tool events and preserves one session through ACP
 
 test('stock DSH records ACP tool activity and bridges native calls with legacy configuration', hostTestOptions, async t => {
   const stock = useDshHost(hostLocation)
-  const ACP = await import('../../lib/index.js')
+  const ACP = await loadAcp(hostLocation)
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
   const { defineTool } = await stock('dsh-tools')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-tool-activity-'))
   const ctx = new Context()
-  ctx.provide('profileContext', { installAnchor: hostLocation })
   t.after(async () => {
     await ctx.fiber.dispose()
     await rm(directory, { force: true, recursive: true })
@@ -559,11 +562,11 @@ test('stock DSH records ACP tool activity and bridges native calls with legacy c
     const plugin = await stock(name)
     await ctx.plugin(plugin.default ?? plugin, config).await()
   }
+  await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
   for (const name of [
-    'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm',
-    'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop',
+    'dsh-system-prompt', 'dsh-llm',
+    'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop', 'dsh-session-stats',
   ]) await install(name)
-  await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
 
   const cases = [
     { id: 'codex', backend: 'codex', bridge: true },
@@ -609,7 +612,7 @@ test('stock DSH records ACP tool activity and bridges native calls with legacy c
       if (bridge) {
         for (const tool of nativeTools) subtest.after(ctx.tools.register(tool))
       }
-      const handle = await ctx.agents.create({
+      const handle = await createDshAgent(ctx, {
         meta: { cwd: directory }, agentOptions: { provider: 'acp-' + id, model: backend + '-model' },
       })
       subtest.after(() => handle.dispose())
@@ -639,6 +642,11 @@ test('stock DSH records ACP tool activity and bridges native calls with legacy c
 
       const events = readEvents()
       assert.equal(events.findLast(event => event.type === 'turn/end')?.data.reason.kind, 'completed')
+      const completedSteps = events.filter(event => event.type === 'step/end').map(event => event.data.step)
+      assert.deepEqual(completedSteps, bridge ? [1, 2] : [1])
+      const { sessionStats } = ctx.sessionProjections.snapshot(session, ['sessionStats']).values
+      assert.equal(sessionStats.turns, 1)
+      assert.equal(sessionStats.steps, completedSteps.length)
       assert.deepEqual(executions.slice(beforeExecution), bridge ? [backend] : [])
       const calls = events.filter(event => event.type === 'tool/call')
       const results = events.filter(event => event.type === 'tool/result')
@@ -702,7 +710,7 @@ test('stock DSH records ACP tool activity and bridges native calls with legacy c
 
 test('stock DSH restores ACP reasoning by backend and model across sessions and restart', hostTestOptions, async t => {
   const stock = useDshHost(hostLocation)
-  const ACP = await import('../../lib/index.js')
+  const ACP = await loadAcp(hostLocation)
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-reasoning-'))
@@ -714,7 +722,7 @@ test('stock DSH restores ACP reasoning by backend and model across sessions and 
   const otherBackend = { ...modelA, provider: 'acp-other' }
   let ctx
   let nextSession = 0
-  const create = agentOptions => ctx.agents.create({
+  const create = agentOptions => createDshAgent(ctx, {
     sessionId: `session-reasoning-${++nextSession}`, meta: { cwd: directory }, agentOptions,
   })
   t.after(async () => {
@@ -727,10 +735,8 @@ test('stock DSH restores ACP reasoning by backend and model across sessions and 
 
   const boot = async () => {
     ctx = new Context()
+    await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
     for (const [name, config] of [
-      ['dsh-session'],
-      ['dsh-session-projection'],
-      ['dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' }],
       ['dsh-system-prompt'],
       ['dsh-llm'],
       ['dsh-tools'],
@@ -859,12 +865,11 @@ test('stock DSH restores ACP reasoning by backend and model across sessions and 
 
 async function createCompactFixture(t, { persist = false, usageOnlyOnFill = false } = {}) {
   const stock = useDshHost(hostLocation)
-  const ACP = await import('../../lib/index.js')
+  const ACP = await loadAcp(hostLocation)
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-compact-'))
   const ctx = new Context()
-  ctx.provide('profileContext', { installAnchor: hostLocation })
   t.after(async () => {
     await ctx.fiber.dispose()
     await rm(directory, { force: true, recursive: true })
@@ -873,14 +878,12 @@ async function createCompactFixture(t, { persist = false, usageOnlyOnFill = fals
     const plugin = await stock(name)
     await ctx.plugin(plugin.default ?? plugin, config).await()
   }
+  await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
   for (const name of [
-    'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm',
+    'dsh-system-prompt', 'dsh-llm',
     'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop',
   ]) await install(name)
-  const meter = await import('../../lib/token-meter.js')
-  await ctx.plugin(meter, { hostPackage: hostLocation }).await()
   if (persist) {
-    await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
     await install('dsh-storage')
     await install('dsh-storage-json', { root: join(directory, 'storages') })
     await install('dsh-storage-domain', { backend: 'json' })
@@ -893,7 +896,7 @@ async function createCompactFixture(t, { persist = false, usageOnlyOnFill = fals
     },
     { id: 'agy', command: process.execPath, args: [fixture, 'agy', directory], cwd: directory },
   ] }).await()
-  const handle = await ctx.agents.create({
+  const handle = await createDshAgent(ctx, {
     meta: { cwd: directory }, agentOptions: { provider: 'acp-compact', model: 'compact-model' },
   })
   const { agent } = handle
@@ -905,7 +908,7 @@ async function createCompactFixture(t, { persist = false, usageOnlyOnFill = fals
   }
   const readRequests = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
   const readPressure = (target = agent) =>
-    ctx.sessionProjections.snapshot(target.session, ['contextPressure']).values.contextPressure
+    ctx.sessionProjections.snapshot(target.session, ['acpContextUsage']).values.acpContextUsage
   return { ctx, handle, agent, message, run, readRequests, readPressure, stock }
 }
 
@@ -1090,13 +1093,12 @@ test('stock DSH clears ACP occupancy when cold recovery creates a new session on
 
 test('stock DSH reuses a load-only ACP tool bridge and cold-loads after the ACP process exits', hostTestOptions, async t => {
   const stock = useDshHost(hostLocation)
-  const ACP = await import('../../lib/index.js')
+  const ACP = await loadAcp(hostLocation)
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
   const { defineTool } = await stock('dsh-tools')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-load-only-'))
   const ctx = new Context()
-  ctx.provide('profileContext', { installAnchor: hostLocation })
   t.after(async () => {
     await ctx.fiber.dispose()
     await rm(directory, { force: true, recursive: true })
@@ -1105,15 +1107,13 @@ test('stock DSH reuses a load-only ACP tool bridge and cold-loads after the ACP 
     const plugin = await stock(name)
     await ctx.plugin(plugin.default ?? plugin, config).await()
   }
+  await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
   for (const name of [
-    'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm', 'dsh-tools',
+    'dsh-system-prompt', 'dsh-llm', 'dsh-tools',
     'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop', 'dsh-storage',
   ]) await install(name)
-  await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
   await install('dsh-storage-json', { root: join(directory, 'storages') })
   await install('dsh-storage-domain', { backend: 'json' })
-  const meter = await import('../../lib/token-meter.js')
-  await ctx.plugin(meter, { hostPackage: hostLocation }).await()
   await ctx.plugin(ACP, { agents: [
     { id: 'load-only', command: process.execPath, args: [fixture, 'load-only', directory], cwd: directory },
   ] }).await()
@@ -1129,7 +1129,7 @@ test('stock DSH reuses a load-only ACP tool bridge and cold-loads after the ACP 
       return value
     },
   }))
-  const handle = await ctx.agents.create({
+  const handle = await createDshAgent(ctx, {
     meta: { cwd: directory }, agentOptions: { provider: 'acp-load-only', model: 'default' },
   })
   const { agent } = handle
@@ -1201,17 +1201,17 @@ test('stock DSH reuses a load-only ACP tool bridge and cold-loads after the ACP 
   assert.notEqual(reopened[0].pid, recovered[0].pid)
   assert.equal(reopened[1].pid, reopened[0].pid)
   const readUsage = () => ctx.sessionProjections.snapshot(
-    restored.agent.session, ['contextPressure', 'acpReportedCost'],
+    restored.agent.session, ['acpContextUsage', 'acpReportedCost'],
   ).values
   await run(restored.agent, message('Report usage after the DSH turn.'))
   assert.equal(restored.agent.status, 'idle')
-  assert.equal(readUsage().contextPressure.pressureTokens, 10)
+  assert.equal(readUsage().acpContextUsage.pressureTokens, 10)
   assert.deepEqual(readUsage().acpReportedCost.cost, { amount: 0.01, currency: 'credits' })
   await writeFile(join(directory, 'report-late-usage'), '')
   await t.waitFor(() => {
-    const { contextPressure, acpReportedCost } = readUsage()
-    assert.equal(contextPressure.contextWindow, 110_000)
-    assert.equal(contextPressure.pressureTokens, 992)
+    const { acpContextUsage, acpReportedCost } = readUsage()
+    assert.equal(acpContextUsage.contextWindow, 110_000)
+    assert.equal(acpContextUsage.pressureTokens, 992)
     assert.deepEqual(acpReportedCost.cost, { amount: 0.09, currency: 'credits' })
   }, { timeout: 5_000 })
   await restored.dispose()

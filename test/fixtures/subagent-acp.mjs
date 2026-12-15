@@ -80,7 +80,7 @@ async function startSubagent() {
       name: 'investigator', description: 'Check the fixture', prompt: 'Complete the delegated task',
     }
     const result = await client.callTool({ name: toolName, arguments: ptc ? {
-      code: `return await tools.${delegateTool}(${JSON.stringify(task)})`, description: 'Start the fixture child session',
+      code: `await tools.${delegateTool}(${JSON.stringify(task)})`, description: 'Start the fixture child session',
     } : task })
     if (result.isError) throw new Error(JSON.stringify(result.content))
   } finally {

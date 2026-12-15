@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { useDshHost } from '../fixtures/dsh-host.mjs'
+import { loadAcp, useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 
@@ -12,7 +12,7 @@ test('ACP remembers options for each model while retaining explicit session over
   skip: !hostLocation && 'Set DSH_ACP_TEST_HOST to the absolute path to the installed DSH package.json',
 }, async () => {
   const stock = useDshHost(hostLocation)
-  const { openOptionStore } = await import('../../lib/options/option-store.js')
+  const { openOptionStore } = await loadAcp(hostLocation, 'options/option-store.js')
   const { Context } = await stock('cordis')
   const { defineDomain, domainTable } = await stock('dsh-storage-domain')
   const { z } = await import('zod')

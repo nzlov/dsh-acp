@@ -70,8 +70,15 @@ async function registerClient(client, remote = {}) {
   let dictionaries
   const slots = new Map()
   const services = new Set()
+  const definitions = []
   const ctx = {
     remote: { async $mount() { return () => {} }, ...remote },
+    uiConversation: { events: {
+      register(definition) {
+        definitions.push(definition)
+        return () => {}
+      },
+    } },
     locale: {
       register(_name, dicts) {
         dictionaries = dicts
@@ -95,20 +102,22 @@ async function registerClient(client, remote = {}) {
     },
   }
   await client.apply(ctx)
-  return { slots, dictionaries, services }
+  return { slots, dictionaries, services, definitions }
 }
 
-test('ACP client limits its UI to composer and settings', async () => {
-  const { services } = await registerClient(await loadClientModule())
-  for (const service of ['uiConversation', 'sidebarRight', 'sidebarRightTabs', 'remote.acpChildSession']) {
+test('ACP feeds tool events into native views without contributing a composer dock entry', async () => {
+  const { services, slots, definitions } = await registerClient(await loadClientModule())
+  for (const service of ['sidebarRight', 'sidebarRightTabs', 'remote.acpChildSession']) {
     assert.equal(services.has(service), false, service)
   }
+  const dockEntries = [...slots.values()].filter(({ entry }) => entry.name === 'conversation.composer.dock')
+  assert.equal(dockEntries.length, 0)
+  assert.deepEqual([...new Set(definitions.flatMap(({ target }) => target ? [target] : []))], ['chat', 'trajectory'])
 })
 
 test('client formats AGY cropped mode and Codex collaboration_mode in Chinese and English', async () => {
   const client = await loadClientModule()
   const { dictionaries, slots } = await registerClient(client)
-  const renderCost = slots.get('dsh-acp-reported-cost').component
   const zh = key => dictionaries.zh[key]
   const en = key => dictionaries.en[key]
 
@@ -218,14 +227,6 @@ test('client formats AGY cropped mode and Codex collaboration_mode in Chinese an
   assert.equal(client.formatQuotaReset('2026-12-02T05:24:15Z', now, en), 'Resets in 3h 16m')
   assert.equal(client.formatQuotaReset('2026-12-08T06:09:34Z', now, zh), '6天4小时后重置')
   assert.equal(client.formatQuotaReset('2026-12-02T02:00:00Z', now, zh), '即将重置')
-
-  assert.equal(renderCost({ useProjection: () => undefined, t: zh }), null)
-  const liveRequests = { calls: 2, tokens: 350, estimatedCost: { amount: 0.012, currency: 'USD' } }
-  assert.equal(renderCost({ useProjection: () => ({ liveRequests }), t: zh }), null)
-  const cost = { amount: 1, currency: 'credits' }
-  const expected = 'Agent-reported session cost 1 credits'
-  assert.equal(renderCost({ useProjection: () => ({ cost }), t: en }).props.children, expected)
-  assert.equal(renderCost({ useProjection: () => ({ cost, liveRequests }), t: en }).props.children, expected)
 })
 
 function createSlotRenderer() {
@@ -404,7 +405,7 @@ async function quotaClient(t) {
     effect(fn) { fn() },
     inject(deps, callback) {
       if (deps.includes('modelDirectories')) directoriesScope = cordis.inject(deps, callback)
-      else if (!deps.includes('sidebarRight')) callback(ctx)
+      else if (!deps.includes('uiConversation')) callback(ctx)
     },
   }
   await client.apply(ctx)

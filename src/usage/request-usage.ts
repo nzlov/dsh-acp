@@ -1,8 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
-import { pluginRecordOf, type Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { BackendPromptResponse } from '../acp/backend.js'
-import { resolvePluginRecordWriter } from '../dsh/plugin-records.js'
+import { resolvePluginRecords } from '../dsh/plugin-records.js'
 import type { Route } from '../options/options.js'
 import { combinePromptUsage, completedRequestUsage, subtractPromptUsage, turnUsage } from './tokens.js'
 
@@ -29,7 +29,7 @@ type ObservedUsage = NonNullable<ReturnType<typeof completedRequestUsage>>
 type UsageEntry = ObservedUsage['requests'][number]
 
 export async function openRequestUsageLog(ctx: Context, session: Session, route: Route, turn: number, step: number) {
-  const append = await resolvePluginRecordWriter(ctx, session)
+  const { appendPluginRecord, pluginRecordOf } = await resolvePluginRecords(ctx)
   const recorded = new Map<string, TokenUsage>()
   for (const event of session.snapshotEvents()) {
     const entry = pluginRecordOf(event)
@@ -50,7 +50,7 @@ export async function openRequestUsageLog(ctx: Context, session: Session, route:
     if (!requestId || recorded.has(requestId)) return
     try {
       const { provider, model } = route
-      append(session, requestUsageRecord, {
+      appendPluginRecord(session, requestUsageRecord, {
         provider, model, requestId, turn, step, purpose, granularity, usage,
         ...(responseModel && { responseModel }),
         ...(tools?.length && { tools }),
@@ -78,6 +78,17 @@ function sameUsage(left: TokenUsage, right: TokenUsage): boolean {
 }
 
 type RequestUsageLog = Awaited<ReturnType<typeof openRequestUsageLog>>
+
+// Only a consumed tool result establishes an external step. A completed batch
+// must also account for the receiving request, including at a native handoff.
+export function requestStep(pending: ObservedUsage | undefined, live: boolean) {
+  const [entry, next] = pending?.requests ?? []
+  const link = entry?.request.continuation
+  if (!link || entry.request.granularity !== 'request' || !link.nextRequestId
+    || link.nextRequestId === entry.request.requestId || !link.toolCallIds.length
+    || (next ? next.request.requestId !== link.nextRequestId : !live)) return
+  return { entry, link }
+}
 
 export class PromptRequestUsage {
   private readonly committed = new Map<string, TokenUsage>()

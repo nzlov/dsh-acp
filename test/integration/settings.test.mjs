@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { useDshHost } from '../fixtures/dsh-host.mjs'
+import { createDshAgent, installDshSessions, loadAcp, useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const fixture = new URL('../fixtures/mock-acp.mjs', import.meta.url)
@@ -17,7 +17,7 @@ const options = {
 async function boot(t, { emptyPath = false, beforeStart } = {}) {
   const stock = useDshHost(hostLocation)
   const { Context } = await stock('cordis')
-  const ACP = await import('../../lib/index.js')
+  const ACP = await loadAcp(hostLocation)
   const ctx = new Context()
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-settings-'))
   const previousPath = process.env.PATH
@@ -32,13 +32,12 @@ async function boot(t, { emptyPath = false, beforeStart } = {}) {
     }
   })
   await beforeStart?.(directory)
+  await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
   for (const [name, config] of [
     ['dsh-storage'],
     ['dsh-storage-json', { root: join(directory, 'storage') }],
     ['dsh-storage-domain', { backend: 'json' }],
     ['dsh-typert-registry'],
-    ['dsh-session'],
-    ['dsh-session-projection'],
     ['dsh-system-prompt', { personaPrefix: 'Fixture DSH system prompt' }],
     ['dsh-llm'],
     ['dsh-tools'],
@@ -55,16 +54,26 @@ async function boot(t, { emptyPath = false, beforeStart } = {}) {
     await ctx.plugin(plugin.default ?? plugin, config ?? {}).await()
   }
   ctx.provide('sessionController', {})
-  ctx.webServer.register({
-    kind: 'exact', path: '/',
-    handler(req, res) {
-      if (ctx.connection.authorizeIndex(req, res)) res.end('ACP settings fixture')
-    },
-  })
+  const origin = ctx.webServer.getOrigin()
+  let entryUrl
+  if (ctx.connection.authenticatedUrl) {
+    ctx.webServer.register({
+      kind: 'exact', path: '/',
+      handler(req, res) {
+        if (ctx.connection.authorizeIndex(req, res)) res.end('ACP settings fixture')
+      },
+    })
+    entryUrl = ctx.connection.authenticatedUrl(origin)
+  } else {
+    await ctx.plugin(await stock('dsh-host-authentication-token'), {}).await()
+    const entries = []
+    ctx.emit(ctx.webServer, 'webserver/entry-url', origin, entries)
+    entryUrl = entries.find(entry => entry.open)?.url
+    assert.ok(entryUrl)
+  }
   const installAcp = () => ctx.plugin(ACP, { agents: [] }).await()
   const acp = await installAcp()
-  const origin = ctx.webServer.getOrigin()
-  const auth = await fetch(ctx.connection.authenticatedUrl(origin), { redirect: 'manual' })
+  const auth = await fetch(entryUrl, { redirect: 'manual' })
   assert.equal(auth.status, 303)
   const cookie = auth.headers.get('set-cookie').split(';', 1)[0]
 
@@ -121,7 +130,7 @@ test('zero ACP routes keep the settings, options, and quota HTTP endpoints avail
   assert.ok(view.items.length > 0)
   assert.ok(view.items.every(item => item.source === 'builtin' && !item.enabled))
 
-  const { agent } = await ctx.agents.create({ meta: { cwd: directory } })
+  const { agent } = await createDshAgent(ctx, { meta: { cwd: directory } })
   for (const provider of ['acp-removed', 'acp-claude']) {
     agent.model.select({ provider, model: 'old-model' })
     assert.equal(agent.model.current().provider, provider)
@@ -154,7 +163,7 @@ test('ACP settings rescan and mutations replace live routes across zero provider
   assert.equal(discovered.resolvedPath, binary)
   assert.deepEqual(providers(), ['acp-claude'])
 
-  const { agent } = await ctx.agents.create({ meta: { cwd: directory } })
+  const { agent } = await createDshAgent(ctx, { meta: { cwd: directory } })
   const agentId = agent.id
   agent.model.select({ provider: 'acp-claude', model: 'discovered-model' })
   assert.ok(await remote('acpOptions/list', { agentId }))
@@ -238,7 +247,7 @@ test('ACP prompt injection switches live and persists across plugin reload', opt
   const wire = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
 
   async function run(text, id = 'prompt-a', agent) {
-    agent ??= (await ctx.agents.create({ meta: { cwd: directory } })).agent
+    agent ??= (await createDshAgent(ctx, { meta: { cwd: directory } })).agent
     agent.model.select({ provider: 'acp-' + id, model: id + '-model' })
     agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
     await agent.whenIdle()
@@ -254,7 +263,7 @@ test('ACP prompt injection switches live and persists across plugin reload', opt
   assert.match((await run('Default prompt injection')).promptText[0], /Fixture DSH system prompt/)
   assert.equal((await remote('acpSettings/setPromptInjection', { enabled: false })).injectDshPrompt, false)
 
-  const { agent } = await ctx.agents.create({ meta: { cwd: directory } })
+  const { agent } = await createDshAgent(ctx, { meta: { cwd: directory } })
   const first = await run('First input without injection', 'prompt-a', agent)
   const next = await run('Continue the same session', 'prompt-a', agent)
   const switched = await run('Continue on another backend', 'prompt-b', agent)

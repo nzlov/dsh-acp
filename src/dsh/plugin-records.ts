@@ -1,21 +1,23 @@
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
-import { appendPluginRecord, Session } from '@deepseek-ai/dsh-session'
+import * as sessionTypes from '@deepseek-ai/dsh-session'
+import type * as sessionStore from '@deepseek-ai/dsh-session-store'
 
-export async function resolvePluginRecordWriter(ctx: Context, session: Session): Promise<typeof appendPluginRecord> {
-  if (session instanceof Session) return appendPluginRecord
-  // A linked plugin can resolve a different module instance from the host's Session class.
-  const profile = ctx.get('profileContext') as { installAnchor?: string } | undefined
-  if (profile?.installAnchor) {
-    try {
-      const resolveHost = createRequire(profile.installAnchor)
-      const url = pathToFileURL(resolveHost.resolve('@deepseek-ai/dsh-session'))
-      const host = await import(url.href) as typeof import('@deepseek-ai/dsh-session')
-      return host.appendPluginRecord
-    } catch {
-      // The caller reports failures if the local record writer cannot open this session.
-    }
+type PluginRecords = Pick<typeof sessionStore, 'appendPluginRecord' | 'pluginRecordOf'>
+
+export async function resolvePluginRecords(ctx: Context): Promise<PluginRecords> {
+  const { installAnchor } = (ctx.get('profileContext') as { installAnchor?: string } | undefined) ?? {}
+  // A linked plugin may have a second copy of the store. The writer belongs to the host's Session class.
+  const resolveHost = createRequire(installAnchor ?? import.meta.url)
+  const session = (installAnchor
+    ? await import(pathToFileURL(resolveHost.resolve('@deepseek-ai/dsh-session')).href)
+    : sessionTypes) as Partial<PluginRecords>
+  if (session.appendPluginRecord && session.pluginRecordOf) {
+    return { appendPluginRecord: session.appendPluginRecord, pluginRecordOf: session.pluginRecordOf }
   }
-  return appendPluginRecord
+  // DSH 0.3.x moved both functions to its native Session Store package.
+  return installAnchor
+    ? import(pathToFileURL(resolveHost.resolve('@deepseek-ai/dsh-session-store')).href)
+    : import('@deepseek-ai/dsh-session-store')
 }

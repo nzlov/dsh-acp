@@ -4,7 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-attachment'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-user-approval'
-import type { AvailableCommand, ContentBlock, RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk'
+import type { AvailableCommand, ContentBlock, RequestPermissionRequest, RequestPermissionResponse, SessionUpdate } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import {
   LlmAdapter, LlmError, ReasoningEffortId, ToolCallId, fileHandleText, textOnlyImageText,
@@ -26,10 +26,11 @@ import { combinePromptUsage, contextUsage, turnUsage, type ReportedCost } from '
 import { ToolBridge } from '../tools/mcp-bridge.js'
 import { openToolActivityLog } from '../tools/tool-activity-log.js'
 import { ActiveTurn, SessionRouter } from './turn.js'
+import { injectToolReceipt } from './tool-receipt.js'
 import type { OptionStore } from '../options/option-store.js'
 import { appendUsage } from '../usage/live-usage.js'
 import { observeLiveRequestUsage } from '../usage/live-request-usage.js'
-import { openRequestUsageLog, reconciledRequests } from '../usage/request-usage.js'
+import { openRequestUsageLog, reconciledRequests, requestStep } from '../usage/request-usage.js'
 import { matchesRoute, type Route as ModelRoute } from '../options/options.js'
 import type { HostPermissions } from '../acp/permissions.js'
 import { restartInputs, unknownRestartInputs, type RestartRecord, type RestartRecovery } from './restart-recovery.js'
@@ -685,12 +686,31 @@ export class AcpAdapter extends LlmAdapter {
     return { content, ...(message.isError && { isError: true }) }
   }
 
+  private async *streamOutput(blocks: TextBlocks, update: SessionUpdate): AsyncIterable<StreamChunk> {
+    if (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') {
+      if (update.content.type === 'text') {
+        yield* blocks.delta(update.sessionUpdate === 'agent_thought_chunk' ? 'reasoning' : 'text', update.content.text)
+      } else if (update.content.type === 'image') {
+        const attachments = this.ctx.get('attachments')
+        if (!attachments) throw new LlmError('此 DSH profile 未挂载附件服务', 'UNSUPPORTED_CONTENT')
+        const attachment = await attachments.saveImage({
+          data: Buffer.from(update.content.data, 'base64'),
+          mediaType: update.content.mimeType as Parameters<typeof attachments.saveImage>[0]['mediaType'],
+        })
+        yield* blocks.block({ type: 'image', attachment })
+      } else {
+        throw new LlmError(`ACP 输出内容类型 ${update.content.type} 暂无法投影到 DSH`, 'UNSUPPORTED_CONTENT')
+      }
+    }
+  }
+
   override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
     const signal = request.signal ?? new AbortController().signal
     const host = this.hostStep(request)
     const id = host?.agent.id
     let run: ActiveTurn | undefined
     let paused = false
+    let resumedReceipt: ActiveTurn['receipt']
     let settledUsage: TokenUsage | undefined
     let settledModel: string | undefined
     let stepResponseModel: string | undefined
@@ -719,6 +739,12 @@ export class AcpAdapter extends LlmAdapter {
       const route = (run && this.turnRoutes.get(run)) ?? this.route(request.provider)
       if (host?.step !== undefined) {
         logUsage = await openRequestUsageLog(this.ctx, host.agent.session, request, host.turn, host.step)
+        // DSH resolves a new request context on every step. The ACP session can
+        // retain a more specific window, especially for its workspace default.
+        if (run && this.matchesActiveRoute(host, run)) {
+          const size = run.session?.contextUsage()?.size ?? run.session?.contextWindow()
+          if (size !== undefined) this.publishContextWindow(route, run, size, host.agent.session)
+        }
       }
       const accounted = new Set<string>()
       const flushRequestUsage = () => {
@@ -860,6 +886,15 @@ export class AcpAdapter extends LlmAdapter {
         const compactedUsage = takeUsage()
         if (compactedUsage) yield compactedUsage
         await this.sendPrompt(host, active, request, prepared)
+      } else if (run.receipt) {
+        resumedReceipt = run.receipt
+        const { id } = resumedReceipt
+        if (!request.messages.some(message => message.id === id && message.source?.kind === 'acp-tool-results')) {
+          throw new Error('DSH 未接收本次 ACP 工具结果回执')
+        }
+        run.receipt = undefined
+        run.bridge?.update(request.tools ?? [])
+        run.flushRequestUsage = flushRequestUsage
       } else {
         const pending = run.waiting
         if (!pending) throw new Error('ACP 回合尚未交付原生工具续步')
@@ -872,30 +907,61 @@ export class AcpAdapter extends LlmAdapter {
       }
 
       for (;;) {
-        const event = await run.next()
+        const resumed = resumedReceipt !== undefined
+        const event = resumedReceipt?.event ?? await run.next()
+        resumedReceipt = undefined
         run.signal.throwIfAborted()
         if (event.type === 'error') throw event.error
-        if (event.type === 'request-usage') {
-          const pending = pendingUsage()
-          const usage = takeUsage(pending?.total, pending?.responseModel)
-          if (usage) yield usage
+        if (event.type === 'update') {
+          const update = event.update
+          if (persistentUpdates(update)) run.updates.push(update)
+          yield* this.streamOutput(blocks, update)
           continue
         }
-        if (event.type === 'tool') {
-          const active = run
-          const { call } = event
-          const bridgeActivity = () => active.bridgeActivity(call, route.backend.toolCompatibility)
-          const ledger = active.promptRequests
-          const atBridge = () => ledger.atBridge(active.promptUsage?.requests ?? [], bridgeActivity(), logUsage)
+
+        const active = run
+        const ledger = active.promptRequests
+        const atBridge = (call: Extract<typeof event, { type: 'tool' }>['call']) => {
+          const activityId = active.bridgeActivity(call, route.backend.toolCompatibility)
+          return { ...ledger.atBridge(active.promptUsage?.requests ?? [], activityId, logUsage), activityId }
+        }
+        if (event.type === 'tool' && !resumed) {
           await active.session?.sampleRequestUsage?.(() => {
-            const { handled, request, pending } = atBridge()
+            const { handled, request, pending } = atBridge(event.call)
             // The MCP handoff and its ACP tool activity arrive on separate streams.
             return handled || (pending !== undefined && request !== undefined)
           })
           active.signal.throwIfAborted()
-          const { handled, pending } = atBridge()
-          active.useBridgeActivity(bridgeActivity())
-          if (!pending && !handled) ledger.missedBridge = true
+        }
+        const bridge = event.type === 'tool' ? atBridge(event.call) : undefined
+        const settlement = event.type === 'done' ? ledger.settle(event.response, active.promptUsage, logUsage) : undefined
+        const pending = bridge ? bridge.pending : settlement ? settlement.requests : pendingUsage()
+        const step = !ledger.missedBridge && (event.type !== 'done' || event.response.stopReason === 'end_turn')
+          ? requestStep(pending, event.type === 'request-usage') : undefined
+        if (step && host?.step !== undefined && this.matchesActiveRoute(host, active)) {
+          yield* blocks.end()
+          const usage = takeUsage(step.entry.usage, step.entry.request.responseModel)
+          if (usage) yield usage
+          active.signal.throwIfAborted()
+          injectToolReceipt(host.agent, active, step, event)
+          ledger.commit([step.entry], logUsage)
+          paused = true
+          yield {
+            type: 'finish', reason: { kind: 'stop' },
+            ...(stepResponseModel && { replayState: { response: { responseModel: stepResponseModel } } }),
+          }
+          return
+        }
+        if (event.type === 'request-usage') {
+          const usage = takeUsage(pending?.total, pending?.responseModel)
+          if (usage) yield usage
+          continue
+        }
+        if (event.type === 'tool' && bridge) {
+          const { call } = event
+          const { activityId } = bridge
+          active.useBridgeActivity(activityId)
+          if (!pending && !bridge.handled) ledger.missedBridge = true
           if (pending) ledger.commit(pending.requests, logUsage)
           const usage = takeUsage(pending?.total, pending?.responseModel)
           if (usage) yield usage
@@ -912,30 +978,10 @@ export class AcpAdapter extends LlmAdapter {
           }
           return
         }
-        if (event.type === 'update') {
-          const update = event.update
-          if (persistentUpdates(update)) run.updates.push(update)
-          if (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') {
-            if (update.content.type === 'text') {
-              yield* blocks.delta(update.sessionUpdate === 'agent_thought_chunk' ? 'reasoning' : 'text', update.content.text)
-            } else if (update.content.type === 'image') {
-              const attachments = this.ctx.get('attachments')
-              if (!attachments) throw new LlmError('此 DSH profile 未挂载附件服务', 'UNSUPPORTED_CONTENT')
-              const attachment = await attachments.saveImage({
-                data: Buffer.from(update.content.data, 'base64'),
-                mediaType: update.content.mimeType as Parameters<typeof attachments.saveImage>[0]['mediaType'],
-              })
-              yield* blocks.block({ type: 'image', attachment })
-            } else {
-              throw new LlmError(`ACP 输出内容类型 ${update.content.type} 暂无法投影到 DSH`, 'UNSUPPORTED_CONTENT')
-            }
-          }
-          continue
-        }
 
+        if (event.type !== 'done' || !settlement) throw new Error('ACP 请求缺少结算数据')
+        for (const update of event.output) yield* this.streamOutput(blocks, update)
         run.toolActivity?.finishPrompt()
-        const ledger = run.promptRequests
-        const settlement = ledger.settle(event.response, run.promptUsage, logUsage)
         if (settlement.requests) {
           ledger.commit(settlement.requests.requests, logUsage)
           settleStepUsage(settlement.requests.total, event.response.responseModel ?? settlement.requests.responseModel)
@@ -995,7 +1041,7 @@ export class AcpAdapter extends LlmAdapter {
           ...(run.binding && run.session && run.submitted && {
             binding: {
               ...run.binding, remoteSessionId: run.session.id, prefixKind: 'messages',
-              prefix: this.requestPrefix(host, run.submitted, run.submitted.messages.length),
+              prefix: this.requestPrefix(host, request, request.messages.length),
               ...(run.pendingContext && { pendingContext: run.pendingContext }),
               ...(run.confirmedCommandIds.size > 0 && { confirmedCommandIds: [...run.confirmedCommandIds] }),
             },

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { useDshHost } from '../fixtures/dsh-host.mjs'
+import { createDshAgent, installDshSessions, loadAcp, useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const fixture = fileURLToPath(new URL('../fixtures/subagent-acp.mjs', import.meta.url))
@@ -51,10 +51,9 @@ async function verifySubagent(t, {
   cancel = false, queueBeforeStopping = false, followupWhileStopping = false, steerWhileStopping = false, lateSettlement = false,
 } = {}) {
   const stock = useDshHost(hostLocation)
-  const ACP = await import('../../lib/index.js')
+  const ACP = await loadAcp(hostLocation)
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
-  const meter = await import('../../lib/token-meter.js')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-subagent-'))
   const route = { provider: 'acp-child-fixture', model: 'default' }
   const childBackend = fork ? 'child-fixture' : 'worker'
@@ -82,16 +81,16 @@ async function verifySubagent(t, {
   let acp
   const boot = async () => {
     ctx = new Context()
-    ctx.provide('profileContext', { installAnchor: hostLocation })
     const install = async (name, config = {}) => {
       const module = await stock(name)
       await ctx.plugin(module.default ?? module, config).await()
     }
-    await install('dsh-session')
-    await install('dsh-session-projection')
-    await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
-    if (restore) await install('dsh-session-query')
-    await ctx.plugin(meter, { hostPackage: hostLocation }).await()
+    await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
+    await install('dsh-token-meter')
+    if (restore) {
+      if (ctx.get('sessionData')) await install('dsh-session-query-sqlite', { path: ':memory:', openAt: 'never' })
+      else await install('dsh-session-query')
+    }
     await install('dsh-system-prompt', { personaPrefix: 'Fixture system prompt' })
     await install('dsh-llm')
     await install('dsh-tools')
@@ -122,7 +121,7 @@ async function verifySubagent(t, {
 
   try {
     await boot()
-    const parent = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: route })
+    const parent = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: route })
     const { agent } = parent
     const seedInput = 'Keep the inherited fixture decision.'
     if (fork) {
@@ -493,12 +492,12 @@ function assertChildActivity(events, ids) {
 }
 
 function assertContext(ctx, session, used, window, cost) {
-  assertUsage(ctx.sessionProjections.snapshot(session, ['contextPressure', 'acpReportedCost']).values, used, window, cost)
+  assertUsage(ctx.sessionProjections.snapshot(session, ['acpContextUsage', 'acpReportedCost']).values, used, window, cost)
 }
 
-function assertUsage({ contextPressure, acpReportedCost }, used, window, cost) {
-  assert.equal(contextPressure.contextWindow, window)
-  assert.equal(contextPressure.pressureTokens, used)
+function assertUsage({ acpContextUsage, acpReportedCost }, used, window, cost) {
+  assert.equal(acpContextUsage.contextWindow, window)
+  assert.equal(acpContextUsage.pressureTokens, used)
   assert.deepEqual(acpReportedCost, { cost: { amount: cost, currency: 'USD' } })
 }
 

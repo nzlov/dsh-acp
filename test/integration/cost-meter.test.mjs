@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises'
 import { peer as agyPeer } from '../fixtures/agy-headless-peer.mjs'
-import { useDshHost } from '../fixtures/dsh-host.mjs'
+import { createDshAgent, installDshSessions, loadAcp, useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const costMeterLocation = process.env.DSH_ACP_TEST_COST_METER
@@ -37,7 +37,7 @@ test('DSH cost details account for each reported ACP turn once', {
     })
     t.after(() => costMeterPeers.deregister())
     const stock = useDshHost(hostLocation)
-    const ACP = await import('../../lib/index.js')
+    const ACP = await loadAcp(hostLocation)
     const { Context } = await stock('cordis')
     const { createUserMessage } = await stock('dsh-llm')
     const { defineTool } = await stock('dsh-tools')
@@ -67,14 +67,11 @@ test('DSH cost details account for each reported ACP turn once', {
 
     const boot = async () => {
       ctx = new Context()
-      ctx.provide('profileContext', { installAnchor: hostLocation })
       const install = async (name, config = {}) => {
         const module = await stock(name)
         await ctx.plugin(module.default ?? module, config).await()
       }
-      await install('dsh-session')
-      await install('dsh-session-projection')
-      await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
+      await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
       await install('dsh-system-prompt', { personaPrefix: 'Fixture system prompt' })
       await install('dsh-llm')
       await install('dsh-tools')
@@ -107,7 +104,7 @@ test('DSH cost details account for each reported ACP turn once', {
       priceOverrides: Object.fromEntries(routes.map(key => [key, '__custom__'])),
       prices: { custom: Object.fromEntries(routes.map(key => [key, price])) },
     })
-    const handle = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: model })
+    const handle = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: model })
     const sessionId = handle.agent.session.id
     const assertDetails = async (service, count) => {
       const details = await service.getSessionBilling({ sessionId, displayCurrency: 'USD' })
@@ -130,7 +127,7 @@ test('DSH cost details account for each reported ACP turn once', {
     await prompt(handle.agent, 'second billed turn')
     await assertDetails(meter, 2)
 
-    const batched = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: alias })
+    const batched = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: alias })
     const { agent: reviewAgent } = batched
     reviewAgent.inject(createUserMessage({
       source: { kind: 'acp-command', ...alias, name: 'review' }, content: [{ type: 'text', text: '/review' }],
@@ -173,7 +170,7 @@ test('DSH cost details account for each reported ACP turn once', {
     await ctx.sessions.flush(reviewSession)
     await batched.dispose()
 
-    const other = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: noUsage })
+    const other = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: noUsage })
     await prompt(other.agent, 'context usage and cumulative cost only')
     assert.equal((await meter.getSessionBilling({ sessionId: other.agent.session.id })).totalCalls, 0)
     const events = other.agent.session.snapshotEvents()
@@ -285,7 +282,7 @@ test('DSH cost details account for each reported ACP turn once', {
       await t.test('Codex read, command and final reply are billed on separate steps', async () => {
         const unregisterRead = registerFixtureTool('read', 'file_path')
         const unregisterBash = registerFixtureTool('bash', 'command')
-        const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: live })
+        const running = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: live })
         const { session } = running.agent
         try {
           await prompt(running.agent, 'Bill read, command and final reply.')
@@ -319,7 +316,7 @@ test('DSH cost details account for each reported ACP turn once', {
         ['Abort Codex after the native tool.', 'step2'],
         ['Abort Codex before a native tool.', 'step1'],
       ]) {
-        const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: live })
+        const running = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: live })
         const { agent } = running
         const { session } = agent
         const usesTool = abortAt !== 'step1'
@@ -381,7 +378,7 @@ test('DSH cost details account for each reported ACP turn once', {
         ['Correct usage to 90 input, 60 cached and 0 output.', [0, 0, 50]],
         ['Correct usage to 20 input, 50 cached and 10 output.', [0, 10]],
       ]) {
-        const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: live })
+        const running = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: live })
         const { agent } = running
         const { session } = agent
         const committed = [100, 0]
@@ -420,7 +417,7 @@ test('DSH cost details account for each reported ACP turn once', {
     }
 
     if (agyAgent) {
-      const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: agy })
+      const running = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: agy })
       const { agent } = running
       const { session } = agent
       await waitForRequests(agent, 32, () => submit(agent, 'Abort AGY after two requests.'))
@@ -445,7 +442,7 @@ test('DSH cost details account for each reported ACP turn once', {
     }
 
     if (agyAgent) {
-      const running = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: agy })
+      const running = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: agy })
       const { agent } = running
       await waitForRequests(agent, 11, () => submit(agent, 'Withdraw AGY request usage.'))
       const cleared = waitForProjection(agent, value => !value.liveRequests, () => {})
@@ -463,7 +460,7 @@ test('DSH cost details account for each reported ACP turn once', {
       await running.dispose()
     }
 
-    const contextOnly = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: noUsage })
+    const contextOnly = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: noUsage })
     const beforeAbort = await waitForProjection(contextOnly.agent, value => value.cost?.amount === 0.045 && value.cost,
       () => submit(contextOnly.agent, 'Abort with cumulative usage only.'))
     assert.deepEqual(beforeAbort, { amount: 0.045, currency: 'USD' })

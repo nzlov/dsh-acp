@@ -12,16 +12,17 @@ import {
 import { execFileCommand } from './command-launch.js'
 
 const reduceTimeout = 2_000
+// Full reductions at prompt boundaries can exceed the live polling budget.
+const settlementReduceTimeout = 8_000
 const liveReadInterval = 1_000
 const maxTraceBytes = 32 * 1024 * 1024
 const identity = z.string().min(1).max(512)
 const tokenCount = z.number().int().nonnegative()
 const traceIdentity = {
-  schema_version: z.literal(3),
   trace_id: identity,
   root_thread_id: identity,
 }
-const manifest = z.object(traceIdentity)
+const manifest = z.object({ ...traceIdentity, schema_version: z.literal(3) })
 const traceExecution = z.object({
   status: z.string(),
   started_seq: tokenCount.optional(),
@@ -41,6 +42,7 @@ const traceInference = z.object({
   execution: z.object({ started_seq: tokenCount, status: z.string() }),
   model: identity,
   tool_call_ids_started_by_response: z.array(identity),
+  request_item_ids: z.unknown().optional(),
   usage: z.object({
     input_tokens: tokenCount,
     cached_input_tokens: tokenCount,
@@ -52,6 +54,8 @@ const traceInference = z.object({
 const records = z.record(z.string(), z.unknown())
 const trace = z.object({
   ...traceIdentity,
+  // Codex 0.177.3 emits v4 reduced state for a v3 manifest.
+  schema_version: z.literal([3, 4]),
   codex_turns: records,
   inference_calls: records,
   tool_calls: records,
@@ -69,6 +73,11 @@ const traceTool = z.object({
   execution: traceExecution.optional(),
   model_visible_call_item_ids: z.array(identity).optional(),
   model_visible_output_item_ids: z.array(identity).optional(),
+})
+const traceContinuingTool = traceTool.extend({
+  execution: traceExecution.extend({ status: z.literal('completed'), ended_seq: tokenCount }),
+  model_visible_call_id: identity,
+  model_visible_output_item_ids: z.array(identity).min(1),
 })
 
 const traceThread = z.object({
@@ -93,6 +102,8 @@ const traceItem = z.object({
   body: z.object({ parts: z.array(z.object({ type: z.string(), text: z.string().optional(), summary: z.string().optional() })) }),
 })
 const traceItemIdentity = traceItem.pick({ item_id: true, thread_id: true })
+const traceOutputIdentity = traceItemIdentity.extend({ call_id: identity, codex_turn_id: identity })
+const traceRequestItems = z.array(identity)
 const spawnEdge = z.object({
   edge_id: identity,
   kind: z.literal('spawn_agent'),
@@ -104,6 +115,8 @@ const spawnEdge = z.object({
 })
 
 type ReducedTrace = z.infer<typeof trace>
+type TraceInference = z.infer<typeof traceInference>
+type TurnInference = { call: TraceInference; request?: BackendRequestUsage }
 type UsageTools = NonNullable<BackendRequestUsage['tools']>
 type ReadUsageTools = () => UsageTools | undefined
 
@@ -220,7 +233,7 @@ function validateRootRecords(state: ReducedTrace) {
   }
 }
 
-function inferenceUsage(call: z.infer<typeof traceInference>) {
+function inferenceUsage(call: TraceInference) {
   if (call.execution.status !== 'completed' || !call.usage) return
   const {
     input_tokens: input, cached_input_tokens: read, cache_write_input_tokens: write,
@@ -238,17 +251,80 @@ function inferenceUsage(call: z.infer<typeof traceInference>) {
   }
 }
 
+function provesToolContinuation(
+  tools: Record<string, unknown>, items: Record<string, unknown>,
+  from: TraceInference, next: TraceInference, ambiguousTools: ReadonlySet<string>,
+): boolean {
+  const received = traceRequestItems.safeParse(next.request_item_ids).data
+  if (!received) return false
+  const receivedIds = new Set(received)
+  if (receivedIds.size !== received.length) return false
+
+  const callIds = new Set<string>()
+  const outputIds = new Set<string>()
+  for (const id of from.tool_call_ids_started_by_response) {
+    const tool = traceContinuingTool.safeParse(tools[id]).data
+    if (!tool || ambiguousTools.has(id) || tool.tool_call_id !== id || tool.thread_id !== from.thread_id
+      || tool.started_by_codex_turn_id !== from.codex_turn_id || callIds.has(tool.model_visible_call_id)
+      || tool.execution.ended_seq < from.execution.started_seq || tool.execution.ended_seq > next.execution.started_seq) return false
+    callIds.add(tool.model_visible_call_id)
+    for (const itemId of tool.model_visible_output_item_ids) {
+      if (!receivedIds.has(itemId) || outputIds.has(itemId)) return false
+      const item = traceOutputIdentity.safeParse(items[itemId]).data
+      if (item?.item_id !== itemId || item.call_id !== tool.model_visible_call_id
+        || item.thread_id !== from.thread_id || item.codex_turn_id !== from.codex_turn_id) return false
+      outputIds.add(itemId)
+    }
+  }
+  return true
+}
+
+function addRequestContinuations(reduced: ReducedTrace, inferences: readonly TurnInference[]) {
+  const items = reduced.conversation_items
+  if (inferences.length < 2 || !items || typeof items !== 'object' || Array.isArray(items)) return
+
+  const claimedTools = new Set<string>()
+  const ambiguousTools = new Set<string>()
+  for (const { call } of inferences) {
+    for (const id of call.tool_call_ids_started_by_response) {
+      if (claimedTools.has(id)) ambiguousTools.add(id)
+      claimedTools.add(id)
+    }
+  }
+
+  for (let index = 0; index < inferences.length - 1; index++) {
+    const { call, request } = inferences[index]
+    const { call: next } = inferences[index + 1]
+    if (!request || !call.tool_call_ids_started_by_response.length
+      || (next.execution.status !== 'completed' && next.execution.status !== 'running')) continue
+    const start = call.execution.started_seq
+    const nextStart = next.execution.started_seq
+    if (start === nextStart || start === inferences[index - 1]?.call.execution.started_seq
+      || nextStart === inferences[index + 2]?.call.execution.started_seq) continue
+
+    if (provesToolContinuation(reduced.tool_calls, items as Record<string, unknown>, call, next, ambiguousTools)) {
+      request.continuation = {
+        nextRequestId: `codex:${next.thread_id}:${next.inference_call_id}`,
+        toolCallIds: call.tool_call_ids_started_by_response,
+      }
+    }
+  }
+}
+
 function turnRequests(
   reduced: ReducedTrace, turnId: string, observed: UsageTools, settled: boolean,
 ): readonly BackendRequestUsage[] | undefined {
   const threadId = reduced.root_thread_id
-  const requests: { order: number; request: BackendRequestUsage }[] = []
+  const inferences: TurnInference[] = []
   for (const [id, value] of Object.entries(reduced.inference_calls)) {
     const scope = threadScope.safeParse(value).data
     if (scope?.thread_id !== threadId) continue
     const call = traceInference.safeParse(value).data
     if (call?.codex_turn_id !== turnId) continue
     if (call.inference_call_id !== id) return
+    // In-flight calls still determine which requests are adjacent.
+    const inference: TurnInference = { call }
+    inferences.push(inference)
     if (call.execution.status !== 'completed' || !call.usage) {
       if (settled) return
       continue
@@ -256,18 +332,18 @@ function turnRequests(
     const usage = inferenceUsage(call)
     if (!usage) return
     const tools = requestTools(reduced, threadId, turnId, call.tool_call_ids_started_by_response, observed)
-    requests.push({
-      order: call.execution.started_seq,
-      request: {
-        requestId: `codex:${threadId}:${id}`,
-        granularity: 'request',
-        responseModel: call.model,
-        usage,
-        ...(tools.length > 0 && { tools }),
-      },
-    })
+    inference.request = {
+      requestId: `codex:${threadId}:${id}`,
+      granularity: 'request',
+      responseModel: call.model,
+      usage,
+      ...(tools.length > 0 && { tools }),
+    }
   }
-  return requests.length > 0 ? requests.sort((a, b) => a.order - b.order).map(({ request }) => request) : undefined
+  inferences.sort((a, b) => a.call.execution.started_seq - b.call.execution.started_seq)
+  addRequestContinuations(reduced, inferences)
+  const requests = inferences.flatMap(({ request }) => request ? [request] : [])
+  return requests.length > 0 ? requests : undefined
 }
 
 function verifiedTurns(snapshot: ReducedTrace) {
@@ -503,7 +579,7 @@ class TraceCollector implements CodexRequestUsageCollector {
     private readonly reducer: Launch,
   ) {}
 
-  private async reduce(bundle: string, sessionId: string, signal: AbortSignal): Promise<ReducedTrace> {
+  private async reduce(bundle: string, sessionId: string, signal: AbortSignal, timeout: number): Promise<ReducedTrace> {
     const meta = manifest.parse(JSON.parse(await readFile(join(bundle, 'manifest.json'), 'utf8')))
     const log = await stat(join(bundle, 'trace.jsonl'))
     if (meta.root_thread_id !== sessionId || !log.isFile() || log.size > maxTraceBytes) {
@@ -517,7 +593,7 @@ class TraceCollector implements CodexRequestUsageCollector {
     const output = join(this.root, `state-${++this.nextOutput}.json`)
     try {
       await execFileCommand(this.reducer.command, [...this.reducer.args, 'debug', 'trace-reduce', bundle, '-o', output], {
-        cwd: this.cwd, env: this.env, signal, timeout: reduceTimeout, maxBuffer: 128 * 1024, windowsHide: true,
+        cwd: this.cwd, env: this.env, signal, timeout, maxBuffer: 128 * 1024, windowsHide: true,
       })
       if ((await stat(output)).size > maxTraceBytes) throw new Error('Codex trace state is too large')
       const state = trace.parse(JSON.parse(await readFile(output, 'utf8')))
@@ -532,21 +608,21 @@ class TraceCollector implements CodexRequestUsageCollector {
     }
   }
 
-  private async sessionSnapshot(sessionId: string, signal: AbortSignal): Promise<ReducedTrace[]> {
+  private async sessionSnapshot(sessionId: string, signal: AbortSignal, timeout: number): Promise<ReducedTrace[]> {
     const snapshots: ReducedTrace[] = []
     const entries = await readdir(this.traceRoot, { withFileTypes: true })
     for (const entry of entries) {
       signal.throwIfAborted()
       // Schema 3 names the bundle trace-<trace_id>-<rollout_id>. Verify both identities after reduction.
       if (!entry.isDirectory() || !entry.name.startsWith('trace-') || !entry.name.endsWith(`-${sessionId}`)) continue
-      snapshots.push(await this.reduce(join(this.traceRoot, entry.name), sessionId, signal))
+      snapshots.push(await this.reduce(join(this.traceRoot, entry.name), sessionId, signal, timeout))
     }
     return snapshots
   }
 
-  private async snapshot(sessionId: string, signal: AbortSignal): Promise<ReducedTrace[] | undefined> {
+  private async snapshot(sessionId: string, signal: AbortSignal, timeout = reduceTimeout): Promise<ReducedTrace[] | undefined> {
     if (signal.aborted || this.stop.signal.aborted) return
-    const work = this.sessionSnapshot(sessionId, AbortSignal.any([signal, this.stop.signal]))
+    const work = this.sessionSnapshot(sessionId, AbortSignal.any([signal, this.stop.signal]), timeout)
     this.scans.add(work)
     try {
       return await work
@@ -559,12 +635,12 @@ class TraceCollector implements CodexRequestUsageCollector {
   }
 
   async begin(sessionId: string, signal: AbortSignal): Promise<CodexRequestUsageTurn | undefined> {
-    const baseline = await this.snapshot(sessionId, signal)
+    const baseline = await this.snapshot(sessionId, signal, settlementReduceTimeout)
     if (!baseline) return
     const known = new Set(sessionTurns(baseline).map(({ id }) => id))
     return {
       read: async (tools, signal, settled = true) => {
-        const current = await this.snapshot(sessionId, signal)
+        const current = await this.snapshot(sessionId, signal, settled ? settlementReduceTimeout : reduceTimeout)
         if (!current) return
         const fresh = sessionTurns(current).filter(({ id }) => !known.has(id))
         if (fresh.length !== 1 || (settled && fresh[0].status !== 'completed')) return

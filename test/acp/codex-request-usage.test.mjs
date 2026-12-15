@@ -38,7 +38,7 @@ const activity = (id, type, options = {}) => ({
   tool_call_id: id, thread_id: threadId, started_by_codex_turn_id: currentTurn, kind: { type }, ...options,
 })
 
-async function collectorFixture(t) {
+async function collectorFixture(t, reduceDelay = 0) {
   const cwd = await mkdtemp(join(tmpdir(), 'dsh-acp-codex-test-'))
   t.after(() => rm(cwd, { recursive: true, force: true }))
   const reducer = join(cwd, 'mock-codex-acp.mjs')
@@ -46,9 +46,11 @@ async function collectorFixture(t) {
     import assert from 'node:assert/strict'
     import { copyFile } from 'node:fs/promises'
     import { join } from 'node:path'
+    import { setTimeout as delay } from 'node:timers/promises'
     const args = process.argv.slice(2)
     assert.deepEqual(args.slice(0, 3), ['cli', 'debug', 'trace-reduce'])
     assert.equal(args[4], '-o')
+    await delay(${reduceDelay})
     await copyFile(join(args[3], 'trace.jsonl'), args[5])
   `)
   const env = { ...process.env, CODEX_PATH: undefined, CODEX_ROLLOUT_TRACE_ROOT: undefined }
@@ -62,19 +64,33 @@ async function collectorFixture(t) {
     async save(state, reduced = state) {
       const { trace_id, root_thread_id, schema_version } = state
       const bundle = join(traceRoot, `trace-${trace_id}-${root_thread_id}`)
+      const manifestPath = join(bundle, 'manifest.json')
       await mkdir(bundle, { recursive: true })
-      await writeFile(join(bundle, 'manifest.json'), JSON.stringify({ trace_id, root_thread_id, schema_version }))
+      await writeFile(manifestPath, JSON.stringify({ trace_id, root_thread_id, schema_version }))
       await writeFile(join(bundle, 'trace.jsonl'), JSON.stringify(reduced))
+      return manifestPath
     },
   }
 }
 
-test('reads completed Codex requests in order and assigns only verified tool IDs', async t => {
+test('uses the final trace when reduction exceeds the live polling budget', async t => {
+  const { collector, save } = await collectorFixture(t, 2200)
+  const round = await collector.begin(threadId, signal)
+  assert.ok(round)
+  const state = emptyState(threadId)
+  state.codex_turns[currentTurn] = turn(currentTurn)
+  state.inference_calls.reply = inference('reply', currentTurn, 1)
+  await save(state)
+  assert.equal(await round.read([], signal, false), undefined)
+  assert.deepEqual((await round.read([], signal))?.map(request => request.requestId), [`codex:${threadId}:reply`])
+})
+
+test('reads ordered Codex requests and verified tool IDs from a v3 manifest and v4 state', async t => {
   const { collector, save } = await collectorFixture(t)
   const state = emptyState(threadId)
   state.codex_turns[knownTurn] = turn(knownTurn)
   state.inference_calls.old = inference('old', knownTurn, 5)
-  await save(state)
+  await save(state, { ...state, schema_version: 4 })
   const round = await collector.begin(threadId, signal)
   assert.ok(round)
 
@@ -90,7 +106,7 @@ test('reads completed Codex requests in order and assigns only verified tool IDs
   state.tool_calls.exec = activity('exec', 'exec_command', { model_visible_call_id: 'confirmed-exec' })
   state.tool_calls.edit = activity('edit', 'apply_patch')
   state.tool_calls.foreign = activity('foreign', 'apply_patch', { started_by_codex_turn_id: knownTurn })
-  await save(state)
+  await save(state, { ...state, schema_version: 4 })
 
   const observed = [
     { id: 'confirmed-exec', name: 'exec_command', kind: 'execute' },
@@ -115,7 +131,7 @@ test('reads completed Codex requests in order and assigns only verified tool IDs
   state.inference_calls.second = inference('second', currentTurn, 20, {
     usage: { input_tokens: 120, cached_input_tokens: 40, cache_write_input_tokens: 0, output_tokens: 15, reasoning_output_tokens: 4 },
   })
-  await save(state)
+  await save(state, { ...state, schema_version: 4 })
   assert.deepEqual(await round.read(observed, signal), [
     first,
     {
@@ -135,6 +151,109 @@ test('reads completed Codex requests in order and assigns only verified tool IDs
   assert.equal(await collector.begin(threadId, signal), undefined)
 })
 
+function stateWithToolOutputs() {
+  const state = emptyState(threadId)
+  state.codex_turns[currentTurn] = turn(currentTurn)
+  state.inference_calls.second = inference('second', currentTurn, 20)
+  state.inference_calls.second.request_item_ids = ['input', 'exec-output', 'edit-output', 'edit-details']
+  state.inference_calls.first = inference('first', currentTurn, 10, { tools: ['trace-exec', 'trace-edit'] })
+  const tools = [
+    ['trace-exec', 'other', 'call-exec', ['exec-output'], 17],
+    ['trace-edit', 'apply_patch', 'call-edit', ['edit-output', 'edit-details'], 20],
+  ]
+  state.conversation_items = {}
+  for (const [id, type, callId, outputs, endedSeq] of tools) {
+    state.tool_calls[id] = activity(id, type, {
+      model_visible_call_id: callId,
+      model_visible_output_item_ids: outputs,
+      execution: { status: 'completed', ended_seq: endedSeq },
+    })
+    for (const itemId of outputs) {
+      state.conversation_items[itemId] = {
+        item_id: itemId, call_id: callId, thread_id: threadId, codex_turn_id: currentTurn,
+      }
+    }
+  }
+  return state
+}
+
+test('proves multiple tool outputs are carried into the adjacent running or completed request', async t => {
+  const { collector, save } = await collectorFixture(t)
+  const round = await collector.begin(threadId, signal)
+  const state = stateWithToolOutputs()
+  const next = state.inference_calls.second
+  const continuation = { nextRequestId: `codex:${threadId}:second`, toolCallIds: ['trace-exec', 'trace-edit'] }
+  const observed = [{ id: 'call-exec', name: 'exec', kind: 'execute' }]
+
+  const { usage } = next
+  next.usage = null
+  next.execution.status = 'running'
+  state.codex_turns[currentTurn].execution.status = 'running'
+  await save(state, { ...state, schema_version: 4 })
+  const live = await round.read(observed, signal, false)
+  assert.deepEqual(live.map(request => request.requestId), [`codex:${threadId}:first`])
+  assert.deepEqual(live[0].continuation, continuation)
+  assert.deepEqual(live[0].tools, [observed[0], { id: 'trace-edit', name: 'apply_patch', kind: 'edit' }])
+
+  next.usage = usage
+  next.execution.status = 'completed'
+  state.codex_turns[currentTurn].execution.status = 'completed'
+  await save(state, { ...state, schema_version: 4 })
+  const settled = await round.read(observed, signal)
+  assert.deepEqual(settled.map(request => [request.requestId, request.continuation]), [
+    [`codex:${threadId}:first`, continuation],
+    [`codex:${threadId}:second`, undefined],
+  ])
+})
+
+test('omits tool continuation when the evidence is incomplete or ambiguous', async t => {
+  const cases = {
+    'item missing from the next request': state => { state.inference_calls.second.request_item_ids.pop() },
+    'malformed next request items': state => { state.inference_calls.second.request_item_ids.push(11) },
+    'next request is from another turn': state => { state.inference_calls.second.codex_turn_id = knownTurn },
+    'next request is from a child thread': state => { state.inference_calls.second.thread_id = 'child' },
+    'next request is neither running nor completed': state => { state.inference_calls.second.execution.status = 'failed' },
+    'missing conversation items': state => { delete state.conversation_items },
+    'wrong output identity': state => { state.conversation_items['edit-details'].item_id = 'other' },
+    'wrong output call': state => { state.conversation_items['edit-details'].call_id = 'call-exec' },
+    'wrong output thread': state => { state.conversation_items['edit-details'].thread_id = 'child' },
+    'wrong output turn': state => { state.conversation_items['edit-details'].codex_turn_id = knownTurn },
+    'unknown tool record': state => { delete state.tool_calls['trace-edit'] },
+    'wrong tool identity': state => { state.tool_calls['trace-edit'].tool_call_id = 'other' },
+    'duplicate tool claim': state => { state.inference_calls.second.tool_call_ids_started_by_response.push('trace-edit') },
+    'empty tool outputs': state => { state.tool_calls['trace-edit'].model_visible_output_item_ids = [] },
+    'unfinished tool': state => { state.tool_calls['trace-edit'].execution.status = 'running' },
+    'tool ended after the next request': state => { state.tool_calls['trace-edit'].execution.ended_seq = 21 },
+    'malformed tool end sequence': state => { state.tool_calls['trace-edit'].execution.ended_seq = '20' },
+    'tied start sequence beside the producer': state => {
+      state.inference_calls = {
+        earlier: inference('earlier', currentTurn, 10, { status: 'running', usage: null }),
+        ...state.inference_calls,
+      }
+    },
+    'tied start sequence beside the receiver': state => {
+      state.inference_calls.later = inference('later', currentTurn, 20, { status: 'running', usage: null })
+    },
+    'an intervening request without usage': state => {
+      state.inference_calls.middle = inference('middle', currentTurn, 19, { status: 'running', usage: null })
+    },
+  }
+  for (const [name, change] of Object.entries(cases)) {
+    await t.test(name, async t => {
+      const { collector, save } = await collectorFixture(t)
+      const round = await collector.begin(threadId, signal)
+      const state = stateWithToolOutputs()
+      change(state)
+      await save(state, { ...state, schema_version: 4 })
+
+      const requests = await round.read(undefined, signal, false)
+      const first = requests.find(request => request.requestId === `codex:${threadId}:first`)
+      assert.equal(first.usage.totalTokens, 110)
+      assert.ok(requests.every(request => !Object.hasOwn(request, 'continuation')))
+    })
+  }
+})
+
 test('drops unsupported, inconsistent, interrupted, and ambiguous Codex snapshots', async t => {
   const { collector, save } = await collectorFixture(t)
   const round = await collector.begin(threadId, signal)
@@ -145,14 +264,14 @@ test('drops unsupported, inconsistent, interrupted, and ambiguous Codex snapshot
   assert.equal(await round.read(undefined, signal), undefined)
 
   state.inference_calls.first = inference('first', currentTurn, 10)
-  await save(state, { ...state, schema_version: 4 })
+  await save(state, { ...state, schema_version: 5 })
   assert.equal(await round.read(undefined, signal), undefined)
   assert.equal(await collector.begin(threadId, signal), undefined)
 
-  await save(state, { ...state, root_thread_id: 'other' })
+  await save(state, { ...state, schema_version: 4, root_thread_id: 'other' })
   assert.equal(await round.read(undefined, signal), undefined)
 
-  await save(state, { ...state, trace_id: 'unverified' })
+  await save(state, { ...state, schema_version: 4, trace_id: 'unverified' })
   assert.equal(await round.read(undefined, signal), undefined)
 
   state.inference_calls.first = inference('first', currentTurn, 10, { status: 'failed', usage: null })
@@ -169,6 +288,17 @@ test('drops unsupported, inconsistent, interrupted, and ambiguous Codex snapshot
   ambiguous.inference_calls.first = inference('first', currentTurn, 10)
   await save(ambiguous)
   assert.equal(await round.read(undefined, signal), undefined)
+})
+
+test('rejects an unsupported manifest version with a cached v4 state', async t => {
+  const { collector, save } = await collectorFixture(t)
+  const state = emptyState(threadId)
+  const manifestPath = await save(state, { ...state, schema_version: 4 })
+  assert.ok(await collector.begin(threadId, signal))
+
+  const { trace_id, root_thread_id } = state
+  await writeFile(manifestPath, JSON.stringify({ trace_id, root_thread_id, schema_version: 4 }))
+  assert.equal(await collector.begin(threadId, signal), undefined)
 })
 
 test('reads completed descendant requests and verified history without affecting the root turn', async t => {
@@ -259,7 +389,7 @@ test('reads completed descendant requests and verified history without affecting
     nested: inference('nested', 'grandchildTurn', 5, { thread: 'grandchild' }),
     external: inference('external', 'externalTurn', 3, { thread: 'external' }),
   }
-  await save(state)
+  await save(state, { ...state, schema_version: 4 })
   const root = await round.read(undefined, signal)
   assert.deepEqual(root.map(request => request.requestId), ['codex:codex-session:parent'])
   assert.equal(root[0].usage.totalTokens, 110)

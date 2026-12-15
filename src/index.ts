@@ -19,6 +19,8 @@ import { AcpAdapter } from './session/adapter.js'
 import { openChildSessionStore } from './session/child-sessions.js'
 import { openContinuationStore } from './session/continuation-store.js'
 import { openRestartRecovery, type RestartRecovery } from './session/restart-recovery.js'
+import { installToolReceipts } from './session/tool-receipt.js'
+import { acpContextProjection } from './usage/context-projection.js'
 import { acpCostProjection } from './usage/live-usage.js'
 
 export { Config }
@@ -28,6 +30,7 @@ export const inject = ['llm', 'agents', 'sessions']
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const hasStorage = ctx.get('storageDomain') !== undefined
   const adapter = new AcpAdapter(ctx, hasStorage ? { ...config, agents: [] } : config)
+  installToolReceipts(ctx, adapter.router)
   let registrationHandle: AdapterRegistrationHandle | undefined
   function syncLlmProviders(activeProviders: string[]) {
     if (registrationHandle) registrationHandle.replace(activeProviders)
@@ -49,6 +52,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }, 'dsh-acp: publish session commands')
   })
   ctx.inject(['sessionProjections'], async scope => {
+    await scope.sessionProjections.register(acpContextProjection)
     await scope.sessionProjections.register(acpCostProjection)
     await installReasoningMemory(scope, provider => adapter.routes.get(provider)?.backend, () => adapter.optionStore)
   })

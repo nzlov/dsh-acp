@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { useDshHost } from '../fixtures/dsh-host.mjs'
+import { createDshAgent, installDshSessions, loadAcp, useDshHost } from '../fixtures/dsh-host.mjs'
 
 const hostLocation = process.env.DSH_ACP_TEST_HOST
 const options = {
@@ -16,7 +16,7 @@ test('AGY child history and charges are durable, separate from the parent, and s
   const stock = useDshHost(hostLocation)
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
-  const ACP = await import('../../lib/index.js')
+  const ACP = await loadAcp(hostLocation)
   const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-child-'))
   const binary = join(directory, 'agy')
   const peer = new URL('../fixtures/agy-child-acp.mjs', import.meta.url)
@@ -31,7 +31,6 @@ test('AGY child history and charges are durable, separate from the parent, and s
 
   async function boot(withAdapter) {
     ctx = new Context()
-    ctx.provide('profileContext', { installAnchor: hostLocation })
     const install = async (name, config = {}) => {
       const module = await stock(name)
       await ctx.plugin(module.default ?? module, config).await()
@@ -39,9 +38,7 @@ test('AGY child history and charges are durable, separate from the parent, and s
     await install('dsh-storage')
     await install('dsh-storage-json', { root: join(directory, 'storage') })
     await install('dsh-storage-domain', { backend: 'json' })
-    await install('dsh-session')
-    await install('dsh-session-projection')
-    await install('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' })
+    await installDshSessions(ctx, hostLocation, join(directory, 'sessions'))
     await install('dsh-system-prompt')
     await install('dsh-llm')
     await install('dsh-tools')
@@ -57,7 +54,7 @@ test('AGY child history and charges are durable, separate from the parent, and s
   }
 
   await boot(true)
-  const { agent } = await ctx.agents.create({ meta: { cwd: directory }, agentOptions: route })
+  const { agent } = await createDshAgent(ctx, { meta: { cwd: directory }, agentOptions: route })
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Delegate.' }] }))
   await agent.whenIdle()
   const events = agent.session.snapshotEvents()
