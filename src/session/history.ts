@@ -183,7 +183,7 @@ export function isCompactionCheckpoint(message: RequestMessage): boolean {
 }
 
 export function continuationInputs(request: GenerateOptions, policy: Continuation): RequestMessage[] {
-  const { kind, after, currentInputIds, inputIds, deliveredInputIds, confirmedInputIds, injectDshPrompt } = policy
+  const { kind, after, currentInputIds, inputIds, deliveredInputIds, confirmedInputIds } = policy
   const messages = request.messages
   const oneShot = request.purpose || !request.sessionId ? messages.findLast(message => message.role === 'user') : undefined
   const seen = new Set(deliveredInputIds)
@@ -195,7 +195,7 @@ export function continuationInputs(request: GenerateOptions, policy: Continuatio
     }
   }
   return messages.slice(kind === 'resume' ? after : 0).filter(message => {
-    if (message.role !== 'user' || (injectDshPrompt === false && message.source?.kind === 'acp-recovery')) return false
+    if (message.role !== 'user') return false
     if (message === oneShot) return true
     const id = message.id
     if (!id || seen.has(id)) return false
@@ -353,7 +353,8 @@ function handoff(request: GenerateOptions, current: readonly RequestMessage[], p
   const checkpoints: Excerpt[] = []
   const progress: Excerpt[] = []
   const validations: Excerpt[] = []
-  const instructions: string[] = []
+  const injectSystem = policy.injectDshPrompt !== false
+  const instructions = injectSystem && request.system ? [request.system] : []
   for (const message of request.messages.toReversed()) {
     if (message.id && seen.has(message.id)) continue
     if (message.id) seen.add(message.id)
@@ -361,7 +362,7 @@ function handoff(request: GenerateOptions, current: readonly RequestMessage[], p
     if (extracted.quotes) quotes.push(...extracted.quotes)
     if (extracted.checkpoints) checkpoints.push(...extracted.checkpoints)
     if (extracted.progress) progress.push(...extracted.progress)
-    if (message.role === 'system' && !instructions.length) instructions.push(...textLines(message))
+    if (injectSystem && message.role === 'system' && !instructions.length) instructions.push(...textLines(message))
     if (message.role === 'tool') {
       for (const name of receipts.get(message.source.callId) ?? []) {
         progress.push({ text: `DSH 已启动子代理 ${name}。`, priority: true })
@@ -387,7 +388,7 @@ function handoff(request: GenerateOptions, current: readonly RequestMessage[], p
     checkpoints,
     progress,
     validations,
-    instructions: request.system ? [request.system] : instructions,
+    instructions,
   }
 }
 
@@ -472,7 +473,7 @@ export async function buildContinuationPrompt(
     }
   }
   const contextKind = policy.contextKind ?? policy.kind
-  if (command || !input.length || policy.injectDshPrompt === false) return input
+  if (command || !input.length) return input
   const fits = policy.fits ?? (() => true)
   const evidence = restartEvidence(request, policy.restartInputIds, true)
   const evidenceRef = restartEvidence(request, policy.restartInputIds, false)
@@ -483,11 +484,12 @@ export async function buildContinuationPrompt(
     return input
   }
 
-  const system = request.system ?? request.messages.findLast(message => message.role === 'system')?.content
-    .flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
   const guide = policy.hasToolBridge ? delegationGuide(request) : undefined
   const prefix = guide ? [textBlock(guide)] : []
   if (contextKind === 'initial') {
+    const system = policy.injectDshPrompt === false ? undefined
+      : request.system ?? request.messages.findLast(message => message.role === 'system')?.content
+        .flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
     const prompt = [...(system ? [textBlock(system)] : []), ...prefix, ...input]
     return fits(prompt) ? prompt : input
   }

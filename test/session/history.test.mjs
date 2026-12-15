@@ -38,7 +38,7 @@ test('pending inputs retain their order and split ordinary messages from individ
   assert.deepEqual(nextPromptInputs([]), [])
 })
 
-test('disabled DSH prompt injection sends only pending input and attachments', async () => {
+test('disabled DSH system prompt preserves the tool guide, restart evidence, handoff, and pending input', async () => {
   const previous = user('previous', 'Earlier user input')
   const recovery = {
     ...user('recovery', 'DSH restart instructions'),
@@ -47,22 +47,37 @@ test('disabled DSH prompt injection sends only pending input and attachments', a
   const current = user('current', 'Continue with this input.  ')
   const attachment = { attachmentId: 'sha256:' + 'a'.repeat(64), name: 'notes.txt', bytes: 5 }
   current.content.push({ type: 'file', attachment })
+  const projectedSystem = { id: 'system', role: 'system', content: text('Projected DSH system prompt') }
   const request = {
-    sessionId: 'session-fixture', system: 'DSH system instructions', tools: [{ name: 'run_code' }],
-    messages: [previous, recovery, current],
+    sessionId: 'session-fixture', tools: [{ name: 'run_code' }],
+    messages: [projectedSystem, previous, recovery, current],
   }
   const policy = {
-    after: 1, currentInputIds: new Set([recovery.id, current.id]), restartInputIds: new Set([previous.id]),
+    after: 0, currentInputIds: new Set([recovery.id, current.id]), deliveredInputIds: new Set([previous.id]),
+    restartInputIds: new Set([previous.id]),
     hasToolBridge: true, injectDshPrompt: false,
   }
   const signal = AbortSignal.timeout(100)
   const noImage = () => assert.fail('no image expected')
   const expected = [current.content[0], ...text(fileHandleText(attachment, undefined))]
-  for (const kind of ['initial', 'handoff', 'resume']) {
-    assert.deepEqual(await buildContinuationPrompt(request, { ...policy, kind }, false, noImage, signal), expected, kind)
+  for (const system of ['Explicit DSH system prompt', undefined]) {
+    const build = (kind, messages = request.messages) =>
+      buildContinuationPrompt({ ...request, system, messages }, { ...policy, kind }, false, noImage, signal)
+    const [guide, ...ordinary] = await build('initial', [projectedSystem, current])
+    assert.match(guide.text, /^To delegate work/u)
+    assert.deepEqual(ordinary, expected)
+
+    const [evidence, ...resumed] = await build('resume', [projectedSystem, previous, recovery])
+    assert.match(evidence.text, /投递结果未知[\s\S]*previous \(user\)\nEarlier user input/u)
+    assert.doesNotMatch(evidence.text, /DSH system prompt/u)
+    assert.deepEqual(resumed, recovery.content)
+
+    const [handoffGuide, summary, ...rebuilt] = await build('handoff')
+    assert.deepEqual(handoffGuide, guide)
+    assert.match(summary.text, /^DSH 会话交接[\s\S]*投递结果未知[\s\S]*previous \(user\)\nEarlier user input/u)
+    assert.doesNotMatch(summary.text, /当前 DSH 指引|DSH system prompt/u)
+    assert.deepEqual(rebuilt, [...recovery.content, ...expected])
   }
-  assert.deepEqual(await buildContinuationPrompt({ ...request, messages: [recovery] },
-    { ...policy, kind: 'handoff' }, false, noImage, signal), [])
 })
 
 test('an ACP command is the sole verbatim text block on initial, handoff and resumed prompts', async () => {

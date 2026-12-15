@@ -270,7 +270,9 @@ test('ACP prompt injection switches live and persists across plugin reload', opt
   assert.deepEqual(first.promptText, ['First input without injection'])
   assert.deepEqual(next.promptText, ['Continue the same session'])
   assert.equal(next.sessionId, first.sessionId)
-  assert.deepEqual(switched.promptText, ['Continue on another backend'])
+  assert.match(switched.promptText[0], /^DSH 会话交接[\s\S]*Continue the same session/u)
+  assert.doesNotMatch(switched.promptText[0], /Fixture DSH system prompt/u)
+  assert.deepEqual(switched.promptText.slice(1), ['Continue on another backend'])
 
   await acp.dispose()
   await rm(join(directory, switched.sessionId))
@@ -279,7 +281,9 @@ test('ACP prompt injection switches live and persists across plugin reload', opt
   const rebuilt = await run('Rebuild the missing ACP session', 'prompt-b', agent)
   assert.ok((await wire()).some(event => event.method === 'session/resume' && event.sessionId === switched.sessionId))
   assert.notEqual(rebuilt.sessionId, switched.sessionId)
-  assert.deepEqual(rebuilt.promptText, ['Rebuild the missing ACP session'])
+  assert.match(rebuilt.promptText[0], /^DSH 会话交接[\s\S]*Continue on another backend/u)
+  assert.doesNotMatch(rebuilt.promptText[0], /Fixture DSH system prompt/u)
+  assert.deepEqual(rebuilt.promptText.slice(1), ['Rebuild the missing ACP session'])
 
   assert.equal((await remote('acpSettings/setPromptInjection', { enabled: true })).injectDshPrompt, true)
   assert.match((await run('Prompt injection enabled again')).promptText[0], /Fixture DSH system prompt/)

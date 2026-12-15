@@ -155,6 +155,72 @@ for (const [label, backend, method, missing] of [
   })
 }
 
+for (const resumed of [true, false]) {
+  const path = resumed ? 'resumed' : 'rebuilt'
+  test(`preserves restart evidence and the wake in a ${path} ACP session with the DSH system prompt disabled`, async t => {
+    const original = 'previous-acp-session'
+    const prompts = []
+    const peer = remote(resumed ? original : 'replacement-acp-session', async prompt => {
+      prompts.push(prompt)
+      return { stopReason: 'end_turn' }
+    })
+    peer.resumed = resumed
+    const backend = {
+      fingerprint: 'fixture', toolCompatibility: {}, cachedContextWindow: () => undefined,
+      async open({ previousSessionId }) {
+        assert.equal(previousSessionId, original)
+        return peer
+      },
+    }
+    const { adapter, session, request } = fixture(backend)
+    t.after(() => adapter.router.dispose())
+    adapter.promptInjectionOverride = false
+    const confirmed = user('confirmed', 'The backend acknowledged this action.')
+    const unknown = user('unknown', 'This action was sent before DSH stopped.')
+    const auxiliary = [
+      user('ptc', 'Auxiliary PTC mode instructions.', 'ptc-mode'),
+      user('time', 'Auxiliary clock information.', 'time-context'),
+      user('receipt', 'Auxiliary tool result receipt.', 'acp-tool-results'),
+    ]
+    const wake = {
+      ...user('wake', 'DSH restart wake.'), source: { kind: 'acp-recovery', interruptedTurn: 1 },
+    }
+    const restart = {
+      turn: 1, provider, model, backend: backend.fingerprint, cwd: session.header.cwd, remoteSessionId: original,
+      inputIds: [confirmed.id, unknown.id], confirmedInputIds: [confirmed.id], unknownInputIds: [unknown.id], wakeId: wake.id,
+    }
+    adapter.restartRecovery = {
+      read: (id, turn) => id === session.id && turn === restart.turn ? restart : undefined,
+      async note() {}, async delivery() {},
+    }
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', confirmed)
+    session.append('user/message', unknown)
+    for (const message of auxiliary) session.append('user/message', message)
+    session.append('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
+    session.append('turn/start', { turn: 2 })
+    session.append('step/start', {})
+    session.append('user/message', wake)
+
+    const chunks = await collect(adapter.stream({
+      ...request, system: 'DSH system instructions', messages: [confirmed, unknown, wake, ...auxiliary],
+    }))
+    assert.equal(chunks.at(-1).reason.kind, 'stop', JSON.stringify(chunks.at(-1)))
+    assert.equal(chunks.at(-1).replayState.response.binding.remoteSessionId, peer.id)
+    assert.equal(prompts.length, 1)
+    const [context, ...input] = prompts[0]
+    assert.match(context.text, /投递结果未知[\s\S]*unknown \(user\)\nThis action was sent before DSH stopped\./u)
+    assert.doesNotMatch(context.text, /DSH system instructions|Auxiliary |confirmed \(user\)/u)
+    assert.deepEqual(input, wake.content)
+    if (resumed) {
+      assert.doesNotMatch(context.text, /DSH 会话交接|The backend acknowledged this action\./u)
+    } else {
+      assert.match(context.text, /^DSH 会话交接\n[\s\S]*第 1 轮执行结果未知/u)
+      assert.match(context.text, /用户原话[^\n]*\nThe backend acknowledged this action\./u)
+    }
+  })
+}
+
 test('rebuilds a full ACP session to deliver a child notification admitted during a native tool', async () => {
   const prompts = []
   let compactions = 0

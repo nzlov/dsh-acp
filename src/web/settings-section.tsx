@@ -178,7 +178,7 @@ export function AcpSettingsSection({ actions }: { actions: AcpSettingsActions })
           <Switch label="注入 DSH 提示词" checked={snapshot.injectDshPrompt} disabled={busy}
             onChange={enabled => { void run({ kind: 'prompt-injection' }, signal => actions.setPromptInjection(enabled, signal)) }} />
         </div>
-        <p style={secondary}>关闭后只发送本轮输入及附件，重建会话时省略交接摘要。</p>
+        <p style={secondary}>此开关仅控制是否注入 DSH 原有系统提示词。新会话交接摘要、重启恢复证据和唤醒消息仍会按需发送。</p>
         {pending?.kind === 'prompt-injection' && <span role="status" style={secondary}>保存中…</span>}
       </div>
       <h3 style={subheading}>扫描与配置的程序</h3>

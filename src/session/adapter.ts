@@ -592,7 +592,6 @@ export class AcpAdapter extends LlmAdapter {
     host: HostStep | undefined, run: ActiveTurn, session: BackendSession, request: GenerateOptions,
     policy: Continuation, capacity: number | undefined,
   ) {
-    policy = { ...policy, injectDshPrompt: this.injectDshPrompt }
     const originals = host?.recoveredInputs
     if (host && originals?.size) {
       const messages = request.messages.map(message => message.id ? originals.get(message.id) ?? message : message)
@@ -626,14 +625,16 @@ export class AcpAdapter extends LlmAdapter {
     }
     const fits = (blocks: ContentBlock[]) => !requestLimit(session, blocks)
       && (capacity === undefined || estimatedInputTokens(blocks) <= capacity)
-    const context = policy.injectDshPrompt && contextKind && !command ? {
+    const context = contextKind && !command ? {
       contextKind, hasToolBridge: run.bridge !== undefined,
       initialDelegationId: host && initialDelegationId(host.agent),
       interruptedTurn: host?.interruptedTurn,
       originalMessages: host?.agent.session.deriveMessages(),
       sessionEvents: host?.agent.session.snapshotEvents(),
     } : {}
-    const prompt = await buildContinuationPrompt(request, { ...policy, ...context, restartInputIds, fits }, session.image, this.readImage, run.signal, inputs)
+    const prompt = await buildContinuationPrompt(request, {
+      ...policy, ...context, injectDshPrompt: this.injectDshPrompt, restartInputIds, fits,
+    }, session.image, this.readImage, run.signal, inputs)
     const limit = requestLimit(session, prompt)
     if (limit) await this.rejectInput(host, session, request, inputs, run.signal, limit)
     if (inputs.length) {

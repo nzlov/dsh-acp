@@ -30,7 +30,7 @@ const text = value => ({ type: 'text', text: value })
 const recoveryPrompts = log => log.filter(item => item.method === 'session/prompt'
   && item.promptText.some(part => part.startsWith('DSH 重启后自动继续')))
 
-async function runHost(directory, mode, names) {
+async function runHost(directory, mode, names, injectDshPrompt) {
   const stock = useDshHost(hostLocation)
   const { Context } = await stock('cordis')
   const { createUserMessage } = await stock('dsh-llm')
@@ -105,7 +105,7 @@ async function runHost(directory, mode, names) {
     })
   }
   const plugin = await loadAcp(hostLocation)
-  await ctx.plugin(plugin, { agents: [...new Set(names.map(name => cases[name][0]))].map(id => ({
+  await ctx.plugin(plugin, { injectDshPrompt, agents: [...new Set(names.map(name => cases[name][0]))].map(id => ({
     id, command: process.execPath, args: [fixture, id, directory, 'restart-fixture'], cwd: directory,
   })) }).await()
   if (mode === 'seed') {
@@ -165,8 +165,8 @@ async function runHost(directory, mode, names) {
   process.send({ ready: true })
 }
 
-async function startHost(t, directory, mode, names) {
-  const child = fork(fileURLToPath(import.meta.url), ['--host', directory, mode, ...names], {
+async function startHost(t, directory, mode, names, { injectDshPrompt = true } = {}) {
+  const child = fork(fileURLToPath(import.meta.url), ['--host', directory, mode, String(injectDshPrompt), ...names], {
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'], execArgv: [],
   })
   let stderr = ''
@@ -231,8 +231,8 @@ async function until(check, describe = () => '') {
 const options = { skip: !hostLocation && 'Set DSH_ACP_TEST_HOST to the installed DSH package.json', timeout: 45_000 }
 
 if (process.argv[2] === '--host') {
-  const [directory, mode, ...names] = process.argv.slice(3)
-  await runHost(directory, mode, names)
+  const [directory, mode, injectDshPrompt, ...names] = process.argv.slice(3)
+  await runHost(directory, mode, names, injectDshPrompt === 'true')
 } else {
   test('recovers killed ACP turns in the original DSH sessions and skips completed and manually stopped turns', options, async t => {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-restart-'))
@@ -293,6 +293,61 @@ if (process.argv[2] === '--host') {
     }
   })
 
+  test('keeps the wake, evidence and handoff after DSH restarts with the system prompt disabled', options, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-restart-no-injection-'))
+    let first, restarted
+    try {
+      const names = ['native', 'load', 'missing']
+      const promptOptions = { injectDshPrompt: false }
+      first = await startHost(t, directory, 'seed', names, promptOptions)
+      const initial = await until(async () => {
+        const prompts = (await requests(directory)).filter(item => item.method === 'session/prompt')
+        return prompts.length === names.length && prompts
+      }, async () => JSON.stringify(await first.call('state')))
+      const prior = name => initial.find(item => item.backend === cases[name][0])
+      for (const name of names) assert.deepEqual(prior(name).promptText, [cases[name][2]])
+      await first.call('flush')
+      await first.kill()
+
+      const missing = prior('missing').sessionId
+      assert.match(missing, /^[a-f0-9-]{36}$/u)
+      await unlink(join(directory, missing))
+      restarted = await startHost(t, directory, 'resume', names, promptOptions)
+      const state = await until(async () => {
+        const current = await restarted.call('state')
+        return current.sessions.length === names.length
+          && current.sessions.every(row => row.status === 'idle' && row.recoveries.length === 1) && current
+      }, async () => JSON.stringify(await restarted.call('state')))
+      const log = await requests(directory)
+      const recovered = recoveryPrompts(log)
+      for (const row of state.sessions) {
+        assert.equal(row.reasons.at(-1)?.kind, 'completed', JSON.stringify(row.reasons))
+        const prompt = recovered.find(item => item.backend === cases[row.name][0])
+        const wake = row.accepted.find(part => part.startsWith('DSH 重启后自动继续'))
+        assert.ok(wake)
+        const [context, ...input] = prompt.promptText
+        assert.deepEqual(input, [wake])
+        assert.match(context, /投递结果未知/u)
+        assert.ok(context.includes(cases[row.name][2]))
+        assert.doesNotMatch(context, /Restart fixture instructions/u)
+        if (row.name === 'missing') assert.match(context, /^DSH 会话交接/u)
+        else assert.doesNotMatch(context, /DSH 会话交接/u)
+      }
+      assert.equal(recovered.length, names.length)
+      for (const [name, method] of [['native', 'session/resume'], ['load', 'session/load']]) {
+        const id = prior(name).sessionId
+        assert.ok(log.some(item => item.method === method && item.sessionId === id))
+        assert.ok(recovered.some(item => item.sessionId === id))
+      }
+      assert.notEqual(recovered.find(item => item.backend === cases.missing[0]).sessionId, missing)
+      await restarted.call('stop')
+      await restarted.exited()
+    } finally {
+      for (const host of [first, restarted]) await host?.cleanup()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   for (const name of ['before', 'before-send', 'between']) {
     test('recovers persisted input at an ACP dispatch boundary: ' + name, options, async t => {
       const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-admitted-restart-'))
@@ -345,24 +400,25 @@ if (process.argv[2] === '--host') {
     })
   }
 
-  test('continues after graceful shutdown and a second crash, then leaves the finished session closed on boot', options, async t => {
+  async function checkRepeatedRestart(t, injectDshPrompt) {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-repeat-restart-'))
     const hosts = []
     try {
       const names = ['native']
-      const first = await startHost(t, directory, 'seed', names)
+      const promptOptions = { injectDshPrompt }
+      const first = await startHost(t, directory, 'seed', names, promptOptions)
       hosts.push(first)
       const old = await until(async () => (await requests(directory)).find(item => item.method === 'session/prompt'))
       await first.call('stop')
       await first.exited()
       const hold = join(directory, 'hold-recovery')
       await writeFile(hold, 'hold')
-      const second = await startHost(t, directory, 'resume', names)
+      const second = await startHost(t, directory, 'resume', names, promptOptions)
       hosts.push(second)
       await until(async () => recoveryPrompts(await requests(directory)).length === 1)
       await second.kill()
       await unlink(hold)
-      const third = await startHost(t, directory, 'resume', names)
+      const third = await startHost(t, directory, 'resume', names, promptOptions)
       hosts.push(third)
       const recovered = await until(async () => {
         const row = (await third.call('state')).sessions[0]
@@ -373,10 +429,21 @@ if (process.argv[2] === '--host') {
       assert.equal(new Set(recovered.recoveries).size, 2)
       const log = await requests(directory)
       assert.equal(log.filter(item => item.promptText?.includes(cases.native[2])).length, 1)
-      assert.deepEqual(recoveryPrompts(log).map(item => item.sessionId), [old.sessionId, old.sessionId])
+      const prompts = recoveryPrompts(log)
+      assert.deepEqual(prompts.map(item => item.sessionId), [old.sessionId, old.sessionId])
+      if (!injectDshPrompt) {
+        const wakes = recovered.accepted.filter(part => part.startsWith('DSH 重启后自动继续'))
+        assert.deepEqual(prompts.map(item => item.promptText.at(-1)), wakes)
+        for (const prompt of prompts) {
+          assert.equal(prompt.promptText.length, 2)
+          assert.match(prompt.promptText[0], /投递结果未知/u)
+          assert.ok(prompt.promptText[0].includes(cases.native[2]))
+          assert.doesNotMatch(prompt.promptText[0], /Restart fixture instructions/u)
+        }
+      }
       await third.call('stop')
       await third.exited()
-      const fourth = await startHost(t, directory, 'resume', names)
+      const fourth = await startHost(t, directory, 'resume', names, promptOptions)
       hosts.push(fourth)
       assert.deepEqual((await fourth.call('state')).opened, [])
       await fourth.call('stop')
@@ -386,5 +453,10 @@ if (process.argv[2] === '--host') {
       for (const host of hosts) await host.cleanup()
       await rm(directory, { recursive: true, force: true })
     }
-  })
+  }
+
+  test('continues after graceful shutdown and a second crash, then leaves the finished session closed on boot', options,
+    t => checkRepeatedRestart(t, true))
+  test('preserves restart evidence across two wakes with the DSH system prompt disabled', options,
+    t => checkRepeatedRestart(t, false))
 }
