@@ -6,7 +6,7 @@ import type { TrajectoryConversationViewNode } from '@deepseek-ai/dsh-client-ui-
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { acpToolCompatibility, codexSubagentEventReference, collectAcpToolActivities, sameJson, wrappedMcpArguments } from '../acp/tool-compat.js'
 import { toolActivityRecord } from '../tools/tool-activity-record.js'
-import type { BackendToolActivity } from '../tools/tool-activity.js'
+import { mergeToolActivity, type BackendToolActivity } from '../tools/tool-activity.js'
 
 const unresolved = { kind: 'unresolved' } as const
 const replayEvidenceKind = 'dsh-acp-tool-replay-evidence'
@@ -129,7 +129,7 @@ function outputOf(activity: BackendToolActivity, diffs: readonly DiffBlock[], in
 function toolName(activity: BackendToolActivity, terminalCard: boolean, diffs: readonly DiffBlock[]): string {
   if (activity.kind === 'execute') {
     // This native activity name uses the generic card. The terminal card
-    // reports unmarked output as exit code zero and hides interrupted output.
+    // needs command arguments and hides interrupted output.
     if (!terminalCard) return 'exec_command'
     return activity.name === 'pwsh' ? 'pwsh' : 'bash'
   }
@@ -156,8 +156,9 @@ function projectActivity(
   const label = activity.title ?? activity.name
   const location = activity.locations?.[0]
   const path = location?.path ?? diffs[0]?.path ?? activity.inputDetails?.filePath
-  const outputMarker = command && done ? exitMarker(activity.outputDetails) : undefined
-  const name = toolName(activity, command !== undefined && !interrupted && (!done || outputMarker !== undefined), diffs)
+  const terminalCard = command !== undefined && !interrupted
+  const outputMarker = terminalCard && done ? exitMarker(activity.outputDetails) ?? '\n[exit code: null]' : ''
+  const name = toolName(activity, terminalCard, diffs)
   const workdir = command === undefined ? undefined : activity.inputDetails?.workingDirectory
   const argsObject = {
     ...(label === undefined ? {} : { description: label }),
@@ -176,7 +177,7 @@ function projectActivity(
       : { ...running, phase: 'start', argsRaw }
   }
 
-  const output = outputOf(activity, diffs, interrupted, command !== undefined) + (outputMarker ?? '')
+  const output = outputOf(activity, diffs, interrupted, command !== undefined) + outputMarker
   const content: TextBlock[] = output === '' ? [] : [{ type: 'text', text: output }]
   const end = interrupted ? boundary : latest
   return {
@@ -212,7 +213,7 @@ function liveToolActivityDefinition(target: ToolActivityTarget): ConversationNod
       if (!record) return undefined
       const first = stamp(match)
       return {
-        activity: record.activity, turn: record.turn, first, latest: first,
+        activity: mergeToolActivity(undefined, record.activity), turn: record.turn, first, latest: first,
         mirrored: record.mirrored,
         evidence: record.mirrored === undefined ? reader.previous<ReplayEvidence>(replayEvidenceKind)?.state : undefined,
       }
@@ -223,7 +224,7 @@ function liveToolActivityDefinition(target: ToolActivityTarget): ConversationNod
       const latest = stamp(match)
       return {
         turn: record.turn, first: state?.first ?? latest, latest,
-        activity: { ...state?.activity, ...record.activity },
+        activity: mergeToolActivity(state?.activity, record.activity),
         mirrored: state?.mirrored === true ? true : record.mirrored ?? state?.mirrored,
         evidence: record.mirrored === undefined ? state?.evidence : undefined,
       }

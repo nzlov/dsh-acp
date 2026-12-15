@@ -1,3 +1,7 @@
+[data-dsh-acp-tool-receipt] {
+  display: none !important;
+}
+
 [data-acp-options] {
   min-width: 0;
 }

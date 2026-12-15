@@ -15,10 +15,23 @@ export interface BackendToolActivity {
   status?: 'pending' | 'in_progress' | 'completed' | 'failed'
   input?: unknown
   output?: unknown
+  outputDelta?: string
   inputDetails?: { command?: string; workingDirectory?: string; filePath?: string }
   outputDetails?: { text?: string[]; exitCode?: number; signal?: string }
   content?: ToolActivityContent[]
   locations?: { path: string; line?: number }[]
+}
+
+export function mergeToolActivity(previous: BackendToolActivity | undefined, patch: BackendToolActivity): BackendToolActivity {
+  const { outputDelta, ...fields } = patch
+  const activity = { ...previous, ...fields }
+  if (previous?.outputDetails || patch.outputDetails || outputDelta !== undefined) {
+    activity.outputDetails = { ...previous?.outputDetails, ...patch.outputDetails }
+    if (outputDelta !== undefined) {
+      activity.outputDetails.text = [(previous?.outputDetails?.text?.join('') ?? '') + outputDelta]
+    }
+  }
+  return activity
 }
 
 type NativeCall = { name: string; args: Record<string, unknown> }
@@ -67,7 +80,7 @@ export function trackToolActivity(
         return
       }
       if (mirrored.has(activity.id)) return
-      const merged = { ...activities.get(activity.id), ...activity }
+      const merged = mergeToolActivity(activities.get(activity.id), activity)
       activities.set(activity.id, merged)
       if (compatibility.isMcpToolActivity(merged, bridge)) {
         if (match(merged)) return

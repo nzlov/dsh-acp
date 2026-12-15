@@ -56,6 +56,11 @@ test('feeds the same ACP command lifecycle into native Chat and Trajectory tool 
     assert.equal(settled.data.root.callTime, 100)
     assert.equal(settled.data.root.time, 150)
     assert.deepEqual(settled.data.root.content, [{ type: 'text', text: 'fixture\n[exit code: 0]' }])
+    const unknownExit = assemble(kind, [started, activityEvent(15, {
+      status: 'completed', output: 'fixture',
+    })])
+    assert.equal(unknownExit.data.root.name, 'bash')
+    assert.deepEqual(unknownExit.data.root.content, [{ type: 'text', text: 'fixture\n[exit code: null]' }])
   }
 })
 

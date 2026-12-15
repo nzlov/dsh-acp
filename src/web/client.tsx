@@ -12,6 +12,7 @@ import { optionRemote, quotaSelectionChanged } from '../dsh/options-remote.js'
 import { ACP_SETTINGS_REMOTE_NAME, acpSettingsListResponseSchema, acpSettingsRemoteDescriptor } from '../dsh/settings-remote.js'
 import type { AcpSettingsActions } from './settings-section.js'
 import { registerToolActivity } from './tool-activity-client.js'
+import { hideToolReceipts } from './tool-receipt-visibility.js'
 import {
   findGeminiSummary, isFiveHourBucket, isGeminiQuotaGroup, isWeeklyBucket, quotaTone,
   type QuotaBucket, type QuotaTone, type QuotaView,
@@ -252,6 +253,7 @@ export async function apply(context: Context): Promise<void> {
   ctx.inject(['remote.acpQuota'], scope => registerQuota(scope as ClientContext, modelDirectories))
   ctx.inject([`remote.${ACP_SETTINGS_REMOTE_NAME}`], scope => registerAcpSettings(scope as ClientContext))
   ctx.inject(['uiConversation'], scope => registerToolActivity(scope.uiConversation))
+  ctx.effect(() => document.body && hideToolReceipts(document.body), 'dsh-acp: hide tool receipts in chat')
 }
 
 function registerAcpSettings(ctx: ClientContext): void {

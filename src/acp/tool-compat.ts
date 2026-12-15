@@ -1,4 +1,4 @@
-import type { BackendToolActivity, BackendToolCompatibility, ToolActivityContent } from '../tools/tool-activity.js'
+import { mergeToolActivity, type BackendToolActivity, type BackendToolCompatibility, type ToolActivityContent } from '../tools/tool-activity.js'
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -147,6 +147,15 @@ function normalizeToolActivity(update: unknown, agyCommands: Set<string>): Backe
     activity.output = fields.rawOutput
     activity.outputDetails = outputDetails(fields.rawOutput, agyCommands.has(id))
   }
+  const metadata = record(fields._meta)
+  const terminalOutput = record(metadata?.terminal_output_delta ?? metadata?.terminal_output)
+  if (terminalOutput?.terminal_id === id && typeof terminalOutput.data === 'string') {
+    activity.outputDelta = terminalOutput.data
+  }
+  const terminalExit = record(metadata?.terminal_exit)
+  if (terminalExit?.terminal_id === id) {
+    activity.outputDetails = { ...activity.outputDetails, ...outputDetails(terminalExit, false) }
+  }
   const content = normalizeContent(fields.content)
   if (content !== undefined) activity.content = content
   if (Array.isArray(fields.locations)) {
@@ -179,7 +188,7 @@ export function collectAcpToolActivities(updates: readonly unknown[]): BackendTo
   const byId = new Map<string, BackendToolActivity>()
   for (const update of updates) {
     const activity = normalize(update)
-    if (activity) byId.set(activity.id, { ...byId.get(activity.id), ...activity })
+    if (activity) byId.set(activity.id, mergeToolActivity(byId.get(activity.id), activity))
   }
   return [...byId.values()]
 }

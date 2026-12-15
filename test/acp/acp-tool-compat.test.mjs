@@ -67,6 +67,17 @@ test('normalizes Codex command arguments, working directory, streams and zero ex
 
   const stopped = normalize(toolPatch('codex-command', { status: 'failed', rawOutput: { signal: 'SIGTERM' } }))
   assert.equal(stopped.outputDetails.signal, 'SIGTERM')
+
+  const [streamed] = collectAcpToolActivities([
+    toolCall('terminal', { kind: 'execute', rawInput }),
+    toolPatch('terminal', { _meta: { terminal_output_delta: { terminal_id: 'terminal', data: 'par' } } }),
+    toolPatch('terminal', { _meta: { terminal_output_delta: { terminal_id: 'terminal', data: 'tial\n' } } }),
+    toolPatch('terminal', { _meta: { terminal_output_delta: { terminal_id: 'other', data: 'unrelated' } } }),
+    toolPatch('terminal', {
+      status: 'completed', _meta: { terminal_exit: { terminal_id: 'terminal', exit_code: 0 } },
+    }),
+  ])
+  assert.deepEqual(streamed.outputDetails, { text: ['partial\n'], exitCode: 0 })
 })
 
 test('derives AGY exit status when only the first update contains the command', () => {
