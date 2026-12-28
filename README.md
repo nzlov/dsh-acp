@@ -4,7 +4,7 @@
 
 ## 安装
 
-支持 DSH `0.2.2-rc.5`、`0.3.0-rc.1` 和 `0.3.0-rc.2`，Node.js 版本以所用 DSH 版本的要求为准。
+支持 DSH `>=0.2.2-rc.5`（已验证 `0.4.0-rc.1`），Node.js 版本以所用 DSH 版本的要求为准。
 
 ```sh
 dsh plugin --profile web add @nzlov/dsh-acp

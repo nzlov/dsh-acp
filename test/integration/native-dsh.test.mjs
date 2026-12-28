@@ -469,14 +469,24 @@ test('stock DSH commits native tool events and preserves one session through ACP
     const prompt = continuation.at(-1)
 
     const parentEvents = restored.agent.session.snapshotEvents()
-    const inheritedEventCount = parentEvents.findLast(event => event.type === 'turn/end').seq + 1
-    const child = await createDshAgent(restarted, {
-      sessionId: 'session-acp-fork-fixture',
-      meta: { cwd: directory, parentSession: sessionId, isSeeded: true, origin: 'subagent', delegationDepth: 1 },
-      seed: parentEvents.slice(0, inheritedEventCount),
-      inheritedEventCount,
-      agentOptions: codex,
-    })
+    const forkSeq = parentEvents.findLast(event => event.type === 'turn/end').seq
+    const inheritedEventCount = forkSeq + 1
+    const forkMeta = { cwd: directory, parentSession: sessionId, isSeeded: true, origin: 'subagent', delegationDepth: 1 }
+    const child = typeof restarted.agents.createFromData === 'function'
+      ? await restarted.agents.createFromData(
+        await restored.agent.session.readonlyView().fork('session-acp-fork-fixture', {
+          at: forkSeq,
+          meta: forkMeta,
+        }),
+        { agentOptions: codex },
+      )
+      : await createDshAgent(restarted, {
+        sessionId: 'session-acp-fork-fixture',
+        meta: forkMeta,
+        seed: parentEvents.slice(0, inheritedEventCount),
+        inheritedEventCount,
+        agentOptions: codex,
+      })
     // DSH enqueues the initial delegation with the same source as direct user input.
     const delegation = 'perform the initial delegated task in the forked child'
     await run(child.agent, delegation)

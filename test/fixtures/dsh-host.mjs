@@ -9,10 +9,16 @@ const toolRegistryPackages = {
 
 export function useDshHost(hostLocation) {
   const requireHost = createRequire(hostLocation)
-  const hasSeparateSessionStore = requireHost(hostLocation).version.startsWith('0.3.')
   return name => {
-    const installedName = hasSeparateSessionStore ? toolRegistryPackages[name] ?? name : name
-    return import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + installedName)).href)
+    const mapped = toolRegistryPackages[name]
+    if (mapped) {
+      try {
+        return import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + mapped)).href)
+      } catch (error) {
+        if (error?.code !== 'MODULE_NOT_FOUND') throw error
+      }
+    }
+    return import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + name)).href)
   }
 }
 
