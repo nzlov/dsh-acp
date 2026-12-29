@@ -20,6 +20,7 @@ import { openChildSessionStore } from './session/child-sessions.js'
 import { openContinuationStore } from './session/continuation-store.js'
 import { openRestartRecovery, type RestartRecovery } from './session/restart-recovery.js'
 import { installToolReceipts } from './session/tool-receipt.js'
+import { installSteering } from './session/steering.js'
 import { acpContextProjection } from './usage/context-projection.js'
 import { acpCostProjection } from './usage/live-usage.js'
 
@@ -31,6 +32,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const hasStorage = ctx.get('storageDomain') !== undefined
   const adapter = new AcpAdapter(ctx, hasStorage ? { ...config, agents: [] } : config)
   installToolReceipts(ctx, adapter.router)
+  installSteering(ctx, adapter.router)
   let registrationHandle: AdapterRegistrationHandle | undefined
   function syncLlmProviders(activeProviders: string[]) {
     if (registrationHandle) registrationHandle.replace(activeProviders)

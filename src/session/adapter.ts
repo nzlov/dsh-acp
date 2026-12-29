@@ -905,6 +905,7 @@ export class AcpAdapter extends LlmAdapter {
         run.flushRequestUsage = flushRequestUsage
         pending.resolve(await this.toolResult(result, run))
         run.waiting = undefined
+        run.interruptIfReady()
       }
 
       for (;;) {
@@ -956,6 +957,7 @@ export class AcpAdapter extends LlmAdapter {
         if (event.type === 'request-usage') {
           const usage = takeUsage(pending?.total, pending?.responseModel)
           if (usage) yield usage
+          if (resumed) active.interruptIfReady()
           continue
         }
         if (event.type === 'tool' && bridge) {
@@ -997,7 +999,8 @@ export class AcpAdapter extends LlmAdapter {
         if (promptUsage) yield promptUsage
         // Keep the original ACP prompt alive while a native tool is returning.
         // Once it completes, deliver messages that DSH admitted during the pause.
-        if (event.response.stopReason === 'end_turn' && host && run.session) {
+        const canContinue = event.response.stopReason === 'end_turn' || event.steered
+        if (canContinue && host && run.session) {
           const active = run
           const session = run.session
           const sample = session.contextUsage() ?? (!run.compacted ? run.previousUsage : undefined)
@@ -1048,9 +1051,9 @@ export class AcpAdapter extends LlmAdapter {
             },
           }),
         })
-        if (id !== undefined && run.submitted && event.response.stopReason === 'end_turn'
+        if (id !== undefined && run.submitted && canContinue
           && this.routes.get(request.provider) === route) this.router.keep(id, run)
-        yield { type: 'finish', reason: finishReason(event.response), replayState: { response: trace } }
+        yield { type: 'finish', reason: finishReason(event.response, event.steered), replayState: { response: trace } }
         return
       }
     } catch (error) {

@@ -1,7 +1,7 @@
 import type { PromptResponse, SessionUpdate } from '@agentclientprotocol/sdk'
 import { LlmError, type FinishReason, type StreamChunk } from '@deepseek-ai/dsh-llm'
 
-export function finishReason(response: PromptResponse): FinishReason {
+export function finishReason(response: PromptResponse, steered = false): FinishReason {
   switch (response.stopReason) {
     case 'end_turn':
     case 'refusal':
@@ -9,6 +9,7 @@ export function finishReason(response: PromptResponse): FinishReason {
     case 'max_tokens':
       return { kind: 'max-tokens' }
     case 'cancelled':
+      if (steered) return { kind: 'stop' }
       return { kind: 'aborted', failure: new LlmError('ACP 回合已取消', 'UNKNOWN').failure }
     case 'max_turn_requests':
       return { kind: 'error', failure: new LlmError('ACP 底座达到本轮请求次数上限', 'UNKNOWN').failure }

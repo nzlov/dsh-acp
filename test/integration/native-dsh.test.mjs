@@ -922,6 +922,36 @@ async function createCompactFixture(t, { persist = false, usageOnlyOnFill = fals
   return { ctx, handle, agent, message, run, readRequests, readPressure, stock }
 }
 
+for (const reason of ['cancelled', 'end_turn']) {
+  test(`stock DSH delivers queued steer once after ACP returns ${reason}`, hostTestOptions, async t => {
+    const { agent, message, run, readRequests, stock } = await createCompactFixture(t)
+    const { createUserMessage } = await stock('dsh-llm')
+    const original = message('Wait for steer: ' + reason)
+    const pending = run(original)
+    try {
+      await t.waitFor(async () => assert.equal((await readRequests()).at(-1).promptText.at(-1), original.content[0].text))
+      const relay = () => createUserMessage({
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: 'session-parent' },
+        content: [{ type: 'text', text: '禁止停止' }],
+      })
+      agent.steer(relay())
+      agent.steer(relay())
+      agent.inject(message('Change direction.'))
+      await t.waitFor(async () => assert.equal((await readRequests()).filter(item => item.method === 'session/prompt').length, 2))
+      assert.equal((await pending).kind, 'completed')
+      const wire = await readRequests()
+      const prompts = wire.filter(item => item.method === 'session/prompt')
+      assert.equal(wire.filter(item => item.method === 'session/cancel').length, 1)
+      assert.equal(prompts[1].sessionId, prompts[0].sessionId)
+      assert.deepEqual(prompts[1].promptText, ['禁止停止', '禁止停止', 'Change direction.'])
+      assert.equal(agent.session.snapshotEvents().filter(event => event.type === 'turn/start').length, 1)
+    } finally {
+      if (agent.status === 'running') agent.cancel({ kind: 'user' })
+      await pending
+    }
+  })
+}
+
 test('stock DSH compacts ACP context before sending the next input and enforces request limits', hostTestOptions, async t => {
   const { agent, run, readRequests } = await createCompactFixture(t)
   const readPrompts = async () => (await readRequests()).filter(event => event.method === 'session/prompt')

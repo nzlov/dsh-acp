@@ -255,6 +255,14 @@ async function request(method, params) {
         chunk('agent_message_chunk', backend + ' reply')
         return { stopReason: 'end_turn' }
       }
+      const steer = supportsCompact && /^Wait for steer: (cancelled|end_turn)$/.exec(promptText.at(-1))
+      if (steer) {
+        await saveSession(compactUsed)
+        const pending = Promise.withResolvers()
+        note = () => pending.resolve({ stopReason: steer[1] })
+        await record({ method, sessionId, effort, promptText })
+        return await pending.promise
+      }
       await record({ method, sessionId, effort, promptText, ...(backend === 'codex' && { fast, collaborationMode }) })
       if (usageMode === 'billing' && promptText.some(text => text === '/review' || text === 'review billed output')) {
         const command = promptText.includes('/review')

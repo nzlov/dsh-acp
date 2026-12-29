@@ -20,7 +20,7 @@ export type TurnEvent =
   | { type: 'update'; update: SessionUpdate }
   | { type: 'tool'; call: PendingTool }
   | { type: 'request-usage' }
-  | { type: 'done'; response: BackendPromptResponse; output: SessionUpdate[] }
+  | { type: 'done'; response: BackendPromptResponse; output: SessionUpdate[]; steered: boolean }
   | { type: 'error'; error: unknown }
 
 class Mailbox {
@@ -77,6 +77,12 @@ export class ActiveTurn {
   private readonly events = new Mailbox()
   private usageQueued = false
   private readonly pending = new Set<PendingTool>()
+  private currentPrompt?: {
+    controller: AbortController
+    inputIds: Set<string>
+    steerIds: Set<string>
+  }
+  private readonly earlySteers = new Set<string>()
 
   constructor(
     readonly provider: string,
@@ -114,12 +120,38 @@ export class ActiveTurn {
     })
   }
 
+  steer(id: string): void {
+    const prompt = this.currentPrompt
+    if (this.signal.aborted || this.deliveredInputs.has(id) || prompt?.inputIds.has(id)) return
+    if (!prompt) {
+      this.earlySteers.add(id)
+      return
+    }
+    if (prompt.steerIds.has(id)) return
+    prompt.steerIds.add(id)
+    this.interruptIfReady()
+  }
+
+  interruptIfReady(): void {
+    const prompt = this.currentPrompt
+    // pending also covers calls in the mailbox before stream() exposes them to DSH.
+    if (!prompt || prompt.controller.signal.aborted || !prompt.steerIds.size
+      || this.signal.aborted || this.waiting || this.receipt || this.pending.size) return
+    prompt.controller.abort()
+  }
+
   prompt(
     request: GenerateOptions, messages: readonly RequestMessage[], input: ContentBlock[],
     approve: TurnCallbacks['approve'], confirm: () => Promise<void>,
   ): void {
     this.signal.throwIfAborted()
     if (!this.session) throw new Error('ACP 会话未建立')
+    const prompt: NonNullable<ActiveTurn['currentPrompt']> = {
+      controller: new AbortController(),
+      inputIds: new Set(messages.flatMap(message => message.id ? [message.id] : [])),
+      steerIds: new Set(),
+    }
+    this.currentPrompt = prompt
     this.promptUsage = undefined
     this.promptRequests = new PromptRequestUsage()
     this.bridgeActivities.clear()
@@ -172,8 +204,11 @@ export class ActiveTurn {
           this.events.send({ type: 'error', error })
         }
       },
-    }, this.signal).then(async response => {
-      if (response.stopReason !== 'cancelled') {
+    }, this.signal, prompt.controller.signal).then(async response => {
+      this.currentPrompt = undefined
+      this.signal.throwIfAborted()
+      const steered = prompt.controller.signal.aborted && response.stopReason === 'cancelled'
+      if (response.stopReason !== 'cancelled' || steered) {
         this.submitted = request
         for (const message of messages) {
           if (!message.id) continue
@@ -183,11 +218,14 @@ export class ActiveTurn {
         await confirm()
       }
       clearTimeout(timer)
-      this.events.send({ type: 'done', response, output })
+      this.events.send({ type: 'done', response, output, steered })
     }).catch(error => {
+      this.currentPrompt = undefined
       flush()
       this.events.send({ type: 'error', error })
     })
+    for (const id of this.earlySteers) this.steer(id)
+    this.earlySteers.clear()
   }
 
   bridgeActivity(

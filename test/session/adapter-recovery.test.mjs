@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { AcpAdapter } from '../../lib/session/adapter.js'
+import { ActiveTurn } from '../../lib/session/turn.js'
+import { installSteering } from '../../lib/session/steering.js'
 
 const provider = 'acp-fixture'
 const model = 'fixture'
@@ -61,7 +63,7 @@ function fixture(backend, { modelId = model, config = agentConfig() } = {}) {
     agents: [config], startupTimeoutMs: 30_000,
   })
   if (backend) adapter.routes.get(provider).backend = backend
-  return { adapter, session, agent, request: { ...selection, sessionId }, warnings }
+  return { adapter, session, agent, context, request: { ...selection, sessionId }, warnings }
 }
 
 function remote(id, prompt) {
@@ -218,6 +220,221 @@ for (const resumed of [true, false]) {
       assert.match(context.text, /^DSH 会话交接\n[\s\S]*第 1 轮执行结果未知/u)
       assert.match(context.text, /用户原话[^\n]*\nThe backend acknowledged this action\./u)
     }
+  })
+}
+
+function installInbox({ context, agent, adapter }) {
+  let inserted
+  agent.status = 'running'
+  agent.inbox = { nextStep: [] }
+  agent.inject = message => {
+    agent.inbox.nextStep.push(message)
+    inserted({ agent, message })
+  }
+  installSteering({ ...context, on(name, listener) {
+    assert.equal(name, 'agent/inbox/inserted')
+    inserted = listener
+  } }, adapter.router)
+  return message => inserted({ agent, message })
+}
+
+test('only current next-step steer IDs can interrupt, and queued tool calls postpone cancellation', async t => {
+  const ready = Promise.withResolvers()
+  const peer = remote('filter', async (prompt, callbacks, signal, promptSignal) => {
+    ready.resolve(promptSignal)
+    await new Promise(resolve => promptSignal.addEventListener('abort', resolve))
+    return { stopReason: 'cancelled' }
+  })
+  const host = fixture({ fingerprint: 'fixture', toolCompatibility: {}, cachedContextWindow: () => undefined, open: async () => peer })
+  const { adapter, agent, session, request } = host
+  t.after(() => adapter.router.dispose())
+  const insert = installInbox(host)
+  const original = user('one', 'Same text')
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', {})
+  session.append('user/message', original)
+  const stream = collect(adapter.stream({ ...request, messages: [original] }))
+  const signal = await ready.promise
+  const run = adapter.router.get(agent.id)
+  run.deliveredInputs.add('old')
+  agent.inject(user('old', 'Old'))
+  agent.inject(original)
+  insert(user('next-turn', 'Later'))
+  for (const source of ['acp-tool-results', 'schedule', 'acp-recovery', 'goal', 'acp-command']) {
+    agent.inject(user(source, source, source))
+  }
+  agent.inject(user('removed', 'Stopped child', 'subagent-settled'))
+  agent.inbox.nextStep.pop()
+  await Promise.resolve()
+  assert.equal(signal.aborted, false)
+  agent.model.current().reasoningEffort = 'high'
+  agent.inject(user('wrong-route', 'Another route'))
+  await Promise.resolve()
+  assert.equal(signal.aborted, false)
+  delete agent.model.current().reasoningEffort
+  agent.inject(user('two', 'Same text', 'user-question-reply'))
+  const result = run.dispatch('queued', {})
+  await Promise.resolve()
+  assert.equal(signal.aborted, false)
+  const chunks = await stream
+  assert.equal(chunks.at(-1).reason.kind, 'tool-calls')
+  const tool = { role: 'tool', source: { kind: 'tool', callId: run.waiting.id }, content: [{ type: 'text', text: 'ok' }] }
+  session.append('step/start', {})
+  const finish = (await collect(adapter.stream({ ...request, messages: [original, tool] }))).at(-1)
+  assert.equal((await result).content[0].text, 'ok')
+  assert.equal(signal.aborted, true)
+  assert.equal(finish.reason.kind, 'stop')
+  assert.equal(finish.replayState.response.stopReason, 'cancelled')
+  assert.ok(run.deliveredInputs.has(original.id))
+})
+
+test('steer between prompts interrupts only if the next prompt omits the new message', async t => {
+  const run = new ActiveTurn(provider, model, undefined, 1, new AbortController().signal)
+  t.after(() => run.close())
+  const signals = []
+  run.session = remote('between', async (_, callbacks, signal, promptSignal) => {
+    signals.push(promptSignal)
+    return { stopReason: 'end_turn' }
+  })
+  const send = async id => {
+    const input = user(id, id)
+    run.prompt({}, [input], input.content, undefined, async () => {})
+    assert.equal((await run.next()).type, 'done')
+  }
+  await send('first')
+  run.steer('included')
+  await send('included')
+  run.steer('queued')
+  await send('already-prepared')
+  await send('queued')
+  assert.deepEqual(signals.map(signal => signal.aborted), [false, false, true, false])
+})
+
+test('steer during startup waits for prompt dispatch and cannot confirm a failed transport', async t => {
+  const peer = remote('failure', async (prompt, callbacks, signal, promptSignal) => {
+    assert.equal(promptSignal.aborted, false)
+    await new Promise(resolve => promptSignal.addEventListener('abort', resolve))
+    throw new Error('transport disconnected')
+  })
+  const host = fixture({
+    fingerprint: 'fixture', toolCompatibility: {}, cachedContextWindow: () => undefined,
+    async open() {
+      agent.inject(user('early', 'Change course'))
+      return peer
+    },
+  })
+  const { adapter, agent, session, request } = host
+  t.after(() => adapter.router.dispose())
+  installInbox(host)
+  const input = user('one', 'First')
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', {})
+  session.append('user/message', input)
+  const stream = collect(adapter.stream({ ...request, messages: [input] }))
+  const run = adapter.router.get(agent.id)
+  const finish = (await stream).at(-1)
+  assert.equal(finish.reason.kind, 'error')
+  assert.match(JSON.stringify(finish.reason), /transport disconnected/)
+  assert.equal(run.submitted, undefined)
+  assert.equal(run.deliveredInputs.size, 0)
+})
+
+test('a user stop racing steer sends one stdio cancellation and leaves delivery unconfirmed', { timeout: 10000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-steer-cancel-'))
+  const host = fixture(undefined, {
+    modelId: 'codex-model', config: agentConfig('fixture', { args: [mockAcp, 'codex', directory, 'trace-continuation'] }),
+  })
+  const { adapter, session, agent, request } = host
+  t.after(async () => {
+    await adapter.router.dispose()
+    await rm(directory, { recursive: true, force: true })
+  })
+  installInbox(host)
+  const input = user('one', 'cancel me')
+  const controller = new AbortController()
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', {})
+  session.append('user/message', input)
+  const wire = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+  const stream = collect(adapter.stream({ ...request, messages: [input], signal: controller.signal }))
+  await t.waitFor(async () => assert.equal((await wire()).at(-1).method, 'session/prompt'))
+  const run = adapter.router.get(agent.id)
+  agent.inject(user('two', 'Interrupt', 'subagent-settled'))
+  await Promise.resolve()
+  controller.abort()
+  await assert.rejects(stream, { name: 'AbortError' })
+  assert.equal((await wire()).filter(item => item.method === 'session/cancel').length, 1)
+  assert.equal(run.submitted, undefined)
+  assert.equal(run.deliveredInputs.size, 0)
+})
+
+for (const pause of ['waiting', 'tool', 'request-usage', 'done']) {
+  test(`steer during ${pause} preserves the handoff and submits only new inputs`, { timeout: 5000 }, async t => {
+    const prompts = []
+    const order = []
+    const requests = ['a', 'b'].map(requestId => ({
+      requestId, granularity: 'request', usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
+      ...(requestId === 'a' && { continuation: { nextRequestId: 'b', toolCallIds: ['external'] } }),
+    }))
+    const peer = remote('steer', async (prompt, callbacks, signal, promptSignal) => {
+      prompts.push(prompt)
+      assert.equal(promptSignal.aborted, false)
+      if (prompts.length > 1) return { stopReason: 'end_turn' }
+      const cancelled = Promise.withResolvers()
+      promptSignal.addEventListener('abort', () => {
+        order.push('cancel')
+        cancelled.resolve({ stopReason: 'cancelled' })
+      })
+      if (pause === 'done') return { stopReason: 'end_turn', requests }
+      if (pause !== 'request-usage') {
+        const result = adapter.router.get(agent.id).dispatch('fixture_native', {})
+        if (pause === 'tool') callbacks.requestUsage(requests)
+        assert.equal((await result).content[0].text, 'success')
+      } else callbacks.requestUsage(requests)
+      return cancelled.promise
+    })
+    const host = fixture({ fingerprint: 'fixture', toolCompatibility: {}, cachedContextWindow: () => undefined, open: async () => peer })
+    const { adapter, session, agent, request } = host
+    t.after(() => adapter.router.dispose())
+    installInbox(host)
+    const input = user('original', 'Initial request')
+    const steer = user('more', 'Change course', 'agent-message')
+    const messages = [input]
+    let step = 0
+    const advance = async () => {
+      session.append('step/start', { step: ++step })
+      for (const message of agent.inbox.nextStep.splice(0)) {
+        messages.push(message)
+        session.append('user/message', message)
+      }
+      return collect(adapter.stream({ ...request, messages: [...messages] }))
+    }
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', input)
+    let chunks = await advance()
+    const run = adapter.router.get(agent.id)
+    assert.ok(run, JSON.stringify(chunks))
+    if (pause !== 'waiting') assert.equal(run.receipt?.event.type, pause)
+    agent.inject(steer)
+    agent.inject(steer)
+    await Promise.resolve()
+    assert.deepEqual(order, [])
+    if (pause !== 'waiting') chunks = await advance()
+    if (pause === 'waiting' || pause === 'tool') {
+      assert.equal(chunks.at(-1).reason.kind, 'tool-calls')
+      assert.deepEqual(order, [])
+      const resolve = run.waiting.resolve
+      run.waiting.resolve = result => {
+        resolve(result)
+        order.push('resolve')
+      }
+      messages.push({ id: 'result', role: 'tool', source: { kind: 'tool', callId: run.waiting.id },
+        content: [{ type: 'text', text: 'success' }] })
+      chunks = await advance()
+    }
+    assert.equal(chunks.at(-1).reason.kind, 'stop', JSON.stringify(chunks))
+    assert.deepEqual(order, pause === 'done' ? [] : pause === 'request-usage' ? ['cancel'] : ['resolve', 'cancel'])
+    assert.deepEqual(prompts, [input.content, steer.content])
   })
 }
 

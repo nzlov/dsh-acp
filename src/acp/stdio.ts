@@ -639,7 +639,7 @@ class StdioSession implements BackendSession {
     }
   }
 
-  async prompt(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal): Promise<BackendPromptResponse> {
+  async prompt(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal, promptSignal?: AbortSignal): Promise<BackendPromptResponse> {
     signal.throwIfAborted()
     if (this.peer.callbacks || this.headlessAbort) throw new Error('ACP 会话已在处理输入')
     if (this.config.maxPromptRequestBytes !== undefined || this.maxTextCharacters !== undefined) {
@@ -681,10 +681,6 @@ class StdioSession implements BackendSession {
         callbacks.update(update)
       },
     }
-    const cancel = () => {
-      void this.peer.connection.agent.notify('session/cancel', { sessionId: this.id }).catch(() => {})
-    }
-    signal.addEventListener('abort', cancel, { once: true })
     try {
       const requestId = this.peer.promptRequestId()
       const trace = this.agentName === codexAgentName ? await this.peer.requestUsage?.begin(this.id, signal) : undefined
@@ -692,8 +688,23 @@ class StdioSession implements BackendSession {
         live = observeCodexRequestUsage(trace, () => [...tools.values()], callbacks.requestUsage, signal)
         this.sampleRequestUsage = live.sampleForTool
       }
-      const response = await interruptible(() => this.peer.request('session/prompt', { sessionId: this.id, prompt: input }), signal)
-        .finally(() => live?.close())
+      let cancelSent = false
+      const cancel = () => {
+        if (cancelSent || this.acpClosed) return
+        cancelSent = true
+        void this.peer.connection.agent.notify('session/cancel', { sessionId: this.id }).catch(() => {})
+      }
+      const response = await interruptible(() => {
+        const pending = this.peer.request('session/prompt', { sessionId: this.id, prompt: input })
+        signal.addEventListener('abort', cancel, { once: true })
+        if (promptSignal?.aborted) cancel()
+        else promptSignal?.addEventListener('abort', cancel, { once: true })
+        return pending
+      }, signal).finally(() => {
+        signal.removeEventListener('abort', cancel)
+        promptSignal?.removeEventListener('abort', cancel)
+        live?.close()
+      })
       const responseModel = this.agentName === codexAgentName && codexResponseModel(response._meta)
       const observedTools = tools.size > 0 ? [...tools.values()] : undefined
       const cancelled = response.stopReason === 'cancelled'
@@ -709,7 +720,6 @@ class StdioSession implements BackendSession {
         ...(requests?.length && { requests }),
       }
     } finally {
-      signal.removeEventListener('abort', cancel)
       this.sampleRequestUsage = undefined
       this.peer.callbacks = undefined
     }
