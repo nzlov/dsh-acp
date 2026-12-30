@@ -18,16 +18,16 @@ async function mockPath(t, names) {
   return cwd
 }
 
-test('discovers the five built-in ACP clients with their command arguments and hints', async t => {
+test('discovers the five built-in ACP clients with their command arguments', async t => {
   const commands = ['codex-acp', 'agy', 'claude-agent-acp', 'opencode', 'pi-acp']
   const cwd = await mockPath(t, [...commands, 'claude-code-acp', 'openma-pi-acp'].map(nativeExecutable))
   const agents = discoverBuiltinAcpAgents({ env: { PATH: cwd }, cwd })
   assert.deepEqual(agents, [
-    { id: 'codex', displayName: 'Codex', args: [], candidateCommands: ['codex-acp'], needsPermissionMappingHint: false },
-    { id: 'agy', displayName: 'Antigravity', args: ['acp'], candidateCommands: ['agy'], needsPermissionMappingHint: false },
-    { id: 'claude', displayName: 'Claude', args: [], candidateCommands: ['claude-agent-acp', 'claude-code-acp'], needsPermissionMappingHint: true },
-    { id: 'opencode', displayName: 'OpenCode', args: ['acp'], candidateCommands: ['opencode'], needsPermissionMappingHint: true },
-    { id: 'pi', displayName: 'Pi', args: [], candidateCommands: ['pi-acp', 'openma-pi-acp'], needsPermissionMappingHint: true },
+    { id: 'codex', displayName: 'Codex', args: [], candidateCommands: ['codex-acp'] },
+    { id: 'agy', displayName: 'Antigravity', args: ['acp'], candidateCommands: ['agy'] },
+    { id: 'claude', displayName: 'Claude', args: [], candidateCommands: ['claude-agent-acp', 'claude-code-acp'] },
+    { id: 'opencode', displayName: 'OpenCode', args: ['acp'], candidateCommands: ['opencode'] },
+    { id: 'pi', displayName: 'Pi', args: [], candidateCommands: ['pi-acp', 'openma-pi-acp'] },
   ].map((agent, index) => ({
     ...agent, detected: true, command: commands[index], resolvedPath: join(cwd, nativeExecutable(commands[index])),
   })))

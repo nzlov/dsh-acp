@@ -11,7 +11,6 @@ export interface BuiltinAcpDiscoverySpec {
   id: BuiltinAcpAgentId
   displayName: string
   candidates: readonly BuiltinAcpCandidate[]
-  needsPermissionMappingHint: boolean
 }
 
 export interface DiscoveredAcpAgent {
@@ -22,25 +21,24 @@ export interface DiscoveredAcpAgent {
   resolvedPath?: string
   args: string[]
   candidateCommands: string[]
-  needsPermissionMappingHint: boolean
 }
 
 export const BUILTIN_ACP_DISCOVERY_SPECS: readonly BuiltinAcpDiscoverySpec[] = [
   { id: 'codex', displayName: 'Codex', candidates: [
     { command: 'codex-acp', args: [] },
-  ], needsPermissionMappingHint: false },
+  ] },
   { id: 'agy', displayName: 'Antigravity', candidates: [
     { command: 'agy', args: ['acp'] },
-  ], needsPermissionMappingHint: false },
+  ] },
   { id: 'claude', displayName: 'Claude', candidates: [
     { command: 'claude-agent-acp', args: [] }, { command: 'claude-code-acp', args: [] },
-  ], needsPermissionMappingHint: true },
+  ] },
   { id: 'opencode', displayName: 'OpenCode', candidates: [
     { command: 'opencode', args: ['acp'] },
-  ], needsPermissionMappingHint: true },
+  ] },
   { id: 'pi', displayName: 'Pi', candidates: [
     { command: 'pi-acp', args: [] }, { command: 'openma-pi-acp', args: [] },
-  ], needsPermissionMappingHint: true },
+  ] },
 ]
 
 export function discoverBuiltinAcpAgents(options?: {
@@ -48,8 +46,8 @@ export function discoverBuiltinAcpAgents(options?: {
   platform?: NodeJS.Platform
   cwd?: string
 }): DiscoveredAcpAgent[] {
-  return BUILTIN_ACP_DISCOVERY_SPECS.map(({ id, displayName, candidates, needsPermissionMappingHint }) => {
-    const agent = { id, displayName, candidateCommands: candidates.map(({ command }) => command), needsPermissionMappingHint }
+  return BUILTIN_ACP_DISCOVERY_SPECS.map(({ id, displayName, candidates }) => {
+    const agent = { id, displayName, candidateCommands: candidates.map(({ command }) => command) }
     for (const { command, args } of candidates) {
       const resolvedPath = resolveCommandInPath(command, options)
       if (resolvedPath !== null) return { ...agent, detected: true, command, resolvedPath, args: [...args] }

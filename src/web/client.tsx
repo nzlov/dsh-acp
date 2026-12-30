@@ -260,6 +260,7 @@ function registerAcpSettings(ctx: ClientContext): void {
   const methods = acpSettingsRemoteDescriptor.methods
   const actions: AcpSettingsActions = {
     list: signal => unwrapRemote(methods['acpSettings/list'].invoke(ctx.remote, {}, signal)),
+    refreshModels: (id, signal) => unwrapRemote(methods['acpSettings/refreshModels'].invoke(ctx.remote, { id }, signal)),
     rescan: signal => unwrapRemote(methods['acpSettings/rescan'].invoke(ctx.remote, {}, signal)),
     setPromptInjection: (enabled, signal) =>
       unwrapRemote(methods['acpSettings/setPromptInjection'].invoke(ctx.remote, { enabled }, signal)),

@@ -21,6 +21,7 @@ const { Button, IconRefreshOutlineRegular, Modal, Switch } = primitives as typeo
 
 export interface AcpSettingsActions {
   list(signal: AbortSignal): Promise<AcpSettingsListResponse>
+  refreshModels(id: string, signal: AbortSignal): Promise<number>
   rescan(signal: AbortSignal): Promise<AcpSettingsListResponse>
   setPromptInjection(enabled: boolean, signal: AbortSignal): Promise<AcpSettingsListResponse>
   save(input: AcpManagedAgentSaveInput, signal: AbortSignal): Promise<AcpSettingsListResponse>
@@ -39,7 +40,6 @@ const card: CSSProperties = {
   borderRadius: 'var(--dsw-radius-xl)', background: 'var(--dsw-alias-settings-card-fill)',
 }
 const secondary: CSSProperties = { margin: 0, color: 'var(--dsw-alias-label-secondary)', fontSize: 13, overflowWrap: 'anywhere' }
-const warning: CSSProperties = { ...secondary, color: 'var(--dsw-alias-state-warn-label)' }
 const errorStyle: CSSProperties = { ...secondary, color: 'var(--dsw-alias-state-error-primary)' }
 const heading: CSSProperties = { margin: 0, fontSize: 16, fontWeight: 500 }
 const subheading: CSSProperties = { ...heading, fontSize: 14 }
@@ -49,11 +49,6 @@ const control: CSSProperties = {
   background: 'var(--dsw-alias-settings-card-fill)', color: 'var(--dsw-alias-label-primary)',
 }
 const sourceLabels = { builtin: '内置扫描', config: '配置文件', custom: '自定义' }
-const permissionHint = '默认受限权限需要配置 permissionOptions，将 DSH 权限映射到该程序的 ACP 选项，或在 DSH 会话中切换到「完全放行」。'
-
-function shouldShowPermissionHint(command: string, needsHint = true): boolean {
-  return needsHint && !/(?:^|[\\/])(?:openma-)?pi-acp(?:\.(?:com|exe|cmd|bat))?$/i.test(command.trim())
-}
 
 function parameters({ command, args, cwd, env, permissionOptions, contextWindows, maxPromptRequestBytes, maxPromptTextCharacters }: Agent) {
   return { command, args, cwd, env, permissionOptions, contextWindows, maxPromptRequestBytes, maxPromptTextCharacters }
@@ -73,6 +68,25 @@ export function AcpSettingsSection({ actions }: { actions: AcpSettingsActions })
   const [dialog, setDialog] = useState<Dialog>()
   const current = useRef<AbortController>()
 
+  const refreshing = useRef(new Map<string, AbortController>())
+  const [results, setResults] = useState(new Map<string, { pending?: boolean; count?: number; error?: string }>())
+
+  async function refreshModels(id: string) {
+    if (refreshing.current.has(id)) return
+    const controller = new AbortController()
+    refreshing.current.set(id, controller)
+    setResults(previous => new Map(previous).set(id, { pending: true }))
+    try {
+      const count = await actions.refreshModels(id, controller.signal)
+      if (!controller.signal.aborted) setResults(previous => new Map(previous).set(id, { count }))
+    } catch (reason) {
+      const error = reason instanceof Error ? reason.message : String(reason)
+      if (!controller.signal.aborted) setResults(previous => new Map(previous).set(id, { error }))
+    } finally {
+      refreshing.current.delete(id)
+    }
+  }
+
   const run = useCallback(async (operation: Operation, request: (signal: AbortSignal) => Promise<Snapshot>) => {
     if (current.current) return false
     const controller = new AbortController()
@@ -82,6 +96,15 @@ export function AcpSettingsSection({ actions }: { actions: AcpSettingsActions })
     try {
       const view = await request(controller.signal)
       if (controller.signal.aborted) return false
+      const { id } = operation
+      if (id) {
+        refreshing.current.get(id)?.abort()
+        setResults(previous => {
+          const next = new Map(previous)
+          next.delete(id)
+          return next
+        })
+      }
       setSnapshot(view)
       return true
     } catch (reason) {
@@ -100,6 +123,8 @@ export function AcpSettingsSection({ actions }: { actions: AcpSettingsActions })
   useEffect(() => {
     void run({ kind: 'load' }, actions.list)
     return () => {
+      for (const controller of refreshing.current.values()) controller.abort()
+      refreshing.current.clear()
       current.current?.abort()
       current.current = undefined
     }
@@ -112,6 +137,17 @@ export function AcpSettingsSection({ actions }: { actions: AcpSettingsActions })
     setFailure(undefined)
   }
   const remove = (agent: Agent) => run({ kind: 'remove', id: agent.id }, signal => actions.remove(agent.id, signal))
+
+  function refreshButton(agent: Agent) {
+    const result = results.get(agent.id)
+    return <>
+      <Button type="button" variant="outline" size="sm" disabled={busy || !agent.enabled || !!result?.pending}
+        icon={<IconRefreshOutlineRegular size={16} aria-hidden />}
+        onClick={() => { void refreshModels(agent.id) }}>{result?.pending ? '刷新中…' : '刷新模型'}</Button>
+      {result?.count !== undefined && <span role="status" style={secondary}>已刷新 {result.count} 个模型</span>}
+      {result?.error && <span role="alert" style={errorStyle}>{result.error}</span>}
+    </>
+  }
 
   function renderAgents(items: Agent[], empty: string) {
     if (items.length === 0) return <p style={secondary}>{empty}</p>
@@ -136,8 +172,8 @@ export function AcpSettingsSection({ actions }: { actions: AcpSettingsActions })
             <div>命令 <code>{agent.command || '—'}</code></div>
             <div>参数 <code>{JSON.stringify(agent.args)}</code></div>
           </div>
-          {shouldShowPermissionHint(agent.command, agent.needsPermissionMappingHint) && <p style={warning}>{permissionHint}</p>}
           <div style={actionsRow}>
+            {refreshButton(agent)}
             <Button type="button" variant="outline" size="sm" disabled={busy}
               onClick={() => { setFailure(undefined); setDialog({ kind: 'edit', agent }) }}>编辑参数</Button>
             {agent.source === 'custom'
@@ -363,8 +399,6 @@ function AgentEditor({ agent, existingIds, busy, error, onClose, onSave }: {
               : <input {...props} readOnly={field === 'id' && Boolean(agent)} required={field === 'id' || field === 'command'}
                 data-modal-autofocus={field === (agent ? 'command' : 'id') ? '' : undefined}
                 inputMode={numeric ? 'numeric' : undefined} autoComplete="off" />}
-            {field === 'permissionOptions' && shouldShowPermissionHint(draft.command, agent?.needsPermissionMappingHint)
-              && <span style={warning}>{permissionHint}</span>}
             {problem && <span id={errorId} role="alert" style={errorStyle}>{problem}</span>}
           </label>
         })}

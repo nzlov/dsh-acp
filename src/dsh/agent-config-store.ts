@@ -15,7 +15,6 @@ export interface DiscoveredAcpAgentLike {
   resolvedPath?: string
   args: readonly string[]
   candidateCommands: readonly string[]
-  needsPermissionMappingHint: boolean
 }
 
 export interface AcpAgentSources {
@@ -59,14 +58,12 @@ export function resolveManagedAcpAgents({
     const overridden = Object.fromEntries(Object.entries(override ?? {}).filter(([, value]) => value !== undefined))
     const config = normalizeAgentConfig({ ...base, ...overridden })
     enabled = override?.enabled ?? enabled
-    const hasPermissionOptions = Object.keys(config.permissionOptions ?? {}).length > 0
     items.push({
       ...config, source, enabled,
       displayName: discovered?.displayName ?? id,
       ...(discovered && { detected: discovered.detected }),
       ...(discovered?.resolvedPath !== undefined && { resolvedPath: discovered.resolvedPath }),
       candidateCommands: [...(discovered?.candidateCommands ?? [])],
-      needsPermissionMappingHint: !hasPermissionOptions && (discovered?.needsPermissionMappingHint ?? true),
       hasOverride: override !== undefined,
     })
     if (enabled && config.command.trim()) activeAgents.push(config)

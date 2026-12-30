@@ -487,9 +487,26 @@ class StdioSession implements BackendSession {
     })
   }
 
+  private automaticPermissions(permissions: HostPermissions): Record<string, string> | undefined {
+    if (this.agentName === codexAgentName) return { mode: codexPermissionMode(permissions) }
+    if (isAgy(this.config)) return
+    const supports = (id: string, value: string) => {
+      const option = this.configOptions.find(candidate => candidate.id === id)
+      if (option) return option.type === 'select' && optionValues(option).some(entry => entry.id === value)
+      return id === 'mode' && this.modes?.availableModes.some(mode => mode.id === value)
+    }
+    const key = permissionKey(permissions)
+    if (supports('mode', key)) return { mode: key }
+    if (permissions.autoReview) return
+    const { sandbox, approval } = permissions
+    if (supports('sandbox', sandbox) && supports('approval', approval)) return { sandbox, approval }
+    if (approval === 'ask' && sandbox !== 'danger-full-access' && supports('mode', sandbox)) return { mode: sandbox }
+  }
+
   private extension(option: SessionConfigOption): AcpOption | undefined {
     if (modelOption(option) || effortOption(option)) return undefined
-    if (this.agentName === codexAgentName && option.id === 'mode') return undefined
+    const mapping = this.automaticPermissions(this.permissions ?? { sandbox: 'workspace-write', approval: 'ask' })
+    if (mapping && Object.hasOwn(mapping, option.id)) return undefined
     if (Object.values(this.config.permissionOptions ?? {}).some(values => Object.hasOwn(values, option.id))) return undefined
     const extension = extensionOption(option)
     return isAgy(this.config) ? (agyPlanOption(option.category, extension) ?? extension) : extension
@@ -516,7 +533,7 @@ class StdioSession implements BackendSession {
     if (!permissions) return
     const key = permissionKey(permissions)
     const values = this.config.permissionOptions?.[key]
-      ?? (this.agentName === codexAgentName ? { mode: codexPermissionMode(permissions) } : undefined)
+      ?? this.automaticPermissions(permissions)
     if (!values || Object.keys(values).length === 0) {
       if (isAgy(this.config) && permissions.sandbox !== 'read-only') {
         const planMode = this.configOptions.find(option => agyPlanOption(option.category, extensionOption(option)))
@@ -821,19 +838,65 @@ class StdioSession implements BackendSession {
   }
 }
 
-interface PendingInspection {
+interface PendingProbe<T> {
   controller: AbortController
-  result: Promise<ModelInspection>
+  result: Promise<T>
   waiters: number
+}
+
+class ProbeCache<T> {
+  private readonly cache = new Map<string, T>()
+  private readonly pending = new Map<string, PendingProbe<T>>()
+
+  constructor(private readonly cacheable: (value: T) => boolean = () => true) {}
+
+  cached(key: string): T | undefined {
+    return this.cache.get(key)
+  }
+
+  async get(
+    key: string, signal: AbortSignal | undefined, load: (signal: AbortSignal) => Promise<T>, refresh = false,
+  ): Promise<T> {
+    signal?.throwIfAborted()
+    const current = this.cache.get(key)
+    if (!refresh && current !== undefined) return current
+
+    let pending = this.pending.get(key)
+    if (!pending) {
+      const controller = new AbortController()
+      const result = load(controller.signal).then(value => {
+        if (!controller.signal.aborted && this.cacheable(value)) this.cache.set(key, value)
+        return value
+      }).finally(() => {
+        if (this.pending.get(key)?.controller === controller) this.pending.delete(key)
+      })
+      pending = { controller, result, waiters: 0 }
+      this.pending.set(key, pending)
+    }
+
+    const { result, controller } = pending
+    pending.waiters++
+    try {
+      return await (signal ? interruptible(() => result, signal) : result)
+    } finally {
+      // Session switches can cancel one reader while another still needs this probe.
+      pending.waiters--
+      if (pending.waiters === 0 && this.pending.get(key) === pending) {
+        this.pending.delete(key)
+        controller.abort()
+      }
+    }
+  }
 }
 
 export class StdioBackend implements AgentBackend {
   readonly fingerprint: string
   readonly toolCompatibility = acpToolCompatibility
   readonly quota?: BackendQuota
-  private readonly catalog = new Map<string, { expires: number, value: BackendModel[] | ModelInspection }>()
-  private readonly inspections = new Map<string, PendingInspection>()
-  private codexCatalog?: { expires: number; windows: ReadonlyMap<string, number> }
+  private readonly catalog = new ProbeCache<BackendModel[]>()
+  private inspections = new ProbeCache<ModelInspection>()
+  private agyInspection?: Promise<void>
+  private codexCatalog = new ProbeCache<ReadonlyMap<string, number>>(windows => windows.size > 0)
 
   constructor(private readonly config: AgentConfig, private readonly startupTimeoutMs: number, provider: string) {
     // AGY's permission flags affect the process policy, not the identity of its saved sessions.
@@ -853,32 +916,31 @@ export class StdioBackend implements AgentBackend {
   }
 
   cachedContextWindow(model: string): number | undefined {
-    return this.codexCatalog?.windows.get(model)
+    return this.codexCatalog.cached('')?.get(model)
   }
 
   private async discoverCodexContextWindow(model: string, signal?: AbortSignal): Promise<number | undefined> {
-    if (!this.codexCatalog || this.codexCatalog.expires <= Date.now()) {
-      const windows = await readCodexContextWindows(this.config, this.startupTimeoutMs, signal)
-      this.codexCatalog = { windows, expires: Date.now() + 300_000 }
-    }
-    return this.cachedContextWindow(model)
+    const windows = await this.codexCatalog.get('', signal, shared =>
+      readCodexContextWindows(this.config, this.startupTimeoutMs, shared))
+    return windows.get(model)
   }
 
-  private readonly defaultEfforts = new Map<string, { value: string; expires: number }>()
+  private defaultEfforts = new Map<string, string>()
 
   private async defaultEffort(
     { cwd, permissions }: SessionLocation, model: string, signal: AbortSignal,
   ): Promise<string | undefined> {
     const key = JSON.stringify([cwd, model, permissions])
-    const cached = this.defaultEfforts.get(key)
-    if (cached && cached.expires > Date.now()) return cached.value
+    const efforts = this.defaultEfforts
+    const cached = efforts.get(key)
+    if (cached !== undefined) return cached
     // ACP publishes the current value, which may have been restored by resume/load.
     // A temporary session gives the initial value for the same model.
     const startup = AbortSignal.any([signal, AbortSignal.timeout(this.startupTimeoutMs)])
     const session = await this.open({ cwd, permissions, probe: true }, startup)
     try {
       const value = await session.initialEffort(model, startup)
-      if (value !== undefined) this.defaultEfforts.set(key, { value, expires: Date.now() + 300_000 })
+      if (value !== undefined) efforts.set(key, value)
       return value
     } finally {
       await session.close()
@@ -982,24 +1044,23 @@ export class StdioBackend implements AgentBackend {
     return readCodexChildHistory(codexHistoryOptions(this.config, cwd, this.config.args, env), parentId, reference.sessionId, signal)
   }
 
-  async models(signal?: AbortSignal): Promise<BackendModel[]> {
-    const current = this.catalog.get('')
-    if (current && current.expires > Date.now() && Array.isArray(current.value)) return current.value
-    const models = await this.probe(signal, session => Promise.resolve(session.models()))
-    this.catalog.set('', { value: models, expires: Date.now() + 300_000 })
+  async models(signal?: AbortSignal, refresh = false): Promise<BackendModel[]> {
+    const cwd = this.config.cwd ?? process.cwd()
+    const inspections = this.inspections
+    const models = await this.catalog.get(cwd, signal, shared =>
+      this.probe(shared, session => Promise.resolve(session.models()), cwd), refresh)
+    if (refresh && inspections === this.inspections) {
+      // Replace once per shared refresh so old in-flight probes cannot repopulate these caches.
+      this.inspections = new ProbeCache<ModelInspection>()
+      this.codexCatalog = new ProbeCache<ReadonlyMap<string, number>>(windows => windows.size > 0)
+      this.defaultEfforts = new Map()
+    }
     return models
   }
 
   async inspect(id: string, signal?: AbortSignal, cwd = this.config.cwd ?? process.cwd()): Promise<ModelInspection> {
-    signal?.throwIfAborted()
-    const key = JSON.stringify([cwd, id])
-    const current = this.catalog.get(key)
-    if (current && current.expires > Date.now() && !Array.isArray(current.value)) return current.value
-
-    let pending = this.inspections.get(key)
-    if (!pending) {
-      const controller = new AbortController()
-      const result = this.probe(controller.signal, async (session, startup) => {
+    return this.inspections.get(JSON.stringify([cwd, id]), signal, startupSignal => {
+      const run = () => this.probe(startupSignal, async (session, startup) => {
         const model = session.models().find(candidate => candidate.id === id)
         if (!model) throw new Error(`底座没有公布模型 ${id}`)
         const contextWindow = await session.inspectModel(id, cwd, startup)
@@ -1012,37 +1073,23 @@ export class StdioBackend implements AgentBackend {
             discoverContextWindow: (signal?: AbortSignal) => this.discoverCodexContextWindow(id, signal),
           }),
         }
-      }, cwd).then(value => {
-        if (!controller.signal.aborted) this.catalog.set(key, { value, expires: Date.now() + 300_000 })
-        return value
-      }).finally(() => {
-        if (this.inspections.get(key)?.controller === controller) this.inspections.delete(key)
-      })
-      pending = { controller, result, waiters: 0 }
-      this.inspections.set(key, pending)
-    }
+      }, cwd)
+      if (!isAgy(this.config)) return run()
 
-    const { result, controller } = pending
-    pending.waiters++
-    try {
-      return await (signal ? interruptible(() => result, signal) : result)
-    } finally {
-      // Session switches can cancel one reader while another still needs this probe.
-      pending.waiters--
-      if (pending.waiters === 0 && this.inspections.get(key) === pending) {
-        this.inspections.delete(key)
-        controller.abort()
-      }
-    }
+      // Each agy inspection starts a language server. Keep catalog reads independent.
+      const result = this.agyInspection ? this.agyInspection.then(run) : run()
+      this.agyInspection = result.then(() => {}, () => {})
+      return result
+    })
   }
 
   private async probe<T>(
-    signal: AbortSignal | undefined,
+    signal: AbortSignal,
     inspect: (session: StdioSession, startup: AbortSignal) => Promise<T>,
     cwd = this.config.cwd ?? process.cwd(),
   ): Promise<T> {
-    const timeout = AbortSignal.timeout(this.startupTimeoutMs)
-    const startup = signal ? AbortSignal.any([signal, timeout]) : timeout
+    signal.throwIfAborted()
+    const startup = AbortSignal.any([signal, AbortSignal.timeout(this.startupTimeoutMs)])
     const session = await this.open({ cwd, probe: true }, startup)
     try {
       return await inspect(session, startup)

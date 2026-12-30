@@ -13,10 +13,10 @@ const empty = { overrides: {}, customAgents: {} }
 const program = (id, fields = {}) => ({ id, command: id, args: [], env: {}, contextWindows: {}, ...fields })
 const scan = (id, detected, fields = {}) => ({
   id, displayName: id.toUpperCase(), detected, command: id, args: ['acp'], candidateCommands: [id],
-  ...(detected && { resolvedPath: '/path/' + id }), needsPermissionMappingHint: true, ...fields,
+  ...(detected && { resolvedPath: '/path/' + id }), ...fields,
 })
 const discoveredAgents = [
-  scan('codex', true, { command: 'codex-acp', args: [], needsPermissionMappingHint: false }),
+  scan('codex', true, { command: 'codex-acp', args: [] }),
   scan('agy', false),
   scan('claude', true),
   scan('opencode', false),
@@ -72,7 +72,7 @@ test('configured and custom agents merge with discovery metadata and user overri
   assert.equal(items[0].enabled, false)
   assert.deepEqual(items[1], {
     ...configAgents[1], source: 'config', displayName: 'AGY', detected: false, candidateCommands: ['agy'],
-    needsPermissionMappingHint: true, enabled: false, hasOverride: true,
+    enabled: false, hasOverride: true,
   })
   assert.deepEqual(activeAgents[0], program('claude', {
     command: '/other/claude', args: ['acp'], env: { LANG: 'C' }, maxPromptRequestBytes: 8192,
@@ -80,19 +80,20 @@ test('configured and custom agents merge with discovery metadata and user overri
   assert.deepEqual(activeAgents[1], program('other', {
     args: ['edited'], contextWindows: { model: 4096 }, maxPromptTextCharacters: 4000,
   }))
-  assert.equal(items[6].needsPermissionMappingHint, false)
-  assert.equal(items[7].needsPermissionMappingHint, true)
 })
 
 test('remote methods accept strict settings inputs and return a list response', () => {
   const remote = acpSettingsRemoteDescriptor
   assert.equal(ACP_SETTINGS_REMOTE_NAME, 'acpSettings')
   assert.deepEqual(Object.keys(remote.methods), [
-    'acpSettings/list', 'acpSettings/rescan', 'acpSettings/setPromptInjection', 'acpSettings/save', 'acpSettings/remove',
+    'acpSettings/list', 'acpSettings/refreshModels', 'acpSettings/rescan', 'acpSettings/setPromptInjection', 'acpSettings/save', 'acpSettings/remove',
   ])
   const view = resolveManagedAcpAgents({ configAgents: [], discoveredAgents, state: empty })
   const response = { injectDshPrompt: false, autoDiscoveryActive: view.autoDiscoveryActive, items: view.items }
-  for (const method of Object.values(remote.methods)) assert.deepEqual(method.result.create().parse(response), response)
+  for (const [name, method] of Object.entries(remote.methods)) {
+    const value = name === 'acpSettings/refreshModels' ? 3 : response
+    assert.deepEqual(method.result.create().parse(value), value)
+  }
   const setPromptInjection = remote.methods['acpSettings/setPromptInjection'].parameters[0].strictCodec.create()
   assert.equal(setPromptInjection.parse(false), false)
   assert.throws(() => setPromptInjection.parse('false'))

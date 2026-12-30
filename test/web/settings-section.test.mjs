@@ -10,7 +10,7 @@ function agent(id, properties = {}) {
   return {
     id, displayName: id, source: 'builtin', enabled: false, detected: false,
     command: id, args: [], env: {}, contextWindows: {}, candidateCommands: [id],
-    hasOverride: false, needsPermissionMappingHint: false, ...properties,
+    hasOverride: false, ...properties,
   }
 }
 
@@ -188,7 +188,7 @@ function find(node, predicate) {
 
 function content(node) {
   if (Array.isArray(node)) return node.map(content).join('')
-  if (typeof node === 'string') return node
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
   return node && typeof node === 'object' ? content(parts(node)) : ''
 }
 
@@ -242,7 +242,7 @@ test('ACP settings show an empty scan until rescan detects an installed program'
 test('ACP settings register native slots, show scan and config results, and apply toggle, rescan and restore', async t => {
   let items = [
     agent('codex', { displayName: 'Codex', command: 'codex-acp', enabled: true, detected: true, resolvedPath: '/bin/codex-acp' }),
-    agent('agy', { args: ['acp'], hasOverride: true, needsPermissionMappingHint: true }),
+    agent('agy', { args: ['acp'], hasOverride: true }),
     agent('claude', { source: 'config' }),
     agent('seeded', { source: 'config', detected: undefined }),
     agent('my-agent', { source: 'custom', detected: undefined }),
@@ -294,7 +294,7 @@ test('ACP settings register native slots, show scan and config results, and appl
   assert.equal(icon.entry.id, 'acp')
   assert.equal(icon.component({ size: 16 }).props.size, 16)
   assert.deepEqual(Array.from(app.descriptors.filter(item => item.namespace === 'acpSettings'), item => item.method).sort(),
-    ['list', 'rescan', 'save', 'setPromptInjection'])
+    ['list', 'refreshModels', 'rescan', 'save', 'setPromptInjection'])
 
   assert.match(content(app.draw()), /正在读取 ACP 配置/)
   await setImmediate()
@@ -307,7 +307,7 @@ test('ACP settings register native slots, show scan and config results, and appl
   assert.match(content(page), /配置未指定 agents 时自动扫描本机程序/)
   assert.match(content(row(page, 'codex')), /内置扫描.*已检测到.*\/bin\/codex-acp.*codex-acp/)
   const overridden = row(page, 'agy')
-  assert.match(content(overridden), /未检测到.*\["acp"\].*permissionOptions.*完全放行/)
+  assert.match(content(overridden), /未检测到.*\["acp"\]/)
   assert.equal(button(overridden, '恢复默认').disabled, false)
   assert.match(content(row(page, 'claude')), /配置文件.*未检测到/)
   assert.match(content(row(page, 'seeded')), /配置文件.*未参与自动检测/)
@@ -355,13 +355,42 @@ test('ACP settings register native slots, show scan and config results, and appl
   assert.match(content(row(app.draw(), 'agy')), /无法保存 Antigravity/)
 })
 
-test('ACP settings suppress permission mapping hints for Pi bridges', async t => {
+test('refresh buttons report independent results for each enabled CLI', async t => {
+  const items = ['agy', 'codex', 'pi'].map(id => agent(id, { detected: true, enabled: id !== 'pi' }))
+  const gate = Promise.withResolvers()
+  const calls = []
+  const app = await settingsHarness({
+    async list() { return { ok: true, value: { injectDshPrompt: true, autoDiscoveryActive: true, items } } },
+    async refreshModels(id, signal) {
+      assert.equal(signal.aborted, false)
+      calls.push(id)
+      if (id === 'agy') return gate.promise
+      return { ok: false, error: { message: '刷新失败' } }
+    },
+  })
+  t.after(app.dispose)
+  await setImmediate()
+  const refresh = id => button(row(app.draw(), id), '刷新模型')
+  assert.equal(refresh('pi').disabled, true)
+  refresh('agy').onClick()
+  assert.equal(button(row(app.draw(), 'agy'), '刷新中…').disabled, true)
+  assert.equal(refresh('codex').disabled, false)
+  refresh('codex').onClick()
+  await setImmediate()
+  assert.match(content(row(app.draw(), 'codex')), /刷新失败/)
+  gate.resolve({ ok: true, value: 5 })
+  await setImmediate()
+  assert.match(content(row(app.draw(), 'agy')), /已刷新 5 个模型/)
+  assert.deepEqual(calls, ['agy', 'codex'])
+})
+
+test('ACP settings omit permission mapping hints for all programs', async t => {
   const items = [
-    agent('pi', { detected: true, command: 'pi-acp', needsPermissionMappingHint: true }),
+    agent('pi', { detected: true, command: 'pi-acp' }),
     agent('pi-custom', {
-      source: 'custom', command: 'C:\\Tools\\openma-pi-acp.cmd', needsPermissionMappingHint: true,
+      source: 'custom', command: 'C:\\Tools\\openma-pi-acp.cmd',
     }),
-    agent('claude', { detected: true, command: 'claude-agent-acp', needsPermissionMappingHint: true }),
+    agent('claude', { detected: true, command: 'claude-agent-acp' }),
   ]
   const app = await settingsHarness({
     async list() { return { ok: true, value: { injectDshPrompt: true, autoDiscoveryActive: true, items } } },
@@ -370,7 +399,7 @@ test('ACP settings suppress permission mapping hints for Pi bridges', async t =>
   await setImmediate()
 
   const hint = /默认受限权限/
-  for (const id of ['pi', 'pi-custom']) {
+  for (const id of ['pi', 'pi-custom', 'claude']) {
     const program = row(app.draw(), id)
     assert.doesNotMatch(content(program), hint)
     app.openEditor(button(program, '编辑参数').onClick)
@@ -378,9 +407,8 @@ test('ACP settings suppress permission mapping hints for Pi bridges', async t =>
     button(app.drawEditor(), '取消').onClick()
   }
 
-  assert.match(content(row(app.draw(), 'claude')), hint)
   app.openEditor(button(app.draw(), '添加自定义 ACP').onClick)
-  assert.match(content(app.drawEditor()), hint)
+  assert.doesNotMatch(content(app.drawEditor()), hint)
   find(app.drawEditor(), node => node.props.name === 'command').props.onChange({
     currentTarget: { value: '/usr/local/bin/pi-acp' },
   })
@@ -388,7 +416,7 @@ test('ACP settings suppress permission mapping hints for Pi bridges', async t =>
 })
 
 test('ACP settings validate and save editor input, preserve a failed draft, and add and delete a custom agent', async t => {
-  let items = [agent('claude', { detected: true, needsPermissionMappingHint: true })]
+  let items = [agent('claude', { detected: true })]
   const saves = []
   const removals = []
   let failOnce = true
@@ -432,7 +460,7 @@ test('ACP settings validate and save editor input, preserve a failed draft, and 
     assert.equal(saves.length, count)
   }
   assert.equal(field('id').readOnly, true)
-  assert.match(content(app.drawEditor()), /默认受限权限/)
+  assert.doesNotMatch(content(app.drawEditor()), /默认受限权限/)
 
   set('command', '/bin/claude-acp')
   set('args', 'acp\n--name=hello world\n x ')

@@ -40,7 +40,6 @@ export const acpManagedAgentViewSchema = parameters.extend({
   detected: z.boolean().optional(),
   resolvedPath: z.string().optional(),
   candidateCommands: z.array(z.string()),
-  needsPermissionMappingHint: z.boolean(),
   hasOverride: z.boolean(),
 })
 export type AcpManagedAgentView = z.infer<typeof acpManagedAgentViewSchema>
@@ -70,6 +69,11 @@ export const acpSettingsRemoteDescriptor = createTypertRemoteInfo({
   package: 'dsh-acp',
   methods: {
     'acpSettings/list': { ...method, parameters: [] },
+    'acpSettings/refreshModels': {
+      ...method,
+      result: codec('dsh-acp#AcpModelCount', z.int().nonnegative()),
+      parameters: [{ name: 'id', source: 'json', codec: id, strictCodec: id }],
+    },
     'acpSettings/rescan': { ...method, parameters: [] },
     'acpSettings/setPromptInjection': {
       ...method,
@@ -86,6 +90,7 @@ export const acpSettingsRemoteDescriptor = createTypertRemoteInfo({
   },
 }, z) as TypertRemoteInfo<{
   'acpSettings/list': TypertRemoteMethod<Record<string, never>, AcpSettingsListResponse>
+  'acpSettings/refreshModels': TypertRemoteMethod<{ id: string }, number>
   'acpSettings/rescan': TypertRemoteMethod<Record<string, never>, AcpSettingsListResponse>
   'acpSettings/setPromptInjection': TypertRemoteMethod<{ enabled: boolean }, AcpSettingsListResponse>
   'acpSettings/save': TypertRemoteMethod<{ input: AcpManagedAgentSaveInput }, AcpSettingsListResponse>

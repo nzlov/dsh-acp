@@ -42,6 +42,15 @@ test('stock DSH resolves permissionOptions for a different ACP agent using sandb
   ])
 })
 
+test('stock DSH automatically maps declared permission modes and keeps explicit overrides', testOptions, async t => {
+  const fixture = await boot(t, 'permissions-auto', { 'read-only:ask': { mode: 'review' } })
+  await assertPermissionTurns(fixture, 'session/set_config_option', [
+    { sandbox: 'workspace-write', approval: 'ask', mode: 'workspace-write' },
+    { sandbox: 'read-only', approval: 'ask', mode: 'review' },
+    { sandbox: 'read-only', approval: 'never', mode: 'read-only:never' },
+  ])
+})
+
 test('stock DSH blocks a restricted turn on an unmapped ACP agent', testOptions, async t => {
   const fixture = await boot(t, 'permissions-unmapped')
   fixture.setPermissions('read-only', 'ask')
@@ -250,6 +259,7 @@ async function mockAcp() {
       ]
     : (codex
         ? ['fixture-default', 'read-only', 'workspace-write', 'agent-full-access']
+        : variant === 'permissions-auto' ? ['fixture-default', 'review', 'read-only', 'workspace-write', 'read-only:never']
         : ['fixture-default', 'review', 'review-without-approval', 'edit-workspace']
       ).map(value => ({ value, name: value }))
   const values = options.map(option => option.value)

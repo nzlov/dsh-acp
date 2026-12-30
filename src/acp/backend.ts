@@ -110,7 +110,7 @@ export interface AgentBackend {
   readonly toolCompatibility: BackendToolCompatibility
   readonly quota?: BackendQuota
   cachedContextWindow(model: string): number | undefined
-  models(signal?: AbortSignal): Promise<BackendModel[]>
+  models(signal?: AbortSignal, refresh?: boolean): Promise<BackendModel[]>
   inspect(model: string, signal?: AbortSignal, cwd?: string): Promise<ModelInspection>
   open(location: SessionLocation, signal: AbortSignal): Promise<BackendSession>
   readChildSession?(parentId: string, reference: BackendChildSessionReference, cwd: string, signal: AbortSignal): Promise<BackendChildSessionData | undefined>

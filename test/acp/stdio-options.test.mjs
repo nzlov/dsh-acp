@@ -64,6 +64,105 @@ test('generic options preserve advertised values and exclude explicitly mapped h
   assert.equal((await promptOptions(unmapped, signal)).mode, 'execute')
 })
 
+test('matching sandbox and approval options follow DSH automatically', async t => {
+  const backend = createBackend('permissions')
+  const permissions = { sandbox: 'workspace-write', approval: 'ask' }
+  const session = await backend.open({ cwd: process.cwd(), permissions }, t.signal)
+  t.after(() => session.close())
+  assert.ok(!session.options().some(({ id }) => id === 'sandbox' || id === 'approval'))
+  await session.syncPermissions(t.signal)
+  const result = await promptOptions(session, t.signal)
+  assert.equal(result.sandbox, 'workspace-write')
+  assert.equal(result.approval, 'ask')
+})
+
+test('catalog and inspection caches last until successful refresh of that CLI or restart', async t => {
+  const backend = createBackend('resume')
+  const other = createBackend('resume')
+  const models = await backend.models()
+  const facts = await backend.inspect('primary')
+  const otherModels = await other.models()
+  const otherFacts = await other.inspect('primary')
+  const later = Date.now() + 86_400_000
+  t.mock.method(Date, 'now', () => later)
+  assert.equal(await backend.models(), models)
+  assert.equal(await backend.inspect('primary'), facts)
+
+  const open = t.mock.method(backend, 'open')
+  open.mock.mockImplementationOnce(async () => { throw new Error('refresh failed') })
+  await assert.rejects(backend.models(t.signal, true), /refresh failed/)
+  assert.equal(await backend.models(), models)
+  assert.equal(await backend.inspect('primary'), facts)
+
+  const refreshing = backend.models(t.signal, true)
+  assert.equal(await backend.models(), models)
+  const updated = await refreshing
+  assert.notEqual(updated, models)
+  assert.equal(await backend.models(), updated)
+  assert.notEqual(await backend.inspect('primary'), facts)
+  assert.equal(open.mock.callCount(), 3)
+  assert.equal(await other.models(), otherModels)
+  assert.equal(await other.inspect('primary'), otherFacts)
+  assert.notEqual(await createBackend('resume').models(), updated)
+})
+
+test('concurrent catalog readers share one session and cancel independently', async t => {
+  const backend = createBackend('resume')
+  const open = t.mock.method(backend, 'open')
+  const controller = new AbortController()
+  const cancelled = backend.models(controller.signal)
+  const readers = Promise.all(Array.from({ length: 7 }, () => backend.models()))
+  controller.abort()
+  await assert.rejects(cancelled, { name: 'AbortError' })
+  const results = await readers
+  assert.equal(open.mock.callCount(), 1)
+  assert.ok(results.every(models => models === results[0]))
+  assert.equal(results[0][0].id, 'primary')
+  assert.equal(await backend.models(), results[0])
+})
+
+test('catalog retries after cancellation and startup failure', async t => {
+  const backend = createBackend('resume')
+  const open = t.mock.method(backend, 'open')
+  const controller = new AbortController()
+  const cancelled = backend.models(controller.signal)
+  controller.abort()
+  await assert.rejects(cancelled, { name: 'AbortError' })
+  assert.equal(open.mock.calls[0].arguments[1].aborted, true)
+  open.mock.mockImplementationOnce(async () => { throw new Error('startup failed') })
+  await assert.rejects(backend.models(), /startup failed/)
+  assert.equal((await backend.models())[0].id, 'primary')
+  assert.equal(open.mock.callCount(), 3)
+})
+
+test('agy serializes model inspections while catalog reads stay independent', async t => {
+  const backend = new StdioBackend({ id: 'agy', command: 'agy', args: ['acp'], env: {} }, 5000, 'acp-agy')
+  const fixture = createBackend('resume')
+  const gate = Promise.withResolvers()
+  const calls = []
+  t.mock.method(backend, 'open', async (location, signal) => {
+    calls.push(location.cwd)
+    if (location.cwd === 'first') {
+      await gate.promise
+      throw new Error('first failed')
+    }
+    return fixture.open({ ...location, cwd: process.cwd() }, signal)
+  })
+  const first = backend.inspect('primary', undefined, 'first')
+  const controller = new AbortController()
+  const cancelled = backend.inspect('primary', controller.signal, 'cancelled')
+  const next = backend.inspect('secondary', undefined, 'next')
+  controller.abort()
+  await assert.rejects(cancelled, { name: 'AbortError' })
+  assert.equal((await backend.models())[0].id, 'primary')
+  const beforeRelease = [...calls]
+  gate.resolve()
+  await assert.rejects(first, /first failed/)
+  assert.equal((await next).model.id, 'secondary')
+  assert.deepEqual(beforeRelease, ['first', process.cwd()])
+  assert.deepEqual(calls, ['first', process.cwd(), 'next'])
+})
+
 test('concurrent model reads share a probe without sharing caller cancellation', async t => {
   const backend = createBackend('resume')
   const open = t.mock.method(backend, 'open')
@@ -103,6 +202,7 @@ async function serve(continuation) {
   const { createInterface } = await import('node:readline')
   let sessionId
   const state = { model: 'primary', effort: 'normal', explain: false, style: 'short', mode: 'review', approval: 'ask' }
+  if (continuation === 'permissions') Object.assign(state, { sandbox: 'read-only', approval: 'never' })
   const select = (id, category, values) => ({
     type: 'select', id, category, name: id, currentValue: state[id],
     options: values.map(value => ({ value, name: value })),
@@ -113,7 +213,10 @@ async function serve(continuation) {
     { type: 'boolean', id: 'explain', name: 'Explain', currentValue: state.explain },
     select('style', '_style', ['short', 'expanded']),
     select('mode', 'mode', ['review', 'plan', 'execute']),
-    select('approval', 'mode', ['ask', 'skip']),
+    ...continuation === 'permissions' ? [
+      select('sandbox', 'mode', ['read-only', 'workspace-write']),
+      select('approval', 'mode', ['ask', 'never']),
+    ] : [select('approval', 'mode', ['ask', 'skip'])],
   ]
   const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
   const update = update => send({ method: 'session/update', params: { sessionId, update } })

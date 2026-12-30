@@ -165,6 +165,10 @@ test('ACP settings rescan and mutations replace live routes across zero provider
 
   const { agent } = await createDshAgent(ctx, { meta: { cwd: directory } })
   const agentId = agent.id
+  const updates = []
+  ctx.on('llm/models-updated', provider => updates.push(provider))
+  assert.equal(await remote('acpSettings/refreshModels', { id: 'claude' }), 1)
+  assert.deepEqual(updates, ['acp-claude'])
   agent.model.select({ provider: 'acp-claude', model: 'discovered-model' })
   assert.ok(await remote('acpOptions/list', { agentId }))
 

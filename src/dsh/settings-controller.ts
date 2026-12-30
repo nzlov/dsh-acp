@@ -42,6 +42,19 @@ export class AcpSettingsController extends TypertRemoteService {
   }
 
   @Remote
+  async refreshModels(id: string, signal: AbortSignal): Promise<number> {
+    const provider = 'acp-' + id
+    const { routes } = this.config.adapter
+    const route = routes.get(provider)
+    if (!route) throw new Error('ACP 程序未启用：' + id)
+    const models = await route.backend.models(signal, true)
+    signal.throwIfAborted()
+    if (this.state.closed || route !== routes.get(provider)) throw new Error('ACP 程序配置已变更：' + id)
+    this.ctx.emit('llm/models-updated', provider)
+    return models.length
+  }
+
+  @Remote
   rescan(signal: AbortSignal): Promise<AcpSettingsListResponse> {
     return this.scan(signal)
   }
