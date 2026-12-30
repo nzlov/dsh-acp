@@ -10,7 +10,15 @@
 dsh plugin --profile web add @nzlov/dsh-acp
 ```
 
-Codex、Claude 和 Pi 的桥接器随插件安装。使用 Antigravity 或 OpenCode 时，把对应 CLI 加入 DSH 的 `PATH`。
+插件不再随附桥接器。升级前如果依赖插件自带的桥接器，请按需单独安装。已有「使用」一节列出的 ACP 命令时，确保 DSH 的 `PATH` 能找到它即可。
+
+| 底座 | 缺少桥接器时执行 |
+| --- | --- |
+| Codex | `npm install -g @agentclientprotocol/codex-acp@2.14.0` |
+| Claude | `npm install -g @agentclientprotocol/claude-agent-acp@0.117.1` |
+| Pi | `npm install -g pi-acp@0.0.36` |
+
+Antigravity 和 OpenCode 直接使用各自的 CLI。
 
 ## 使用
 
