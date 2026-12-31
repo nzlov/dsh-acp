@@ -55,12 +55,11 @@ export class ActiveTurn {
   reuseInvalidated = false
   readonly binding?: Omit<Binding, 'prefix' | 'remoteSessionId'>
   submitted?: GenerateOptions
-  compacted = false
   previousUsage?: ReturnType<BackendSession['contextUsage']>
   session?: BackendSession
   bridge?: ToolBridge
   toolActivity?: ToolActivityObserver & { readonly complete: boolean }
-  observeUsage?: (contextReset?: boolean) => void
+  observeUsage?: () => void
   observeRequestUsage?: TurnCallbacks['requestUsage']
   promptUsage?: ReturnType<typeof completedRequestUsage>
   promptRequests = new PromptRequestUsage()

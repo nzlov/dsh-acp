@@ -99,7 +99,6 @@ export interface BackendSession {
   options(): AcpOption[]
   applyOptions(values: ReadonlyMap<string, OptionValue>, signal: AbortSignal): Promise<void>
   syncPermissions(signal: AbortSignal): Promise<void>
-  compact(signal: AbortSignal, onResponse?: (response: BackendPromptResponse) => void): Promise<boolean>
   promptRequestSize(input: ContentBlock[]): PromptRequestSize
   prompt(input: ContentBlock[], callbacks: TurnCallbacks, signal: AbortSignal, promptSignal?: AbortSignal): Promise<BackendPromptResponse>
   sampleRequestUsage?(ready?: () => boolean): Promise<void> | undefined

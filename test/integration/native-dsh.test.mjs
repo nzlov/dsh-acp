@@ -953,13 +953,13 @@ for (const reason of ['cancelled', 'end_turn']) {
   })
 }
 
-test('stock DSH compacts ACP context before sending the next input and enforces request limits', hostTestOptions, async t => {
+test('stock DSH reuses a full ACP session without automatic compaction and enforces request limits', hostTestOptions, async t => {
   const { agent, run, readRequests } = await createCompactFixture(t)
   const readPrompts = async () => (await readRequests()).filter(event => event.method === 'session/prompt')
   const fill = 'Fill the fixture context.'
-  const afterCompaction = 'Continue from the compacted session.'
-  const withRoom = 'Continue with room left in context.'
-  for (const input of [fill, afterCompaction, withRoom]) {
+  const followup = 'Continue with a full context.'
+  const next = 'Check the next item.'
+  for (const input of [fill, followup, next]) {
     const reason = await run(input)
     assert.equal(reason?.kind, 'completed', JSON.stringify(reason))
   }
@@ -968,16 +968,16 @@ test('stock DSH compacts ACP context before sending the next input and enforces 
   assert.equal(replies.length, 3)
   assert.ok(replies.every(message => message.content.some(block => block.text === 'Compact fixture reply')))
   const billed = events.filter(event => event.type === 'assistant/message' && event.data.usage).map(event => event.data.usage)
-  assert.deepEqual(billed, [{ inputTokens: 7, outputTokens: 3, totalTokens: 10 }])
+  assert.deepEqual(billed, [])
   const compactions = events.filter(event => event.type === 'plugin:dsh-acp/request-usage' && event.data.purpose === 'compaction')
-  assert.deepEqual(compactions.map(event => event.data.usage), billed)
+  assert.deepEqual(compactions, [])
   const prompts = await readPrompts()
   assert.equal(prompts[0].promptText.at(-1), fill)
   assert.equal(new Set(prompts.map(event => event.sessionId)).size, 1)
-  assert.deepEqual(prompts.slice(1).map(event => event.promptText), [['/compact'], [afterCompaction], [withRoom]])
+  assert.deepEqual(prompts.slice(1).map(event => event.promptText), [[followup], [next]])
   const usage = replies.map(message => message.source.replayState.response.updates
     .findLast(update => update.sessionUpdate === 'usage_update')?.used)
-  assert.deepEqual(usage, [2_048, 64, 64])
+  assert.deepEqual(usage, [2_048, 2_048, 2_048])
 
   const tooManyCharacters = await run('x'.repeat(1_025))
   assert.equal(tooManyCharacters?.kind, 'error', JSON.stringify(tooManyCharacters))
@@ -995,24 +995,24 @@ test('stock DSH compacts ACP context before sending the next input and enforces 
   assert.equal(afterRetry.at(-1).promptText.at(-1), retry)
 })
 
-test('stock DSH clears the previous ACP occupancy after compaction without a new sample', hostTestOptions, async t => {
+test('stock DSH keeps the previous ACP occupancy without a new sample', hostTestOptions, async t => {
   const { run, readRequests, readPressure } = await createCompactFixture(t, { usageOnlyOnFill: true })
   const fill = 'Fill the fixture context.'
-  const afterCompaction = 'Continue after compaction without an occupancy sample.'
+  const followup = 'Continue without an occupancy sample.'
   const next = 'Continue the fixture review.'
   const filled = await run(fill)
   assert.equal(filled?.kind, 'completed', JSON.stringify(filled))
   assert.equal(readPressure().pressureTokens, 2_048)
 
-  for (const input of [afterCompaction, next]) {
+  for (const input of [followup, next]) {
     const reason = await run(input)
     assert.equal(reason?.kind, 'completed', JSON.stringify(reason))
-    assert.deepEqual(readPressure(), { contextWindow: 2_048 })
+    assert.equal(readPressure().pressureTokens, 2_048)
   }
   const prompts = (await readRequests()).filter(event => event.method === 'session/prompt')
   assert.equal(prompts[0].promptText.at(-1), fill)
   assert.equal(new Set(prompts.map(event => event.sessionId)).size, 1)
-  assert.deepEqual(prompts.slice(1).map(event => event.promptText), [['/compact'], [afterCompaction], [next]])
+  assert.deepEqual(prompts.slice(1).map(event => event.promptText), [[followup], [next]])
 })
 
 test('stock DSH resumes the last confirmed ACP prompt after a later step fails in the same turn', hostTestOptions, async t => {

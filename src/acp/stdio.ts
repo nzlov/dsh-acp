@@ -627,28 +627,6 @@ class StdioSession implements BackendSession {
     }
   }
 
-  async compact(signal: AbortSignal, onResponse?: (response: BackendPromptResponse) => void): Promise<boolean> {
-    signal.throwIfAborted()
-    const commands = await this.waitForCommands(signal)
-    if (!commands?.some(command => command.name === 'compact' && command.input == null)) return false
-    const previousUsage = this.state.usage
-    this.state.usage = undefined
-    let compacted = false
-    try {
-      // ACP transports advertised slash commands as a separate prompt.
-      const response = await this.prompt([{ type: 'text', text: '/compact' }], {
-        update: () => {},
-        approve: async () => cancelled,
-      }, signal)
-      onResponse?.(response)
-      compacted = response.stopReason === 'end_turn'
-      if (compacted) await this.peer.waitForUpdate(() => this.contextUsage() !== undefined, signal)
-      return compacted
-    } finally {
-      if (!compacted) this.state.usage ??= previousUsage
-    }
-  }
-
   promptRequestSize(input: ContentBlock[]): PromptRequestSize {
     let textCharacters = 0
     for (const block of input) {

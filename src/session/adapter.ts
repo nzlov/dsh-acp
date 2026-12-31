@@ -13,7 +13,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { StdioBackend } from '../acp/stdio.js'
 import type { installAcpCommands } from '../dsh/commands.js'
-import type { AgentBackend, BackendPromptResponse, BackendSession } from '../acp/backend.js'
+import type { AgentBackend, BackendSession } from '../acp/backend.js'
 import { normalizeAgentConfig, type Config, type AgentConfig } from '../config.js'
 import type { ContinuationCheckpoint, ContinuationState, ContinuationStore } from './continuation-store.js'
 import {
@@ -22,7 +22,7 @@ import {
 } from './history.js'
 import { HostHistory, invalidatesContinuation } from './host-history.js'
 import { finishReason, persistentUpdates, TextBlocks } from './stream.js'
-import { combinePromptUsage, contextUsage, turnUsage, type ReportedCost } from '../usage/tokens.js'
+import { combinePromptUsage, contextUsage, type ReportedCost } from '../usage/tokens.js'
 import { ToolBridge } from '../tools/mcp-bridge.js'
 import { openToolActivityLog } from '../tools/tool-activity-log.js'
 import { ActiveTurn, SessionRouter } from './turn.js'
@@ -31,7 +31,7 @@ import type { OptionStore } from '../options/option-store.js'
 import { resolvePluginRecords } from '../dsh/plugin-records.js'
 import { appendUsage, usageRecord } from '../usage/live-usage.js'
 import { observeLiveRequestUsage } from '../usage/live-request-usage.js'
-import { openRequestUsageLog, reconciledRequests, requestStep } from '../usage/request-usage.js'
+import { openRequestUsageLog, requestStep } from '../usage/request-usage.js'
 import { matchesRoute, type Route as ModelRoute } from '../options/options.js'
 import type { HostPermissions } from '../acp/permissions.js'
 import { restartInputs, unknownRestartInputs, type RestartRecord, type RestartRecovery } from './restart-recovery.js'
@@ -322,19 +322,18 @@ export class AcpAdapter extends LlmAdapter {
     let lastContext: ReturnType<typeof contextUsage>
     let lastCost: ReportedCost | undefined
 
-    const publish = (context: ReturnType<typeof contextUsage>, { contextReset = false, resetSession = false } = {}) => {
+    const publish = (context: ReturnType<typeof contextUsage>, resetSession = false) => {
       const running = this.router.get(host.agent.id)
       if ((running && running !== active) || !matchesRoute(session.requestContext(), active)
         || !matchesRoute(host.agent.model.current(), active)) return
       const cost = remote.reportedSessionCost()
       const contextChanged = context && (lastContext?.used !== context.used || lastContext.size !== context.size)
       const costChanged = cost && (lastCost?.amount !== cost.amount || lastCost.currency !== cost.currency)
-      if (!contextChanged && !costChanged && !contextReset && !resetSession) return
+      if (!contextChanged && !costChanged && !resetSession) return
       const sample = {
         provider, model,
         ...(contextChanged && { context }),
         ...(costChanged && { cost }),
-        ...(contextReset && { contextReset: true as const }),
         ...(resetSession && { newSession: true as const }),
       }
       // DSH rejects request/context outside a turn. Only the current idle owner may publish late samples.
@@ -346,17 +345,16 @@ export class AcpAdapter extends LlmAdapter {
         lastContext = context
         this.rememberContextWindow(route, model, context.size, Date.now())
       }
-      if (contextReset) lastContext = undefined
       if (costChanged) lastCost = cost
     }
 
     const initial = remote.contextUsage()
     // A resume handshake can report a startup sample before the retained context is active.
-    const continuing = !warm && !newSession && active.previousUsage !== undefined && !active.compacted
+    const continuing = !warm && !newSession && active.previousUsage !== undefined
     if (initial && continuing && this.matchesActiveRoute(host, active)) {
       this.publishContextWindow(route, active, initial.size, session)
     }
-    publish(continuing ? undefined : initial, { resetSession: newSession })
+    publish(continuing ? undefined : initial, newSession)
     remote.observeUsage?.(context => {
       try {
         publish(context)
@@ -364,8 +362,8 @@ export class AcpAdapter extends LlmAdapter {
         this.ctx.logger.warn('dsh-acp: 无法刷新 ACP 会话用量', error)
       }
     })
-    return (contextReset?: boolean) => {
-      if (!remote.observeUsage || contextReset) publish(remote.contextUsage(), { contextReset })
+    return () => {
+      if (!remote.observeUsage) publish(remote.contextUsage())
     }
   }
 
@@ -408,37 +406,6 @@ export class AcpAdapter extends LlmAdapter {
       rejectedInputs, rejectedByRoute, rejectionScope, ...step,
       restart, restartMessageId: recoveryInput?.id, recoveredInputs, restartConfirmedIds,
     }
-  }
-
-  private async compactIfNeeded(
-    route: Route, host: HostStep | undefined, run: ActiveTurn, capacity: number | undefined, used: number, tokens: number,
-    onResponse: (response: BackendPromptResponse) => void,
-  ): Promise<boolean> {
-    if (capacity === undefined || used + tokens <= capacity) return true
-    const session = run.session
-    if (used <= 0 || tokens > capacity || !session || !await session.compact(run.signal, onResponse)) return false
-    run.compacted = true
-    const updated = session.contextUsage()
-    for (let index = run.updates.length - 1; index >= 0; index--) {
-      if (run.updates[index].sessionUpdate === 'usage_update') run.updates.splice(index, 1)
-    }
-    if (updated) run.updates.push({ sessionUpdate: 'usage_update', ...updated })
-    if (run.observeUsage) {
-      run.observeUsage(updated === undefined)
-    } else if (host && this.matchesActiveRoute(host, run)) {
-      const { provider, model } = run
-      appendUsage(host.agent.session, {
-        provider, model, ...(updated ? { context: updated } : { contextReset: true }),
-      })
-      if (updated) this.rememberContextWindow(route, model, updated.size, Date.now())
-    }
-    const checkpoint = host?.checkpoint
-    if (host && checkpoint?.remoteSessionId === session.id && checkpoint.model === run.model) {
-      const { usage: _previousUsage, ...rest } = checkpoint
-      await this.saveContinuation(host, { ...rest, ...(updated && { usage: updated }) })
-    }
-    // A successful compact command can omit the new occupancy.
-    return (updated?.used ?? 0) + tokens <= (updated?.size ?? capacity)
   }
 
   private async saveContinuation(host: HostStep, checkpoint = host.checkpoint): Promise<void> {
@@ -486,7 +453,7 @@ export class AcpAdapter extends LlmAdapter {
   private async checkpoint(host: HostStep, run: ActiveTurn): Promise<void> {
     const { binding, submitted, session } = run
     if (!binding || !submitted || !session) return
-    const sample = session.contextUsage() ?? (!run.compacted ? run.previousUsage : undefined)
+    const sample = session.contextUsage() ?? run.previousUsage
     // A slash command owns its own prompt. Keep an unsubmitted sibling recoverable after a partial turn.
     const remaining = submitted.messages.findIndex(message => message.id && run.remainingInputIds.has(message.id))
     const after = remaining < 0 ? submitted.messages.length : remaining
@@ -582,20 +549,6 @@ export class AcpAdapter extends LlmAdapter {
     return session
   }
 
-  private async prepareFreshPrompt(
-    host: HostStep | undefined, run: ActiveTurn, session: BackendSession, request: GenerateOptions,
-    currentInputIds: ReadonlySet<string>, deliveredInputIds: ReadonlySet<string> | undefined,
-    capacity: number | undefined, hasHistory: boolean,
-  ) {
-    const prepared = await this.preparePrompt(host, run, session, request, {
-      kind: hasHistory ? 'handoff' : 'initial', after: 0, currentInputIds, deliveredInputIds,
-    }, capacity)
-    if (capacity !== undefined && estimatedInputTokens(prepared.prompt) > capacity) {
-      throw new LlmError('ACP 当前输入超过目标模型的上下文预算', 'CONTEXT_WINDOW_EXCEEDED')
-    }
-    return prepared
-  }
-
   private async preparePrompt(
     host: HostStep | undefined, run: ActiveTurn, session: BackendSession, request: GenerateOptions,
     policy: Continuation, capacity: number | undefined,
@@ -645,12 +598,15 @@ export class AcpAdapter extends LlmAdapter {
     }, session.image, this.readImage, run.signal, inputs)
     const limit = requestLimit(session, prompt)
     if (limit) await this.rejectInput(host, session, request, inputs, run.signal, limit)
+    if (capacity !== undefined && estimatedInputTokens(prompt) > capacity) {
+      throw new LlmError('ACP 当前输入超过目标模型的上下文预算', 'CONTEXT_WINDOW_EXCEEDED')
+    }
     if (inputs.length) {
       run.remainingInputIds = new Set(pending.slice(inputs.length).flatMap(message => message.id ? [message.id] : []))
       // Deliver setup or handoff with the first ordinary input, outside the slash command's arguments.
       run.pendingContext = command ? contextKind : undefined
     }
-    return { inputs, prompt, explicitCompact: command?.name === 'compact' }
+    return { inputs, prompt }
   }
 
   private readonly readImage: ReadImage = (ref, signal) => {
@@ -755,7 +711,6 @@ export class AcpAdapter extends LlmAdapter {
           if (size !== undefined) this.publishContextWindow(route, run, size, host.agent.session)
         }
       }
-      const accounted = new Set<string>()
       const flushRequestUsage = () => {
         if (paused) return
         for (const { request, usage } of pendingUsage()?.requests ?? []) {
@@ -766,19 +721,6 @@ export class AcpAdapter extends LlmAdapter {
         if (!usage) return
         settledModel = !settledUsage || responseModel === settledModel ? responseModel : undefined
         settledUsage = combinePromptUsage(settledUsage, usage)
-      }
-      const accountCompaction = (response: BackendPromptResponse) => {
-        if (response.requestId && (accounted.has(response.requestId) || logUsage?.recorded(response.requestId))) return
-        const usage = turnUsage(response.usage)
-        if (!usage) return
-        if (response.requestId) accounted.add(response.requestId)
-        const requests = reconciledRequests(response, usage)
-        if (requests) {
-          for (const { request, usage } of requests) logUsage?.(request, usage, 'compaction', request.granularity)
-        } else {
-          logUsage?.(response, usage, 'compaction')
-        }
-        settleStepUsage(usage, response.responseModel)
       }
       if (!run) {
         const cwd = host?.agent.session.header.cwd ?? route.config.cwd ?? process.cwd()
@@ -842,9 +784,9 @@ export class AcpAdapter extends LlmAdapter {
 
         // Carry command receipts across ACP sessions opened during the same DSH turn.
         for (const id of host?.confirmedCommandIds ?? []) active.deliveredInputs.add(id)
-        let session = await this.openSession(route, host, active, request, cwd,
+        const session = await this.openSession(route, host, active, request, cwd,
           previous && { id: previous.id, model: previousModel, effort: previousEffort }, cached?.session)
-        let resumed = cached !== undefined || session.resumed
+        const resumed = cached !== undefined || session.resumed
         const configuredWindow = host?.agent.session.requestContext()?.contextWindow
           ?? route.observedWindows.get(request.model)?.size ?? route.backend.cachedContextWindow(request.model)
           ?? route.config.contextWindows[request.model]
@@ -859,21 +801,11 @@ export class AcpAdapter extends LlmAdapter {
         let prepared
         if (resumed) {
           active.pendingContext = previous?.pendingContext
-          prepared = await this.preparePrompt(host, active, session, request, pending, session.contextWindow() ?? configuredWindow)
           active.previousUsage = previousModel === request.model
             ? saved?.usage ?? (checkpointTrace && latestContextUsage(checkpointTrace))
             : undefined
-          const sample = session.contextUsage() ?? active.previousUsage
-          if (!prepared.explicitCompact && !await this.compactIfNeeded(route, host, active, sample?.size ?? configuredWindow,
-            sample?.used ?? 0, estimatedInputTokens(prepared.prompt), accountCompaction)) {
-            this.logContinuationFallback(run, session.id, '原生压缩无法为本轮输入腾出足够的上下文容量')
-            await session.close()
-            session = await this.openSession(route, host, active, request, cwd)
-            resumed = false
-            active.previousUsage = undefined
-            active.compacted = false
-            active.updates.length = 0
-          }
+          const capacity = session.contextUsage()?.size ?? session.contextWindow() ?? active.previousUsage?.size ?? configuredWindow
+          prepared = await this.preparePrompt(host, active, session, request, pending, capacity)
         }
         for (const id of host?.restartConfirmedIds ?? []) {
           active.deliveredInputs.add(id)
@@ -892,13 +824,12 @@ export class AcpAdapter extends LlmAdapter {
           const currentInputIds = recoveryInputs ?? host?.turnInputs ?? new Set<string>()
           const hasHistory = restart !== undefined || request.messages.some(message => message.role === 'assistant' || isCompactionCheckpoint(message)
             || (message.role === 'user' && message.id && host?.inputIds.has(message.id) && !currentInputIds.has(message.id)))
-          prepared = await this.prepareFreshPrompt(host, active, session, request,
-            currentInputIds, pending.deliveredInputIds, capacity, hasHistory)
+          prepared = await this.preparePrompt(host, active, session, request, {
+            kind: hasHistory ? 'handoff' : 'initial', after: 0, currentInputIds, deliveredInputIds: pending.deliveredInputIds,
+          }, capacity)
         }
         if (!prepared?.prompt.length) throw new LlmError('ACP 请求没有尚未送达的输入', 'INVALID_REQUEST')
         if (host) active.observeUsage = await this.observeUsage(route, host, active, session, !resumed, cached?.session === session)
-        const compactedUsage = takeUsage()
-        if (compactedUsage) yield compactedUsage
         await this.sendPrompt(host, active, request, prepared)
       } else if (run.receipt) {
         resumedReceipt = run.receipt
@@ -1016,34 +947,16 @@ export class AcpAdapter extends LlmAdapter {
         if (canContinue && host && run.session) {
           const active = run
           const session = run.session
-          const sample = session.contextUsage() ?? (!run.compacted ? run.previousUsage : undefined)
+          const sample = session.contextUsage() ?? run.previousUsage
           const capacity = sample?.size ?? session.contextWindow() ?? host.agent.session.requestContext()?.contextWindow
             ?? route.config.contextWindows[request.model]
           const delivered = new Set([...run.deliveredInputs, ...host.rejectedInputs])
           const currentInputIds = new Set([...host.turnInputs, ...run.remainingInputIds])
-          let prepared = await this.preparePrompt(host, run, session, request, {
+          const prepared = await this.preparePrompt(host, run, session, request, {
             kind: 'resume', after: 0, currentInputIds, deliveredInputIds: delivered,
             inputIds: run.remainingInputIds,
           }, capacity)
           if (prepared.prompt.length) {
-            if (!prepared.explicitCompact && !await this.compactIfNeeded(
-              route, host, run, capacity, sample?.used ?? 0, estimatedInputTokens(prepared.prompt), accountCompaction,
-            )) {
-              await session.close()
-              const cwd = active.binding?.cwd ?? host.agent.session.header.cwd ?? route.config.cwd ?? process.cwd()
-              const fresh = await this.openSession(route, host, active, request, cwd)
-              active.submitted = undefined
-              active.previousUsage = undefined
-              active.compacted = false
-              for (let index = active.updates.length - 1; index >= 0; index--) {
-                if (active.updates[index].sessionUpdate === 'usage_update') active.updates.splice(index, 1)
-              }
-              prepared = await this.prepareFreshPrompt(host, active, fresh, request, currentInputIds, delivered,
-                fresh.contextWindow() ?? capacity, true)
-              active.observeUsage = await this.observeUsage(route, host, active, fresh, true)
-            }
-            const compactedUsage = takeUsage()
-            if (compactedUsage) yield compactedUsage
             await this.sendPrompt(host, active, request, prepared)
             continue
           }

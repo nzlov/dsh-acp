@@ -1,6 +1,6 @@
 {
   "name": "@nzlov/dsh-acp",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Connect ACP agents to native DeepSeek Harness sessions.",
   "author": "nzlov",
   "license": "MIT",

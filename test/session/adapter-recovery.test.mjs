@@ -445,31 +445,59 @@ for (const pause of ['waiting', 'tool', 'request-usage', 'done']) {
   })
 }
 
-test('rebuilds a full ACP session to deliver a child notification admitted during a native tool', async () => {
+test('rejects host compaction with maxTokens before opening an ACP session', async () => {
+  let opened = false
+  const { adapter, request } = fixture({ async open() { opened = true } })
+  const chunks = await collect(adapter.stream({ ...request, purpose: 'compaction', maxTokens: 512, messages: [] }))
+  assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION')
+  assert.equal(opened, false)
+})
+
+test('rejects oversized input on resume without sending it or opening a replacement', async t => {
   const prompts = []
-  let compactions = 0
-  const first = remote('previous-acp-session', async (prompt, callbacks) => {
+  const session = remote('original', async prompt => {
     prompts.push(prompt)
-    await adapter.router.get(agent.id).dispatch('fixture_native', {})
-    first.contextUsage = () => ({ size: 2_048, used: 2_048 })
-    callbacks.update({ sessionUpdate: 'usage_update', ...first.contextUsage() })
     return { stopReason: 'end_turn' }
   })
-  first.compact = async () => { compactions++; return false }
-  const fresh = remote('replacement-acp-session', async (prompt, callbacks) => {
+  session.resumed = true
+  let opened = 0
+  const { adapter, session: host, request } = fixture({
+    fingerprint: 'fixture', toolCompatibility: {}, cachedContextWindow: () => undefined,
+    async open() { opened++; return session },
+  })
+  t.after(() => adapter.router.dispose())
+  const input = user('large', 'x'.repeat(8_192))
+  host.append('turn/start', { turn: 1 })
+  host.append('step/start', {})
+  host.append('user/message', input)
+  const chunks = await collect(adapter.stream({ ...request, messages: [input] }))
+  assert.equal(chunks.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(opened, 1)
+  assert.deepEqual(prompts, [])
+})
+
+test('reuses a full ACP session to deliver a child notification once after a native tool', async t => {
+  const prompts = []
+  const first = remote('previous-acp-session', async (prompt, callbacks) => {
     prompts.push(prompt)
-    callbacks.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Child result received.' } })
+    if (prompts.length === 1) {
+      await adapter.router.get(agent.id).dispatch('fixture_native', {})
+      first.contextUsage = () => ({ size: 2_048, used: 2_048 })
+      callbacks.update({ sessionUpdate: 'usage_update', ...first.contextUsage() })
+    } else {
+      callbacks.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Child result received.' } })
+    }
     return { stopReason: 'end_turn' }
   })
   const opened = []
   const backend = { fingerprint: 'fixture', toolCompatibility: {}, cachedContextWindow: () => undefined,
     async open() {
-      const session = opened.length ? fresh : first
-      opened.push(session.id)
-      return session
+      opened.push(first.id)
+      return first
     },
   }
   const { adapter, session, agent, request } = fixture(backend)
+  t.after(() => adapter.router.dispose())
   const input = user('first', 'Inspect the fixture before making changes.')
   const notice = user('notice', 'Child completed the inspection and verified the pending change.', 'subagent-settled')
   session.append('turn/start', { turn: 1 })
@@ -485,13 +513,10 @@ test('rebuilds a full ACP session to deliver a child notification admitted durin
   session.append('user/message', notice)
   const secondStep = await collect(adapter.stream({ ...request, messages: [input, tool, notice, notice] }))
   assert.equal(secondStep.at(-1).reason.kind, 'stop', JSON.stringify(secondStep.at(-1)))
-  assert.equal(secondStep.at(-1).replayState.response.binding.remoteSessionId, fresh.id)
-  assert.equal(compactions, 1)
-  assert.deepEqual(opened, [first.id, fresh.id])
+  assert.equal(secondStep.at(-1).replayState.response.binding.remoteSessionId, first.id)
+  assert.deepEqual(opened, [first.id])
   assert.equal(prompts.length, 2)
-  assert.deepEqual(prompts[1].slice(-1), notice.content)
-  assert.ok(prompts[1][0].text.includes(input.content[0].text))
-  assert.equal(prompts[1].filter(block => block.text === input.content[0].text).length, 0)
+  assert.deepEqual(prompts[1], notice.content)
 })
 
 test('registers routes from an empty adapter and replaces only changed configurations', async () => {
