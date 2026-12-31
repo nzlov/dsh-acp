@@ -55,7 +55,7 @@ const reportContext = (used, contextWindow = catalogWindows[selectedModel], cost
 }
 const chunk = (tag, value) => update({ sessionUpdate: tag, content: { type: 'text', text: value } })
 const record = value => appendFile(join(state, 'requests.jsonl'),
-  JSON.stringify({ backend, ...(loadOnly && { pid: process.pid }), ...value }) + '\n')
+  JSON.stringify({ backend, ...((loadOnly || usageMode === 'keepalive') && { pid: process.pid }), ...value }) + '\n')
 const reportCompactState = used => {
   compactUsed = used
   update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: 'Compact the session' }] })
@@ -179,8 +179,11 @@ async function request(method, params) {
   switch (method) {
     case 'initialize':
       return { protocolVersion: 1,
-        ...((usageMode === 'billing' || traceContinuation) && backend === 'codex' && {
+        ...((usageMode === 'billing' || usageMode === 'keepalive' || traceContinuation) && backend === 'codex' && {
           agentInfo: { name: '@agentclientprotocol/codex-acp', version: 'fixture' },
+        }),
+        ...(usageMode === 'keepalive' && backend === 'agy' && {
+          agentInfo: { name: 'Antigravity ACP Server', version: 'fixture' },
         }),
         agentCapabilities: {
         loadSession: true, sessionCapabilities: { close: {}, ...(!loadOnly && { resume: {} }) },
@@ -253,6 +256,20 @@ async function request(method, params) {
           reportSlashCommands()
         }
         chunk('agent_message_chunk', backend + ' reply')
+        return { stopReason: 'end_turn' }
+      }
+      if (usageMode === 'keepalive' && promptText.at(-1) === 'Explain executor startup in one line') {
+        await record({ method, sessionId, promptText })
+        chunk('agent_message_chunk', 'Unknown model key is what the CLI reports when it says model not found')
+        return { stopReason: 'end_turn' }
+      }
+      if (usageMode === 'keepalive' && ['Fail executor startup', 'Explain executor startup'].includes(promptText.at(-1))) {
+        await record({ method, sessionId, promptText })
+        chunk('agent_message_chunk', 'failed to construct exec')
+        chunk('agent_message_chunk', 'utor: unknown model key MODEL_PLACEHOLDER_M533: model not found')
+        if (promptText.at(-1) === 'Explain executor startup') {
+          chunk('agent_message_chunk', '\nThis means the configured model is unavailable.')
+        }
         return { stopReason: 'end_turn' }
       }
       const steer = supportsCompact && /^Wait for steer: (cancelled|end_turn)$/.exec(promptText.at(-1))
@@ -365,6 +382,7 @@ async function request(method, params) {
       note?.({ stopReason: 'cancelled' })
       return {}
     case 'session/close':
+      if (usageMode === 'keepalive') await record({ method, sessionId })
       await loadOnlyBridge?.close()
       loadOnlyBridge = undefined
       return {}

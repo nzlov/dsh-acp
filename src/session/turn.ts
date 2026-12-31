@@ -52,6 +52,7 @@ export class ActiveTurn {
   remainingInputIds = new Set<string>()
   pendingContext?: Binding['pendingContext']
   connectionKey?: string
+  reuseInvalidated = false
   readonly binding?: Omit<Binding, 'prefix' | 'remoteSessionId'>
   submitted?: GenerateOptions
   compacted = false
@@ -272,10 +273,11 @@ type IdleConnection = {
   key: string
   turn: number | undefined
   scope: NonNullable<BackendSession['reuseScope']>
+  discard: () => void
   timer?: ReturnType<typeof setTimeout>
 }
 
-const idleTimeoutMs = 60_000
+const idleTimeoutMs = 300_000
 const idleConnectionLimit = 8
 
 /** One active ACP prompt per DSH session, including pauses while DSH runs tools. */
@@ -293,12 +295,13 @@ export class SessionRouter {
     run.signal.throwIfAborted()
     const cached = this.idle.get(id)
     if (!cached) return undefined
-    if (cached.key !== run.connectionKey || cached.session.id !== previousId || !cached.session.reuseScope
+    if (run.reuseInvalidated || cached.key !== run.connectionKey || cached.session.id !== previousId || !cached.session.reuseScope
       || (cached.scope === 'turn' && cached.turn !== run.number)) {
       await this.discardIdle(id)
       return undefined
     }
     this.idle.delete(id)
+    cached.session.connectionSignal?.removeEventListener('abort', cached.discard)
     clearTimeout(cached.timer)
     run.session = cached.session
     run.bridge = cached.bridge
@@ -307,7 +310,7 @@ export class SessionRouter {
 
   keep(id: string, run: ActiveTurn): void {
     const { session, bridge, connectionKey: key, number: turn } = run
-    if (!session || key === undefined || run.signal.aborted) return
+    if (!session || key === undefined || run.reuseInvalidated || run.signal.aborted) return
     const scope = session.reuseScope
     if (!scope || (scope === 'turn' && turn === undefined)) return
     void this.discardIdle(id)
@@ -315,19 +318,28 @@ export class SessionRouter {
     bridge?.setDispatch(undefined)
     run.session = undefined
     run.bridge = undefined
-    const timer = scope === 'idle' ? setTimeout(() => void this.discardIdle(id, turn), idleTimeoutMs) : undefined
+    const discard = () => { void this.discardIdle(id, turn) }
+    session.connectionSignal?.addEventListener('abort', discard, { once: true })
+    const timer = scope === 'idle' ? setTimeout(discard, idleTimeoutMs) : undefined
     timer?.unref()
-    this.idle.set(id, { session, provider: run.provider, bridge, key, turn, scope, timer })
+    this.idle.set(id, { session, provider: run.provider, bridge, key, turn, scope, discard, timer })
     if (scope === 'idle') {
       const idle = [...this.idle].filter(([, connection]) => connection.scope === 'idle')
       if (idle.length > idleConnectionLimit) void this.discardIdle(idle[0][0])
     }
   }
 
+  invalidate(id: string): Promise<void> {
+    const run = this.active.get(id)
+    if (run) run.reuseInvalidated = true
+    return this.discardIdle(id)
+  }
+
   async discardIdle(id: string, turn?: number): Promise<void> {
     const cached = this.idle.get(id)
     if (!cached || (turn !== undefined && cached.turn !== turn)) return
     this.idle.delete(id)
+    cached.session.connectionSignal?.removeEventListener('abort', cached.discard)
     clearTimeout(cached.timer)
     const closed = Promise.allSettled([cached.session.close(), cached.bridge?.close()]).then(() => {
       if (this.retiring.get(id) === closed) this.retiring.delete(id)

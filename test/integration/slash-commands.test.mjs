@@ -136,7 +136,7 @@ test('stock DSH discovers, updates and executes the current ACP session’s slas
     if (review) visibleReviews.push(review)
   })
   assert.equal(await sendCommand(first, '/acp-model\t  current model  ', '/model\t  current model  '), firstRemote)
-  assert.ok((await wire()).some(row => row.method === 'session/resume' && row.sessionId === firstRemote))
+  assert.ok(!(await wire()).some(row => row.method === 'session/resume' && row.sessionId === firstRemote))
   const updated = [compact, ['review', 'Recheck review findings', 'finding IDs']]
   await expectCatalog(first, updated)
   assert.ok(visibleReviews.some(command => command.input?.hint === 'finding IDs'), 'a native commands/change exposes the new input hint')

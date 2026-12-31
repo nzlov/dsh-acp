@@ -273,6 +273,7 @@ class StdioSession implements BackendSession {
   private readonly maxTextCharacters?: number
   private commandsBeforeSelection?: readonly AvailableCommand[]
   private acpClosed = false
+  private reusable = true
   private hasPrompted = false
   private headlessCursor?: AgyHeadlessCursor
   private headlessAbort?: AbortController
@@ -410,10 +411,16 @@ class StdioSession implements BackendSession {
     return this.state.commands
   }
 
+  get connectionSignal(): AbortSignal {
+    return this.peer.connection.signal
+  }
+
   get reuseScope(): BackendSession['reuseScope'] {
-    if (this.peer.connection.signal.aborted || this.peer.child.exitCode !== null || this.peer.child.signalCode !== null) return
-    if (this.agentName === codexAgentName) return 'turn'
-    if (this.capabilities.loadSession === true && this.capabilities.sessionCapabilities?.resume == null) return 'idle'
+    const { child } = this.peer
+    if (!this.reusable || this.acpClosed || this.connectionSignal.aborted || child.killed
+      || child.exitCode !== null || child.signalCode !== null || !child.stdin?.writable || !child.stdout?.readable) return
+    // Resume/load capabilities only matter once this live connection has gone away.
+    return 'idle'
   }
 
   get image(): boolean {
@@ -676,6 +683,7 @@ class StdioSession implements BackendSession {
     if (this.acpClosed) await this.resumeAgySession(signal)
     this.hasPrompted = true
     this.headlessCursor = undefined
+    let reply = ''
     const observeTool = callbacks.toolActivity
     const normalizeTool = createAcpToolActivityNormalizer(this.agentName === codexAgentName ? this.id : undefined)
     const tools = new Map<string, NonNullable<BackendPromptResponse['tools']>[number]>()
@@ -684,6 +692,9 @@ class StdioSession implements BackendSession {
     this.peer.callbacks = {
       approve: callbacks.approve,
       update: update => {
+        if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
+          reply += update.content.text
+        }
         const activity = normalizeTool(update)
         if (activity) {
           const { id, name, kind } = activity
@@ -722,6 +733,10 @@ class StdioSession implements BackendSession {
         promptSignal?.removeEventListener('abort', cancel)
         live?.close()
       })
+      // Some CLIs return startup failures as text. An explanation may follow in a later chunk.
+      if (/^(?:error:[ \t]*)?failed to construct executor:[ \t]*unknown model key[ \t]+\S+:[ \t]+model not found$/i.test(reply.trim())) {
+        this.reusable = false
+      }
       const responseModel = this.agentName === codexAgentName && codexResponseModel(response._meta)
       const observedTools = tools.size > 0 ? [...tools.values()] : undefined
       const cancelled = response.stopReason === 'cancelled'
@@ -761,6 +776,8 @@ class StdioSession implements BackendSession {
     try {
       if (!this.acpClosed) {
         await interruptible(() => this.peer.request('session/close', { sessionId: this.id }), startup)
+        // A context refresh can resume ACP after Headless, but must not make it cacheable.
+        this.reusable = false
         this.acpClosed = true
       }
       const transport = await openAgyHeadless(this.config, headless.cwd, args, this.id, startup)
@@ -1058,7 +1075,7 @@ export class StdioBackend implements AgentBackend {
     return models
   }
 
-  async inspect(id: string, signal?: AbortSignal, cwd = this.config.cwd ?? process.cwd()): Promise<ModelInspection> {
+  inspect(id: string, signal?: AbortSignal, cwd = this.config.cwd ?? process.cwd()): Promise<ModelInspection> {
     return this.inspections.get(JSON.stringify([cwd, id]), signal, startupSignal => {
       const run = () => this.probe(startupSignal, async (session, startup) => {
         const model = session.models().find(candidate => candidate.id === id)

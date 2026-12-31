@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { matchesRoute, routeSchema, type Route } from '../options/options.js'
 import { reportedCostSchema as costSchema, type ReportedCost } from './tokens.js'
 
-const usageRecord = 'plugin:dsh-acp/usage'
+export const usageRecord = 'plugin:dsh-acp/usage'
 const contextSchema = z.object({ used: z.int().nonnegative(), size: z.int().positive() })
 const liveRequestsSchema = z.object({
   calls: z.int().positive(), tokens: z.int().nonnegative(), estimatedCost: costSchema.optional(),
@@ -22,6 +22,9 @@ type Usage = z.infer<typeof usageSchema>
 type UsageRecord = Route & Usage
 
 declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    [usageRecord]: UsageRecord
+  }
   interface RequestContext {
     acpUsage?: Usage
   }
@@ -52,7 +55,7 @@ export function readUsage(event: SessionEvent): UsageRecord | undefined {
     const usage = usageSchema.safeParse(acpUsage).data
     return usage && { provider, model, ...usage }
   }
-  // Older deployments stored these samples as ignorable plugin records.
+  // Late idle samples and older deployments use ignorable plugin records.
   if (event.ignorable === true && String(event.type) === usageRecord) {
     return routeSchema.extend(usageSchema.shape).safeParse(event.data).data
   }

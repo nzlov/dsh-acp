@@ -28,7 +28,8 @@ import { openToolActivityLog } from '../tools/tool-activity-log.js'
 import { ActiveTurn, SessionRouter } from './turn.js'
 import { injectToolReceipt } from './tool-receipt.js'
 import type { OptionStore } from '../options/option-store.js'
-import { appendUsage } from '../usage/live-usage.js'
+import { resolvePluginRecords } from '../dsh/plugin-records.js'
+import { appendUsage, usageRecord } from '../usage/live-usage.js'
 import { observeLiveRequestUsage } from '../usage/live-request-usage.js'
 import { openRequestUsageLog, reconciledRequests, requestStep } from '../usage/request-usage.js'
 import { matchesRoute, type Route as ModelRoute } from '../options/options.js'
@@ -314,9 +315,10 @@ export class AcpAdapter extends LlmAdapter {
       && matchesRoute(agent.session.requestContext(), active) && matchesRoute(agent.model.current(), active)
   }
 
-  private observeUsage(route: Route, host: HostStep, active: ActiveTurn, remote: BackendSession, newSession: boolean, warm = false) {
+  private async observeUsage(route: Route, host: HostStep, active: ActiveTurn, remote: BackendSession, newSession: boolean, warm = false) {
     const { provider, model } = active
     const { session } = host.agent
+    const { appendPluginRecord } = await resolvePluginRecords(this.ctx)
     let lastContext: ReturnType<typeof contextUsage>
     let lastCost: ReportedCost | undefined
 
@@ -328,13 +330,18 @@ export class AcpAdapter extends LlmAdapter {
       const contextChanged = context && (lastContext?.used !== context.used || lastContext.size !== context.size)
       const costChanged = cost && (lastCost?.amount !== cost.amount || lastCost.currency !== cost.currency)
       if (!contextChanged && !costChanged && !contextReset && !resetSession) return
-      appendUsage(session, {
+      const sample = {
         provider, model,
         ...(contextChanged && { context }),
         ...(costChanged && { cost }),
-        ...(contextReset && { contextReset: true }),
-        ...(resetSession && { newSession: true }),
-      })
+        ...(contextReset && { contextReset: true as const }),
+        ...(resetSession && { newSession: true as const }),
+      }
+      // DSH rejects request/context outside a turn. Only the current idle owner may publish late samples.
+      if (running === active && active.session === remote && !active.signal.aborted) appendUsage(session, sample)
+      else if (this.router.backendSession(host.agent.id, provider, remote.id) === remote) {
+        appendPluginRecord(session, usageRecord, sample)
+      } else return
       if (contextChanged) {
         lastContext = context
         this.rememberContextWindow(route, model, context.size, Date.now())
@@ -557,8 +564,9 @@ export class AcpAdapter extends LlmAdapter {
         onResumeFallback: (reason: string) => this.logContinuationFallback(run, previous.id, reason),
       }),
     }, run.signal)
-    run.session = session
+    if (!existing && run.signal.aborted) await session.close()
     run.signal.throwIfAborted()
+    run.session = session
     if (host && this.childSessionStore) {
       const owner = { provider: request.provider, backend: route.backend.fingerprint, parentId: session.id, cwd }
       session.observeChildSessions?.(this.childSessionStore.track(host.agent.id, owner))
@@ -819,7 +827,12 @@ export class AcpAdapter extends LlmAdapter {
           active.bridge?.update(tools)
           active.bridge?.setDispatch(dispatch)
         } else if (wantsBridge) {
-          active.bridge = await ToolBridge.open(tools, dispatch)
+          const bridge = await ToolBridge.open(tools, dispatch)
+          if (active.signal.aborted) {
+            await bridge.close()
+            active.signal.throwIfAborted()
+          }
+          active.bridge = bridge
         }
         if (host) {
           active.toolActivity = await openToolActivityLog(this.ctx, host.agent.session, host.turn,
@@ -883,7 +896,7 @@ export class AcpAdapter extends LlmAdapter {
             currentInputIds, pending.deliveredInputIds, capacity, hasHistory)
         }
         if (!prepared?.prompt.length) throw new LlmError('ACP 请求没有尚未送达的输入', 'INVALID_REQUEST')
-        if (host) active.observeUsage = this.observeUsage(route, host, active, session, !resumed, cached?.session === session)
+        if (host) active.observeUsage = await this.observeUsage(route, host, active, session, !resumed, cached?.session === session)
         const compactedUsage = takeUsage()
         if (compactedUsage) yield compactedUsage
         await this.sendPrompt(host, active, request, prepared)
@@ -1027,7 +1040,7 @@ export class AcpAdapter extends LlmAdapter {
               }
               prepared = await this.prepareFreshPrompt(host, active, fresh, request, currentInputIds, delivered,
                 fresh.contextWindow() ?? capacity, true)
-              active.observeUsage = this.observeUsage(route, host, active, fresh, true)
+              active.observeUsage = await this.observeUsage(route, host, active, fresh, true)
             }
             const compactedUsage = takeUsage()
             if (compactedUsage) yield compactedUsage
@@ -1051,7 +1064,7 @@ export class AcpAdapter extends LlmAdapter {
             },
           }),
         })
-        if (id !== undefined && run.submitted && canContinue
+        if (id !== undefined && run.submitted && event.response.stopReason === 'end_turn'
           && this.routes.get(request.provider) === route) this.router.keep(id, run)
         yield { type: 'finish', reason: finishReason(event.response, event.steered), replayState: { response: trace } }
         return

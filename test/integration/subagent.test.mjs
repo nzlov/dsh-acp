@@ -20,7 +20,7 @@ test('ACP run_code creates a native DSH child and restores isolated ACP sessions
   t => verifySubagent(t, { ptc: true, restore: true }))
 test('ACP run_code forks a native DSH child with completed history and an independent ACP session', testOptions,
   t => verifySubagent(t, { ptc: true, fork: true, restore: true }))
-test('Codex reuses the ACP connection for a child result and releases it at the end of the DSH turn', testOptions,
+test('Codex reuses the ACP connection for a child result and the next DSH turn until plugin disposal', testOptions,
   t => verifySubagent(t, { codex: true, ptc: true }))
 test('Codex resumes the original thread if the ACP connection exits before the child result', testOptions,
   t => verifySubagent(t, { codex: true, disconnectBeforeNotice: true }))
@@ -28,8 +28,10 @@ test('switching ACP agents in the same DSH turn carries the child result and ori
   t => verifySubagent(t, { switchBackend: true }))
 test('a confirmed slash command does not block its child result on another ACP backend', testOptions,
   t => verifySubagent(t, { slash: true, switchBackend: true }))
-test('a confirmed slash command runs once when its child result opens a fresh session on the same backend', testOptions,
+test('a CLI without resume or load delivers a child result on the live session', testOptions,
   t => verifySubagent(t, { slash: true, newOnly: true }))
+test('a confirmed slash command runs once when its child result opens a fresh session on the same backend', testOptions,
+  t => verifySubagent(t, { slash: true, newOnly: true, disconnectBeforeNotice: true }))
 test('cancelling an ACP parent stops its native child without prompting ACP again', testOptions,
   t => verifySubagent(t, { cancel: true }))
 test('a follow-up queued behind a child cancellation runs as soon as the ACP parent stops', testOptions,
@@ -347,7 +349,7 @@ async function verifySubagent(t, {
     }
     assert.equal(continuation.sessionId, parentBinding.remoteSessionId)
     assert.doesNotMatch(continuationText.join('\n'), /started subagent investigator|Complete the delegated task/)
-    if (switchBackend || newOnly) {
+    if (switchBackend || (newOnly && (disconnectBeforeNotice || reload))) {
       assert.equal(continuation.backend, switchBackend ? 'replacement' : 'child-fixture')
       assert.notEqual(continuation.sessionId, parentPrompt.sessionId)
       assert.ok(continuationText.some(block => block.startsWith('DSH 会话交接')
@@ -359,9 +361,15 @@ async function verifySubagent(t, {
       assert.equal(continuation.backend, 'child-fixture')
       assert.equal(continuation.sessionId, parentPrompt.sessionId)
       const resumes = wire.filter(event => event.method === 'session/resume' && event.sessionId === parentPrompt.sessionId)
-      assert.deepEqual(continuation.textBlocks, noticeText)
+      if (slash) {
+        // The first ordinary input after a slash command also carries the deferred instructions.
+        assert.match(continuation.textBlocks[0], /Fixture system prompt/)
+        assert.match(continuation.textBlocks[1], /^To delegate work to a child session visible in DSH,/)
+        assert.deepEqual(continuation.textBlocks.slice(2), noticeText)
+      } else assert.deepEqual(continuation.textBlocks, noticeText)
       if (!codex) {
-        assert.ok(resumes.length > 0)
+        assert.equal(continuation.pid, parentPrompt.pid)
+        assert.deepEqual(resumes, [])
       } else {
         const prompts = wire.filter(event => event.method === 'session/prompt' && event.backend === 'child-fixture')
         assert.equal(prompts.length, 2)
@@ -371,9 +379,8 @@ async function verifySubagent(t, {
         } else {
           assert.equal(continuation.pid, parentPrompt.pid)
           assert.deepEqual(resumes, [])
-          await t.waitFor(() => assert.throws(() => process.kill(parentPrompt.pid, 0), { code: 'ESRCH' }), { timeout: 5_000 })
           const afterTurn = await readWire()
-          assert.ok(afterTurn.some(event => event.method === 'session/close' && event.pid === parentPrompt.pid))
+          assert.ok(!afterTurn.some(event => event.method === 'session/close' && event.pid === parentPrompt.pid))
 
           const nextInput = 'Continue in the next DSH turn.'
           const nextSeq = agent.session.seq
@@ -382,11 +389,14 @@ async function verifySubagent(t, {
           assertCompleted(agent.session.snapshotEvents().filter(event => event.seq >= nextSeq))
           const nextRequests = (await readWire()).slice(afterTurn.length).filter(event =>
             event.backend === 'child-fixture' && ['session/resume', 'session/prompt'].includes(event.method))
-          assert.deepEqual(nextRequests.map(event => event.method), ['session/resume', 'session/resume', 'session/resume', 'session/prompt'])
+          assert.deepEqual(nextRequests.map(event => event.method), ['session/prompt'])
           const nextPrompt = nextRequests.at(-1)
-          assert.notEqual(nextPrompt.pid, parentPrompt.pid)
+          assert.equal(nextPrompt.pid, parentPrompt.pid)
           assert.ok(nextRequests.every(event => event.pid === nextPrompt.pid && event.sessionId === parentPrompt.sessionId))
           assert.deepEqual(nextPrompt.textBlocks, [nextInput])
+          await acp.dispose()
+          await t.waitFor(() => assert.throws(() => process.kill(parentPrompt.pid, 0), { code: 'ESRCH' }), { timeout: 5_000 })
+          assert.ok((await readWire()).some(event => event.method === 'session/close' && event.pid === parentPrompt.pid))
         }
       }
     }

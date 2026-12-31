@@ -153,7 +153,7 @@ test('stock DSH dispatches quota requests only to the selected ACP provider', ho
   assert.deepEqual((await readFile(readsPath, 'utf8')).trim().split('\n'), ['agy', 'agy-secondary', 'agy', 'agy'])
 })
 
-test('stock DSH commits native tool events and preserves one session through ACP switches and restart', hostTestOptions, async () => {
+test('stock DSH commits native tool events and preserves one session through ACP switches and restart', hostTestOptions, async t => {
   const stock = useDshHost(hostLocation)
   const ACP = await loadAcp(hostLocation)
   const { Context, symbols } = await stock('cordis')
@@ -432,7 +432,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assert.equal(prompts[2].fast, undefined)
     assert.match(prompts[0].promptText[0], /Fixture system prompt/)
     assert.deepEqual(prompts[1].promptText, ['use the native tool'])
-    assert.ok(wire.some(event => event.method === 'session/resume' && event.sessionId === prompts[1].sessionId))
+    assert.ok(!wire.some(event => event.method === 'session/resume' && event.sessionId === prompts[1].sessionId))
     assert.equal(prompts[2].promptText.at(-1), scheduledInput)
     const handoff = prompts[2].promptText.slice(0, -1).join('\n')
     assert.match(handoff, /^DSH 会话交接/m)
@@ -542,6 +542,7 @@ test('stock DSH commits native tool events and preserves one session through ACP
     assert.deepEqual(loadWire.at(-1).promptText, [nextInput.content[0].text])
 
     loadHandle.agent.model.select(agy)
+    await t.waitFor(() => assert.throws(() => process.kill(loadWire[0].pid, 0), { code: 'ESRCH' }))
     const switchInput = 'Continue the review on Antigravity.'
     await run(loadHandle.agent, switchInput)
     const switched = (await readRequests()).findLast(event => event.method === 'session/prompt')
@@ -1229,6 +1230,7 @@ test('stock DSH reuses a load-only ACP tool bridge and cold-loads after the ACP 
 
   await ctx.sessions.flush(agent.session)
   await handle.dispose()
+  await t.waitFor(() => assert.throws(() => process.kill(recovered[0].pid, 0), { code: 'ESRCH' }))
   const restored = await ctx.agents.resume({ resumeSessionId: agent.id })
   restored.agent.inject(afterExitInput)
   const afterReopen = message('Continue from the persisted DSH session.')
@@ -1254,7 +1256,13 @@ test('stock DSH reuses a load-only ACP tool bridge and cold-loads after the ACP 
     assert.equal(acpContextUsage.pressureTokens, 992)
     assert.deepEqual(acpReportedCost.cost, { amount: 0.09, currency: 'credits' })
   }, { timeout: 5_000 })
+  await ctx.sessions.flush(restored.agent.session)
   await restored.dispose()
+  const replay = await ctx.agents.resume({ resumeSessionId: agent.id })
+  const usage = ctx.sessionProjections.snapshot(replay.agent.session, ['acpContextUsage', 'acpReportedCost']).values
+  assert.equal(usage.acpContextUsage.pressureTokens, 992)
+  assert.deepEqual(usage.acpReportedCost.cost, { amount: 0.09, currency: 'credits' })
+  await replay.dispose()
   unregister()
 })
 

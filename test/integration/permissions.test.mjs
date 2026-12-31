@@ -138,6 +138,7 @@ async function assertPermissionTurns(fixture, setter, scenarios) {
     assert.equal(prompt.sessionId, sessionId)
     assert.equal(prompt.text.at(-1), input)
 
+    if (index > 0) expected.push({ method: 'session/close', sessionId })
     expected.push(
       { method: index === 0 ? 'session/new' : 'session/resume', sessionId },
       setter === 'session/set_config_option'
@@ -321,6 +322,7 @@ async function mockAcp() {
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Permission fixture reply.' } })
         return { stopReason: 'end_turn' }
       case 'session/close':
+        record(method, { sessionId })
         return {}
       default:
         throw new Error('Unexpected ACP method ' + method)

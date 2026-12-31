@@ -80,6 +80,7 @@ export interface BackendPromptResponse extends PromptResponse {
 export interface BackendSession {
   readonly id: string
   readonly resumed: boolean
+  readonly connectionSignal?: AbortSignal
   readonly reuseScope?: 'turn' | 'idle'
   readonly image: boolean
   readonly availableCommands?: readonly AvailableCommand[]

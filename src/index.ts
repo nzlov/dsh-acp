@@ -143,7 +143,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       return
     }
     if (event.type === 'model/selection' || event.type === 'approval/policy' || String(event.type) === 'permission/preset') {
-      void adapter.router.discardIdle(session.id)
+      void adapter.router.invalidate(session.id)
       return
     }
     if (event.type !== 'turn/end') return

@@ -56,6 +56,7 @@ test('AGY closes ACP before sending Headless, then reloads the same conversation
   assert.deepEqual(activities.map(({ name, status }) => [name, status]), [['read_file', 'completed']])
   assert.deepEqual(updates.filter(update => update.sessionUpdate === 'agent_message_chunk').map(update => update.content.text), ['reply'])
   assert.equal(session.contextUsage().used, 104)
+  assert.equal(session.reuseScope, undefined)
 })
 
 test('AGY cancelled response retains only the two completed steps', {
@@ -79,7 +80,8 @@ test('AGY resumes ACP before sending user input if Headless opens a different co
 test('AGY stays on ACP when neither host nor route enables skipped approvals', {
   skip: process.platform === 'win32', timeout: 10_000,
 }, async t => {
-  const { trace } = await fixture(t, { routeAllowsSkip: false })
+  const { trace, session } = await fixture(t, { routeAllowsSkip: false })
+  assert.equal(session.reuseScope, 'idle')
   assert.deepEqual(trace.map(entry => entry.kind), ['acp'])
   assert.equal(trace[0].text, 'Send this once.')
 })

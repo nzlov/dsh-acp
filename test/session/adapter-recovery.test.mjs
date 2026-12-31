@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { AcpAdapter } from '../../lib/session/adapter.js'
+import { ToolBridge } from '../../lib/tools/mcp-bridge.js'
 import { ActiveTurn } from '../../lib/session/turn.js'
 import { installSteering } from '../../lib/session/steering.js'
 
@@ -138,8 +139,14 @@ for (const [label, backend, method, missing] of [
     assert.equal(third.at(-1).reason.kind, 'stop', JSON.stringify(third.at(-1)))
     const resumed = (await wire()).slice(before.length)
     if (!missing) {
+      // The first cold Codex resume also probes the default effort on a separate session.
+      if (backend === 'codex') {
+        assert.equal(resumed[1].method, 'session/new')
+        assert.notEqual(resumed[1].sessionId, original)
+      }
       assert.deepEqual(resumed.map(event => [event.method, event.sessionId, event.promptText]), [
         [method, original, undefined],
+        ...(backend === 'codex' ? [['session/new', resumed[1].sessionId, undefined]] : []),
         ['session/prompt', original, [next.content[0].text]],
       ])
       return
@@ -512,6 +519,63 @@ test('registers routes from an empty adapter and replaces only changed configura
   await assert.rejects(adapter.listModels(provider), /未知 ACP 路由/)
 })
 
+test('invalidation while recording restart prevents caching after the connection key is assigned', async t => {
+  const peer = remote('invalidated', async () => ({ stopReason: 'end_turn' }))
+  peer.reuseScope = 'idle'
+  peer.clearCommandObserver = () => {}
+  const close = t.mock.method(peer, 'close')
+  const { adapter, session, request } = fixture({
+    fingerprint: 'fixture', toolCompatibility: {}, cachedContextWindow: () => undefined,
+    async open() { return peer },
+  })
+  t.after(() => adapter.router.dispose())
+  const input = user('first', 'Finish this turn.')
+  session.append('turn/start', { turn: 1 })
+  session.append('user/message', input)
+  t.mock.method(adapter, 'recordRestart', async () => {
+    assert.ok(adapter.router.get(session.id))
+    await adapter.router.invalidate(session.id)
+  }, { times: 1 })
+  const chunks = await collect(adapter.stream({ ...request, messages: [input] }))
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.equal(close.mock.callCount(), 1)
+  assert.equal(adapter.router.backendSession(session.id, provider, peer.id), undefined)
+})
+
+for (const resource of ['session', 'bridge']) {
+  test('closes a late ' + resource + ' without attaching it after router stop', { timeout: 5_000 }, async t => {
+    const started = Promise.withResolvers()
+    const opened = Promise.withResolvers()
+    const open = () => {
+      started.resolve()
+      return opened.promise
+    }
+    const { adapter, session, request } = fixture({
+      fingerprint: 'fixture', toolCompatibility: {}, cachedContextWindow: () => undefined,
+      open: resource === 'session' ? open : assert.fail,
+    })
+    t.after(() => adapter.router.dispose())
+    const tools = []
+    if (resource === 'bridge') {
+      t.mock.method(ToolBridge, 'open', open)
+      tools.push({ name: 'fixture_native', parameters: {} })
+    }
+    const input = user('first', 'Stop during open.')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', input)
+    const pending = collect(adapter.stream({ ...request, tools, messages: [input] }))
+    await started.promise
+    const run = adapter.router.get(session.id)
+    await adapter.router.stop(session.id)
+    const close = t.mock.fn(async () => {})
+    opened.resolve({ close })
+    assert.equal((await pending).at(-1).reason.kind, 'error')
+    assert.equal(close.mock.callCount(), 1)
+    assert.equal(run[resource], undefined)
+    assert.equal(adapter.router.get(session.id), undefined)
+  })
+}
+
 test('closes idle sessions of retired routes and leaves unchanged route sessions available', async () => {
   let closed = 0
   const peer = remote('idle-acp-session', async () => ({ stopReason: 'end_turn' }))
@@ -581,6 +645,90 @@ for (const [label, agents] of [
       assert.equal(adapter.router.backendSession(session.id, provider, peer.id), undefined)
     } finally {
       await adapter.router.dispose()
+    }
+  })
+}
+
+for (const backend of ['agy', 'load-only', 'codex', 'claude', 'gemini', 'custom']) {
+  test(backend + ' reuses a healthy process for five idle minutes and cold restores after expiry', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-acp-idle-'))
+    const { adapter, session, request } = fixture(undefined, {
+      modelId: backend === 'load-only' ? 'default' : backend + '-model',
+      config: agentConfig('fixture', { args: [mockAcp, backend, directory, 'keepalive'] }),
+    })
+    t.after(async () => {
+      await adapter.router.dispose()
+      await rm(directory, { recursive: true, force: true })
+    })
+    const wire = async () => (await readFile(join(directory, 'requests.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+    const messages = []
+    const run = async (turn, text) => {
+      const input = user(String(turn), text)
+      session.append('turn/start', { turn })
+      session.append('step/start', {})
+      session.append('user/message', input)
+      messages.push(input)
+      const chunks = await collect(adapter.stream({ ...request, messages: [...messages] }))
+      const finish = chunks.at(-1)
+      assert.equal(finish.reason.kind, 'stop', JSON.stringify(finish))
+      session.append('turn/end', { turn, reason: { kind: 'completed' } })
+      await adapter.router.endTurn(session.id, turn, true)
+      return finish.replayState.response.binding.remoteSessionId
+    }
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const id = await run(1, 'First')
+    const cached = () => adapter.router.backendSession(session.id, provider, id)
+    const first = cached()
+    assert.ok(first)
+    t.mock.timers.tick(299_999)
+    assert.equal(await run(2, 'Second'), id)
+    t.mock.timers.tick(299_999)
+    assert.equal(cached(), first)
+    t.mock.timers.tick(1)
+    assert.equal(cached(), undefined)
+    t.mock.timers.reset()
+    const [{ pid }] = await wire()
+    assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid)
+    await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }), { timeout: 5_000 })
+    assert.equal(await run(3, 'Third'), id)
+    const events = (await wire()).filter(event => event.sessionId === id)
+    assert.deepEqual(events.map(event => event.method), [
+      'session/prompt', 'session/prompt', 'session/close',
+      backend === 'load-only' ? 'session/load' : 'session/resume', 'session/prompt',
+    ])
+    const [start, second, close, resume, third] = events
+    assert.equal(start.pid, second.pid)
+    assert.equal(start.pid, close.pid)
+    assert.notEqual(start.pid, third.pid)
+    assert.equal(resume.pid, third.pid)
+    assert.deepEqual(second.promptText, ['Second'])
+    assert.deepEqual(third.promptText, ['Third'])
+    if (backend === 'codex') {
+      assert.ok(Number.isSafeInteger(third.pid) && third.pid > 0 && third.pid !== process.pid)
+      assert.ok(cached())
+      process.kill(third.pid)
+      await t.waitFor(() => assert.equal(cached(), undefined), { timeout: 5_000 })
+      assert.equal(await run(4, 'After exit'), id)
+      const retry = (await wire()).slice(-2)
+      assert.deepEqual(retry.map(event => event.method), ['session/resume', 'session/prompt'])
+      assert.notEqual(retry.at(-1).pid, third.pid)
+      assert.deepEqual(retry.at(-1).promptText, ['After exit'])
+    }
+    if (backend === 'agy') {
+      const healthy = cached()
+      assert.ok(healthy)
+      assert.equal(await run(4, 'Explain executor startup'), id)
+      assert.equal(cached(), healthy)
+      assert.equal(await run(5, 'Explain executor startup in one line'), id)
+      assert.equal(cached(), healthy)
+      assert.equal(await run(6, 'Fail executor startup'), id)
+      assert.equal(cached(), undefined)
+      assert.throws(() => process.kill(third.pid, 0), { code: 'ESRCH' })
+      assert.equal(await run(7, 'Retry'), id)
+      const retry = (await wire()).slice(-4)
+      assert.deepEqual(retry.map(event => event.method), ['session/prompt', 'session/close', 'session/resume', 'session/prompt'])
+      assert.notEqual(retry.at(-1).pid, third.pid)
+      assert.deepEqual(retry.at(-1).promptText, ['Retry'])
     }
   })
 }
